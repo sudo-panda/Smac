@@ -30,6 +30,47 @@ guest_program!(
 );
 
 guest_program!(
+    sum_of_table,
+    "    adr  x1, 2f            // the table",
+    "    adr  x2, 3f            // a buffer in the same page",
+    "    ldp  x3, x4, [x1]",
+    "    ldp  x5, x6, [x1, #16]",
+    "    stp  x3, x4, [x2]",
+    "    stp  x5, x6, [x2, #16]",
+    "    movz x0, #0",
+    "    movz x7, #4",
+    "1:  ldr  x8, [x2], #8      // load from the buffer, then x2 += 8",
+    "    add  x0, x0, x8",
+    "    subs x7, x7, #1",
+    "    b.ne 1b",
+    "    ldrb w9, [x1, #8]      // the low byte of the second word",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 1, 20, 300, 4000",
+    "3:  .space 32",
+);
+
+guest_program!(
+    el1_registers,
+    "    mrs  x0, currentel",
+    "    movz x1, #0x1234",
+    "    msr  tpidr_el1, x1",
+    "    mrs  x2, tpidr_el1",
+    "    hvc  #0",
+);
+
+guest_program!(
+    adrp_and_adr,
+    "    adrp x0, 2f@PAGE",
+    "    add  x0, x0, 2f@PAGEOFF",
+    "    adr  x1, 2f",
+    "    ldr  x2, [x0]",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 0x55",
+);
+
+guest_program!(
     named_label_loop,
     "    movz x0, #3",
     "again:",
@@ -104,8 +145,8 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 mod needs_vm {
     use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
 
-    use super::common::{CPSR_EL1H, LOAD_IPA, run_guest};
-    use super::{add_through_host, counting_loop};
+    use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
+    use super::{add_through_host, adrp_and_adr, counting_loop, el1_registers, sum_of_table};
 
     /// Records X0 at each `hvc #1`, at most 8 times.
     #[derive(Default)]
@@ -175,5 +216,30 @@ mod needs_vm {
         // 20 + 22 from the host, then + 1 in the guest.
         assert_eq!(registers.x[0], 43);
         assert_eq!(registers.x[1], 22);
+    }
+
+    #[test]
+    fn guest_loads_and_stores_memory() {
+        let registers = run_guest(sum_of_table(), &mut NoHostCalls).unwrap();
+        assert_eq!(registers.x[0], 1 + 20 + 300 + 4000);
+        assert_eq!(registers.x[9], 20);
+        // The loop read the four words of the buffer that the guest wrote.
+        assert_eq!(registers.x[2], registers.x[1] + 32 + 32);
+        assert_eq!(registers.x[1] % 8, 0, "the table is not aligned");
+    }
+
+    #[test]
+    fn guest_runs_at_el1() {
+        let registers = run_guest(el1_registers(), &mut NoHostCalls).unwrap();
+        // CurrentEL holds the exception level in bits [3:2].
+        assert_eq!(registers.x[0], 1 << 2);
+        assert_eq!(registers.x[2], 0x1234);
+    }
+
+    #[test]
+    fn adrp_gives_the_same_address_as_adr() {
+        let registers = run_guest(adrp_and_adr(), &mut NoHostCalls).unwrap();
+        assert_eq!(registers.x[0], registers.x[1]);
+        assert_eq!(registers.x[2], 0x55);
     }
 }

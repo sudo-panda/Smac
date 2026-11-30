@@ -37,6 +37,15 @@ pub struct Registers {
     pub cpsr: u64,
 }
 
+/// A host call handler that knows no host calls.
+pub struct NoHostCalls;
+
+impl HostCallHandler for NoHostCalls {
+    fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+        Err(Error::UnimplementedHostCall { immediate })
+    }
+}
+
 /// Stops at `hvc #0` and gives every other host call to the inner handler.
 struct StopAtHvc0<'h, H>(&'h mut H);
 
