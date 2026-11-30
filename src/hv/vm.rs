@@ -38,8 +38,10 @@ impl Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         // SAFETY: hv_vm_destroy takes no pointers. It requires that all vCPUs
-        // are destroyed (hv_vm.h). While a vCPU exists, it returns HV_BUSY
-        // and the VM stays.
+        // are destroyed (hv_vm.h). Each Vcpu borrows the Vm, so a normal drop
+        // destroys them first. If safe code leaks a Vcpu (mem::forget), the
+        // vCPU still exists: then hv_vm_destroy returns HV_BUSY and the VM
+        // stays.
         let code = unsafe { sys::hv_vm_destroy() };
         match check("hv_vm_destroy", code) {
             Ok(()) => VM_EXISTS.store(false, Ordering::Release),

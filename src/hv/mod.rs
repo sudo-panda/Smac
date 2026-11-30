@@ -6,7 +6,9 @@
 
 mod error;
 mod sys;
+mod vcpu;
 mod vm;
 
 pub use error::Error;
+pub use vcpu::{Exit, Reg, Vcpu};
 pub use vm::Vm;

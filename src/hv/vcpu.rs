@@ -1,0 +1,208 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::ptr::{self, NonNull};
+
+use super::error::check;
+use super::{Error, Vm, sys};
+use crate::syndrome::Syndrome;
+
+/// A register of a vCPU that `Vcpu::reg` and `Vcpu::set_reg` can access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Reg(sys::hv_reg_t);
+
+impl Reg {
+    pub const PC: Reg = Reg(sys::HV_REG_PC);
+    pub const CPSR: Reg = Reg(sys::HV_REG_CPSR);
+
+    /// The general-purpose register X`n`, for `n` from 0 to 30.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is more than 30.
+    pub const fn x(n: u8) -> Reg {
+        assert!(n <= 30, "the general-purpose registers are X0 to X30");
+        Reg(sys::HV_REG_X0 + n as sys::hv_reg_t)
+    }
+}
+
+impl fmt::Debug for Reg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            sys::HV_REG_PC => write!(f, "PC"),
+            sys::HV_REG_CPSR => write!(f, "CPSR"),
+            n => write!(f, "X{n}"),
+        }
+    }
+}
+
+/// The reason why `Vcpu::run` returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// hv_vcpus_exit canceled the run.
+    Canceled,
+    /// The guest caused a synchronous exception to the hypervisor.
+    Exception {
+        syndrome: Syndrome,
+        virtual_address: u64,
+        physical_address: u64,
+    },
+    /// The virtual timer became pending. Hypervisor.framework masks it.
+    VtimerActivated,
+    /// Hypervisor.framework gave HV_EXIT_REASON_UNKNOWN, or a reason that
+    /// this code does not know.
+    Unknown { reason: u32 },
+}
+
+impl From<sys::hv_vcpu_exit_t> for Exit {
+    fn from(exit: sys::hv_vcpu_exit_t) -> Exit {
+        match exit.reason {
+            sys::HV_EXIT_REASON_CANCELED => Exit::Canceled,
+            sys::HV_EXIT_REASON_EXCEPTION => Exit::Exception {
+                syndrome: Syndrome(exit.exception.syndrome),
+                virtual_address: exit.exception.virtual_address,
+                physical_address: exit.exception.physical_address,
+            },
+            sys::HV_EXIT_REASON_VTIMER_ACTIVATED => Exit::VtimerActivated,
+            reason => Exit::Unknown { reason },
+        }
+    }
+}
+
+/// A vCPU of the VM. Only the thread that created a vCPU can use it, so
+/// `Vcpu` is not `Send` or `Sync`. A thread can have one vCPU at a time. A
+/// `Vcpu` borrows the [`Vm`]. Drop destroys the vCPU.
+///
+/// These uses do not compile:
+///
+/// ```compile_fail,E0277
+/// fn send<T: Send>() {}
+/// send::<smac::hv::Vcpu<'static>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn sync<T: Sync>() {}
+/// sync::<smac::hv::Vcpu<'static>>();
+/// ```
+///
+/// ```compile_fail,E0597
+/// use smac::hv::{Vcpu, Vm};
+/// let _vcpu = {
+///     let vm = Vm::new().unwrap();
+///     Vcpu::new(&vm).unwrap()
+/// };
+/// ```
+#[derive(Debug)]
+pub struct Vcpu<'vm> {
+    id: sys::hv_vcpu_t,
+    exit: NonNull<sys::hv_vcpu_exit_t>,
+    _vm: PhantomData<&'vm Vm>,
+}
+
+impl<'vm> Vcpu<'vm> {
+    /// Creates a vCPU for the current thread, with the default configuration.
+    pub fn new(_vm: &'vm Vm) -> Result<Vcpu<'vm>, Error> {
+        let mut id = 0;
+        let mut exit = ptr::null_mut();
+        // SAFETY: both output pointers are valid for writes. NULL selects the
+        // default configuration (hv_vcpu.h).
+        let code = unsafe { sys::hv_vcpu_create(&mut id, &mut exit, ptr::null_mut()) };
+        check("hv_vcpu_create", code)?;
+        let exit = NonNull::new(exit).expect("hv_vcpu_create gave no exit information");
+        Ok(Vcpu {
+            id,
+            exit,
+            _vm: PhantomData,
+        })
+    }
+
+    /// Reads a register.
+    pub fn reg(&self, reg: Reg) -> Result<u64, Error> {
+        let mut value = 0;
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        // `value` is valid for writes.
+        let code = unsafe { sys::hv_vcpu_get_reg(self.id, reg.0, &mut value) };
+        check("hv_vcpu_get_reg", code)?;
+        Ok(value)
+    }
+
+    /// Writes a register.
+    pub fn set_reg(&mut self, reg: Reg, value: u64) -> Result<(), Error> {
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        let code = unsafe { sys::hv_vcpu_set_reg(self.id, reg.0, value) };
+        check("hv_vcpu_set_reg", code)
+    }
+
+    /// Runs the guest until the next exit to the host.
+    pub fn run(&mut self) -> Result<Exit, Error> {
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        let code = unsafe { sys::hv_vcpu_run(self.id) };
+        check("hv_vcpu_run", code)?;
+        // SAFETY: hv_vcpu_create gave this pointer. The exit information
+        // stays valid while the vCPU exists, and hv_vcpu_run wrote it on this
+        // thread before it returned.
+        let exit = unsafe { ptr::read(self.exit.as_ptr()) };
+        Ok(Exit::from(exit))
+    }
+}
+
+impl Drop for Vcpu<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send,
+        // as hv_vcpu_destroy requires.
+        let code = unsafe { sys::hv_vcpu_destroy(self.id) };
+        if let Err(error) = check("hv_vcpu_destroy", code) {
+            eprintln!("smac: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exit(reason: u32, syndrome: u64) -> sys::hv_vcpu_exit_t {
+        sys::hv_vcpu_exit_t {
+            reason,
+            exception: sys::hv_vcpu_exit_exception_t {
+                syndrome,
+                virtual_address: 0x10,
+                physical_address: 0x20,
+            },
+        }
+    }
+
+    #[test]
+    fn converts_exit_reasons() {
+        assert_eq!(Exit::from(exit(0, 0)), Exit::Canceled);
+        assert_eq!(
+            Exit::from(exit(1, 0x5a00_0001)),
+            Exit::Exception {
+                syndrome: Syndrome(0x5a00_0001),
+                virtual_address: 0x10,
+                physical_address: 0x20,
+            }
+        );
+        assert_eq!(Exit::from(exit(2, 0)), Exit::VtimerActivated);
+        // HV_EXIT_REASON_UNKNOWN
+        assert_eq!(Exit::from(exit(3, 0)), Exit::Unknown { reason: 3 });
+        assert_eq!(Exit::from(exit(9, 0)), Exit::Unknown { reason: 9 });
+    }
+
+    #[test]
+    fn register_names() {
+        assert_eq!(format!("{:?}", Reg::x(0)), "X0");
+        assert_eq!(format!("{:?}", Reg::x(30)), "X30");
+        assert_eq!(format!("{:?}", Reg::PC), "PC");
+        assert_eq!(format!("{:?}", Reg::CPSR), "CPSR");
+    }
+
+    #[test]
+    #[should_panic(expected = "X0 to X30")]
+    fn x31_is_not_a_register() {
+        Reg::x(31);
+    }
+}

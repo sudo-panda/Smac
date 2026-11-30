@@ -5,8 +5,10 @@
 //! Raw bindings for the Hypervisor.framework functions that Smac uses.
 //!
 //! The declarations, types and values come from the macOS SDK headers
-//! `Hypervisor.framework/Headers/hv_vm.h` and
-//! `usr/include/arm64/hv/hv_kern_types.h`.
+//! `Hypervisor.framework/Headers/hv_vm.h`, `hv_vm_types.h`, `hv_vcpu.h`,
+//! `hv_vcpu_types.h` and `usr/include/arm64/hv/hv_kern_types.h`. The
+//! `OS_ENUM` types in these headers are integers of the named storage type,
+//! and their values count up from 0.
 
 #![allow(non_camel_case_types)]
 
@@ -18,6 +20,55 @@ pub type hv_return_t = i32;
 /// `hv_vm_config_t`, a pointer to an OS object. NULL selects the default
 /// configuration.
 pub type hv_vm_config_t = *mut c_void;
+
+/// `hv_ipa_t`, a guest physical address.
+pub type hv_ipa_t = u64;
+
+/// `hv_vcpu_t`, the ID of a vCPU.
+pub type hv_vcpu_t = u64;
+
+/// `hv_vcpu_config_t`, a pointer to an OS object. NULL selects the default
+/// configuration.
+pub type hv_vcpu_config_t = *mut c_void;
+
+/// `hv_reg_t`. X0 to X30 are 0 to 30.
+pub type hv_reg_t = u32;
+
+pub const HV_REG_X0: hv_reg_t = 0;
+pub const HV_REG_PC: hv_reg_t = 31;
+pub const HV_REG_CPSR: hv_reg_t = 34;
+
+/// `hv_exit_reason_t`.
+pub type hv_exit_reason_t = u32;
+
+pub const HV_EXIT_REASON_CANCELED: hv_exit_reason_t = 0;
+pub const HV_EXIT_REASON_EXCEPTION: hv_exit_reason_t = 1;
+pub const HV_EXIT_REASON_VTIMER_ACTIVATED: hv_exit_reason_t = 2;
+// HV_EXIT_REASON_UNKNOWN is 3. Exit::from treats it like any other value.
+
+/// `hv_vcpu_exit_exception_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct hv_vcpu_exit_exception_t {
+    pub syndrome: u64,
+    pub virtual_address: u64,
+    pub physical_address: hv_ipa_t,
+}
+
+/// `hv_vcpu_exit_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct hv_vcpu_exit_t {
+    pub reason: hv_exit_reason_t,
+    pub exception: hv_vcpu_exit_exception_t,
+}
+
+// The size and offsets that a C program compiled against the SDK printed.
+const _: () = assert!(size_of::<hv_vcpu_exit_t>() == 32);
+const _: () = assert!(align_of::<hv_vcpu_exit_t>() == 8);
+const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_t, exception) == 8);
+const _: () = assert!(size_of::<hv_vcpu_exit_exception_t>() == 24);
+const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_exception_t, physical_address) == 16);
 
 pub const HV_SUCCESS: hv_return_t = 0;
 pub const HV_ERROR: hv_return_t = 0xfae9_4001_u32 as i32;
@@ -34,4 +85,13 @@ pub const HV_UNSUPPORTED: hv_return_t = 0xfae9_400f_u32 as i32;
 unsafe extern "C" {
     pub fn hv_vm_create(config: hv_vm_config_t) -> hv_return_t;
     pub fn hv_vm_destroy() -> hv_return_t;
+    pub fn hv_vcpu_create(
+        vcpu: *mut hv_vcpu_t,
+        exit: *mut *mut hv_vcpu_exit_t,
+        config: hv_vcpu_config_t,
+    ) -> hv_return_t;
+    pub fn hv_vcpu_destroy(vcpu: hv_vcpu_t) -> hv_return_t;
+    pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
+    pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: *mut u64) -> hv_return_t;
+    pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: u64) -> hv_return_t;
 }
