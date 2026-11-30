@@ -28,6 +28,8 @@ pub mod npdm;
 
 pub mod console;
 
+pub mod program;
+
 pub mod layout;
 
 pub mod loader;

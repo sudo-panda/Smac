@@ -49,6 +49,8 @@ impl fmt::Display for Lz4Error {
     }
 }
 
+impl std::error::Error for Lz4Error {}
+
 /// The match length that the low field of the token adds to.
 const MIN_MATCH: usize = 4;
 

@@ -141,6 +141,8 @@ impl fmt::Display for NpdmError {
     }
 }
 
+impl std::error::Error for NpdmError {}
+
 impl Npdm {
     pub fn parse(bytes: &[u8]) -> Result<Npdm, NpdmError> {
         if bytes.len() < META_SIZE {

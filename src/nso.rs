@@ -158,6 +158,8 @@ impl fmt::Display for NsoError {
     }
 }
 
+impl std::error::Error for NsoError {}
+
 impl Nso {
     pub fn parse(bytes: &[u8]) -> Result<Nso, NsoError> {
         if bytes.len() < HEADER_SIZE {
