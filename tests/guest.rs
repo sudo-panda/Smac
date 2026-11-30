@@ -70,6 +70,104 @@ guest_program!(
     "2:  .quad 0x55",
 );
 
+// The harness maps 16 KiB at 0x4000_0000, so 0x4001_0000 has no guest
+// memory.
+guest_program!(
+    load_from_unmapped_ipa,
+    "    movz x1, #0x4001, lsl #16",
+    "    ldr  x0, [x1, #8]",
+    "    hvc  #0",
+);
+
+guest_program!(
+    store_to_unmapped_ipa,
+    "    movz x1, #0x4001, lsl #16",
+    "    str  x0, [x1, #16]",
+    "    hvc  #0",
+);
+
+guest_program!(breakpoint, "brk #3");
+
+// Waits 10 seconds by the virtual counter, then stops: longer than the
+// watchdog DEADLINE.
+guest_program!(
+    wait_10_seconds,
+    "    mrs  x1, cntfrq_el0",
+    "    movz x2, #10",
+    "    mul  x1, x1, x2",
+    "    mrs  x2, cntvct_el0",
+    "    add  x1, x1, x2",
+    "1:  mrs  x2, cntvct_el0",
+    "    cmp  x2, x1",
+    "    b.lo 1b",
+    "    hvc  #0",
+);
+
+guest_program!(
+    unaligned_load,
+    "    adr  x1, 2f",
+    "    add  x1, x1, #1",
+    "    ldr  x0, [x1]       // the MMU is off, so this is Device memory",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 0",
+);
+
+// Programs for run_guest_with_mmu. See tests/common for the memory.
+
+guest_program!(
+    mmu_reads_and_writes,
+    "    mrs  x9, sctlr_el1",
+    "    movz x1, #0x4000, lsl #16",
+    "    add  x1, x1, #0x1000      // the first data page",
+    "    movz x2, #0x1234",
+    "    str  x2, [x1]",
+    "    ldr  x3, [x1]",
+    "    stp  x2, x3, [x1, #16]",
+    "    ldr  x4, [x1, #17]        // unaligned, which Normal memory allows",
+    "    add  x5, x1, #0x1000      // the second data page",
+    "    str  x2, [x5]",
+    "    ldr  x6, [x5]",
+    "    hvc  #0",
+);
+
+guest_program!(
+    mmu_load_from_unmapped_va,
+    "    movz x1, #0x4000, lsl #16",
+    "    add  x1, x1, #0x3000      // no stage 1 mapping",
+    "    ldr  x0, [x1, #8]",
+    "    hvc  #0",
+);
+
+guest_program!(
+    mmu_store_to_code,
+    "    adr  x1, .",
+    "    str  x0, [x1]             // the code page is read-only",
+    "    hvc  #0",
+);
+
+guest_program!(
+    mmu_jump_to_data,
+    "    movz x1, #0x4000, lsl #16",
+    "    add  x1, x1, #0x1000",
+    "    br   x1                   // the data page is not executable",
+);
+
+guest_program!(
+    mmu_store_without_memory,
+    "    movz x1, #0x4800, lsl #16",
+    "    str  x0, [x1, #16]",
+    "    hvc  #0",
+);
+
+guest_program!(
+    mmu_store_to_remapped_va,
+    "    movz x1, #0x4800, lsl #16",
+    "    add  x1, x1, #0x1000",
+    "    str  x0, [x1, #16]",
+    "    hvc  #0",
+);
+
 guest_program!(
     named_label_loop,
     "    movz x0, #3",
@@ -143,10 +241,21 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 }
 
 mod needs_vm {
-    use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+    use smac::hv::{Control, Error, Exit, HostCallHandler, Reg, Vcpu};
+    use smac::syndrome::{
+        EC_DATA_ABORT_LOWER, EC_DATA_ABORT_SAME, EC_INSTRUCTION_ABORT_SAME, FaultStatus, Syndrome,
+    };
 
-    use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
-    use super::{add_through_host, adrp_and_adr, counting_loop, el1_registers, sum_of_table};
+    use super::common::{
+        CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, LOAD_IPA, NO_MEMORY_VA, NoHostCalls, REMAPPED_IPA,
+        REMAPPED_VA, Registers, UNMAPPED_VA, run_guest, run_guest_with_mmu,
+    };
+    use super::{
+        add_through_host, adrp_and_adr, breakpoint, counting_loop, el1_registers,
+        load_from_unmapped_ipa, mmu_jump_to_data, mmu_load_from_unmapped_va, mmu_reads_and_writes,
+        mmu_store_to_code, mmu_store_to_remapped_va, mmu_store_without_memory,
+        store_to_unmapped_ipa, sum_of_table, unaligned_load, wait_10_seconds,
+    };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
     #[derive(Default)]
@@ -241,5 +350,202 @@ mod needs_vm {
         let registers = run_guest(adrp_and_adr(), &mut NoHostCalls).unwrap();
         assert_eq!(registers.x[0], registers.x[1]);
         assert_eq!(registers.x[2], 0x55);
+    }
+
+    /// Runs a program that must stop with a data abort exit, and returns the
+    /// syndrome, PC, virtual address and IPA.
+    fn data_abort(program: &[u8]) -> (Syndrome, u64, u64, u64) {
+        let error = run_guest(program, &mut NoHostCalls).unwrap_err();
+        let Error::Exception {
+            class,
+            syndrome,
+            pc,
+            virtual_address,
+            physical_address,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        assert_eq!(class, EC_DATA_ABORT_LOWER, "{error}");
+        (Syndrome(syndrome), pc, virtual_address, physical_address)
+    }
+
+    #[test]
+    fn load_from_unmapped_ipa_reports_the_address() {
+        let (syndrome, pc, address, ipa) = data_abort(load_from_unmapped_ipa());
+        assert!(matches!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Translation { .. })
+        ));
+        assert!(!syndrome.is_write());
+        // PC is the load, the second instruction.
+        assert_eq!(pc, LOAD_IPA + 4);
+        assert_eq!((address, ipa), (0x4001_0008, 0x4001_0008));
+    }
+
+    #[test]
+    fn store_to_unmapped_ipa_reports_the_address() {
+        let (syndrome, _, address, ipa) = data_abort(store_to_unmapped_ipa());
+        assert!(syndrome.is_write());
+        assert_eq!((address, ipa), (0x4001_0010, 0x4001_0010));
+    }
+
+    /// Runs a program that must end with a guest exception, and returns the
+    /// vector entry, the syndrome, the address and PC.
+    fn guest_exception(program: &[u8]) -> (u16, Syndrome, u64, u64) {
+        exception_from(run_guest(program, &mut NoHostCalls))
+    }
+
+    /// Like `guest_exception`, with the MMU on.
+    fn guest_exception_with_mmu(program: &[u8]) -> (u16, Syndrome, u64, u64) {
+        exception_from(run_guest_with_mmu(program, &mut NoHostCalls))
+    }
+
+    fn exception_from(result: Result<Registers, Error>) -> (u16, Syndrome, u64, u64) {
+        let error = result.unwrap_err();
+        let Error::GuestException {
+            entry,
+            syndrome,
+            address,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        (entry, Syndrome(syndrome), address, pc)
+    }
+
+    /// The vector entry for a synchronous exception at the current EL with
+    /// SP_ELx (offset 0x200): the guests run in EL1h.
+    const EL1H_SYNCHRONOUS: u16 = 4;
+
+    #[test]
+    fn breakpoint_is_a_guest_exception() {
+        let (entry, syndrome, _, pc) = guest_exception(breakpoint());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        // EC 0x3c: BRK. ISS bits [15:0] hold the immediate.
+        assert_eq!(syndrome.exception_class(), 0x3c);
+        assert_eq!(syndrome.0 & 0xffff, 3);
+        assert_eq!(pc, LOAD_IPA);
+    }
+
+    #[test]
+    fn unaligned_load_with_the_mmu_off_is_an_alignment_fault() {
+        let (entry, syndrome, address, pc) = guest_exception(unaligned_load());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), EC_DATA_ABORT_SAME);
+        assert_eq!(syndrome.fault_status(), Some(FaultStatus::Alignment));
+        // The quad is at offset 16; the load is the third instruction.
+        assert_eq!(address, LOAD_IPA + 16 + 1);
+        assert_eq!(pc, LOAD_IPA + 8);
+    }
+
+    #[test]
+    fn guest_that_runs_too_long_is_stopped() {
+        let start = std::time::Instant::now();
+        let error = run_guest(wait_10_seconds(), &mut NoHostCalls).unwrap_err();
+        let elapsed = start.elapsed();
+        let Error::UnexpectedExit {
+            exit: Exit::Canceled,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        let end = LOAD_IPA + wait_10_seconds().len() as u64;
+        assert!((LOAD_IPA..end).contains(&pc), "{error}");
+        // The time also includes the wait for the one-VM lock, so it has no
+        // upper limit.
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+    }
+
+    #[test]
+    fn guest_reads_and_writes_memory_through_the_mmu() {
+        let registers = run_guest_with_mmu(mmu_reads_and_writes(), &mut NoHostCalls).unwrap();
+        assert_eq!(registers.x[9] & 1, 1, "SCTLR_EL1.M is 0");
+        assert_eq!(registers.x[1], DATA_VA);
+        assert_eq!(registers.x[3], 0x1234);
+        // Bytes 17 to 24: the second byte of x2, six zeros, the first byte
+        // of x3.
+        assert_eq!(registers.x[4], 0x3400_0000_0000_0012);
+        assert_eq!(registers.x[6], 0x1234);
+    }
+
+    #[test]
+    fn load_from_unmapped_va_is_a_data_abort_with_the_address() {
+        let (entry, syndrome, address, pc) = guest_exception_with_mmu(mmu_load_from_unmapped_va());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), EC_DATA_ABORT_SAME);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Translation { level: 3 })
+        );
+        assert!(!syndrome.is_write());
+        assert_eq!(address, UNMAPPED_VA + 8);
+        assert_eq!(pc, CODE_VA + 8);
+    }
+
+    #[test]
+    fn store_to_read_only_page_is_a_permission_fault() {
+        let (_, syndrome, address, pc) = guest_exception_with_mmu(mmu_store_to_code());
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!((address, pc), (CODE_VA, CODE_VA + 4));
+    }
+
+    #[test]
+    fn fetch_from_data_page_is_a_permission_fault() {
+        let (_, syndrome, address, pc) = guest_exception_with_mmu(mmu_jump_to_data());
+        assert_eq!(syndrome.exception_class(), EC_INSTRUCTION_ABORT_SAME);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert_eq!((address, pc), (DATA_VA, DATA_VA));
+    }
+
+    #[test]
+    fn mapped_va_without_guest_memory_is_a_stage_2_data_abort() {
+        let error = run_guest_with_mmu(mmu_store_without_memory(), &mut NoHostCalls).unwrap_err();
+        let Error::Exception {
+            class,
+            syndrome,
+            virtual_address,
+            physical_address,
+            ..
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        assert_eq!(class, EC_DATA_ABORT_LOWER, "{error}");
+        assert!(Syndrome(syndrome).is_write());
+        assert_eq!(virtual_address, NO_MEMORY_VA + 16);
+        assert_eq!(physical_address, NO_MEMORY_VA + 16);
+    }
+
+    #[test]
+    fn stage_2_data_abort_gives_the_virtual_address_and_the_ipa() {
+        let error = run_guest_with_mmu(mmu_store_to_remapped_va(), &mut NoHostCalls).unwrap_err();
+        let Error::Exception {
+            virtual_address,
+            physical_address,
+            ..
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        assert_eq!(
+            (virtual_address, physical_address),
+            (REMAPPED_VA + 16, REMAPPED_IPA + 16)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("write at address 0x48001010, IPA 0x49000010"),
+            "{error}"
+        );
     }
 }

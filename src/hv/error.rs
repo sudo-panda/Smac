@@ -5,6 +5,8 @@
 use std::fmt;
 
 use super::{Exit, sys};
+use crate::syndrome::Syndrome;
+use crate::vectors;
 
 /// An error from the Hypervisor.framework wrappers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +24,24 @@ pub enum Error {
     BadMapping { ipa: u64, size: usize },
     /// A guest memory access is outside the mapping.
     OutOfRange { ipa: u64, len: usize },
-    /// The guest caused an exception that is not a host call.
-    Exception { class: u8, syndrome: u64, pc: u64 },
+    /// The guest caused an exception that is not a host call. For an abort,
+    /// the addresses are the faulting virtual address and IPA.
+    Exception {
+        class: u8,
+        syndrome: u64,
+        pc: u64,
+        virtual_address: u64,
+        physical_address: u64,
+    },
+    /// The guest took an exception at EL1, and the vector table entry
+    /// `entry` (see `crate::vectors`) made a host call. The syndrome, the
+    /// address and PC come from ESR_EL1, FAR_EL1 and ELR_EL1.
+    GuestException {
+        entry: u16,
+        syndrome: u64,
+        address: u64,
+        pc: u64,
+    },
     /// The vCPU stopped for a reason other than an exception.
     UnexpectedExit { exit: Exit, pc: u64 },
     /// A host call handler does not know the HVC immediate.
@@ -93,10 +111,46 @@ impl fmt::Display for Error {
                 class,
                 syndrome,
                 pc,
-            } => write!(
-                f,
-                "unexpected exception: EC {class:#04x}, syndrome {syndrome:#x}, PC {pc:#x}"
-            ),
+                virtual_address,
+                physical_address,
+            } => {
+                write!(
+                    f,
+                    "unexpected exception: EC {class:#04x}, syndrome {syndrome:#x}, PC {pc:#x}"
+                )?;
+                // An abort that exits to the host is a stage 2 abort. A
+                // stage 1 fault goes to the guest's EL1.
+                let syndrome = Syndrome(*syndrome);
+                write_abort(f, "stage 2 ", syndrome, *virtual_address)?;
+                if syndrome.is_abort() {
+                    if syndrome.is_stage_1_walk() {
+                        write!(
+                            f,
+                            " on a stage 1 table walk, table IPA {physical_address:#x}"
+                        )?;
+                    } else {
+                        write!(f, ", IPA {physical_address:#x}")?;
+                    }
+                }
+                Ok(())
+            }
+            Error::GuestException {
+                entry,
+                syndrome,
+                address,
+                pc,
+            } => {
+                let offset = u64::from(*entry) * vectors::ENTRY_SIZE;
+                write!(
+                    f,
+                    "guest {} (vector offset {offset:#05x}): EC {:#04x}, syndrome {syndrome:#x}, \
+                     PC {pc:#x}",
+                    vectors::describe(*entry),
+                    Syndrome(*syndrome).exception_class()
+                )?;
+                // A stage 1 fault: the guest took it at EL1.
+                write_abort(f, "", Syndrome(*syndrome), *address)
+            }
             Error::UnexpectedExit { exit, pc } => {
                 write!(f, "unexpected vCPU exit {exit:?} at PC {pc:#x}")
             }
@@ -105,6 +159,24 @@ impl fmt::Display for Error {
             }
         }
     }
+}
+
+/// Writes the fault status, the access and the address of an abort.
+/// `stage` comes before the fault status, for example "stage 2 ".
+fn write_abort(
+    f: &mut fmt::Formatter<'_>,
+    stage: &str,
+    syndrome: Syndrome,
+    address: u64,
+) -> fmt::Result {
+    if let Some(status) = syndrome.fault_status() {
+        let access = if syndrome.is_write() { ", write" } else { "" };
+        write!(f, ": {stage}{status}{access}")?;
+        if syndrome.address_is_valid() {
+            write!(f, " at address {address:#x}")?;
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for Error {}
@@ -175,11 +247,50 @@ mod tests {
         let exception = Error::Exception {
             class: 0x20,
             syndrome: 0x8200_0006,
-            pc: 0x8000_0000,
+            pc: 0x1000_0000,
+            virtual_address: 0x1000_0000,
+            physical_address: 0x8000_0000,
         };
         assert_eq!(
             exception.to_string(),
-            "unexpected exception: EC 0x20, syndrome 0x82000006, PC 0x80000000"
+            "unexpected exception: EC 0x20, syndrome 0x82000006, PC 0x10000000: stage 2 \
+             translation fault, level 2 at address 0x10000000, IPA 0x80000000"
+        );
+        let store = Error::Exception {
+            class: 0x24,
+            syndrome: 0x93c2_8046,
+            pc: 0x4000_0004,
+            virtual_address: 0x4800_1010,
+            physical_address: 0x4900_0010,
+        };
+        assert_eq!(
+            store.to_string(),
+            "unexpected exception: EC 0x24, syndrome 0x93c28046, PC 0x40000004: stage 2 \
+             translation fault, level 2, write at address 0x48001010, IPA 0x49000010"
+        );
+        let walk = Error::Exception {
+            class: 0x24,
+            syndrome: 0x9200_0087,
+            pc: 0x4000_0000,
+            virtual_address: 0x8000_0000,
+            physical_address: 0x4003_4000,
+        };
+        assert_eq!(
+            walk.to_string(),
+            "unexpected exception: EC 0x24, syndrome 0x92000087, PC 0x40000000: stage 2 \
+             translation fault, level 3 at address 0x80000000 on a stage 1 table walk, table \
+             IPA 0x40034000"
+        );
+        let breakpoint = Error::Exception {
+            class: 0x3c,
+            syndrome: 0xf200_0000,
+            pc: 0x4000_0000,
+            virtual_address: 0,
+            physical_address: 0,
+        };
+        assert_eq!(
+            breakpoint.to_string(),
+            "unexpected exception: EC 0x3c, syndrome 0xf2000000, PC 0x40000000"
         );
         let exit = Error::UnexpectedExit {
             exit: Exit::VtimerActivated,
@@ -191,6 +302,46 @@ mod tests {
         );
         let call = Error::UnimplementedHostCall { immediate: 5 };
         assert_eq!(call.to_string(), "unimplemented host call hvc #0x5");
+    }
+
+    #[test]
+    fn messages_for_guest_exceptions() {
+        let load = Error::GuestException {
+            entry: 4,
+            syndrome: 0x9600_0007,
+            address: 0x4000_3008,
+            pc: 0x4000_0008,
+        };
+        assert_eq!(
+            load.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x25, syndrome 0x96000007, PC 0x40000008: translation fault, level 3 at \
+             address 0x40003008"
+        );
+        // A synchronous external abort with FnV set: FAR_EL1 is not valid,
+        // so the message has no address.
+        let external = Error::GuestException {
+            entry: 4,
+            syndrome: 0x9600_0410,
+            address: 0x1234,
+            pc: 0x4000_0004,
+        };
+        assert_eq!(
+            external.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x25, syndrome 0x96000410, PC 0x40000004: fault status 0x10"
+        );
+        let breakpoint = Error::GuestException {
+            entry: 4,
+            syndrome: 0xf200_0003,
+            address: 0,
+            pc: 0x4000_0000,
+        };
+        assert_eq!(
+            breakpoint.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x3c, syndrome 0xf2000003, PC 0x40000000"
+        );
     }
 
     #[test]
