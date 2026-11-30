@@ -48,6 +48,8 @@ pub enum Error {
     UnimplementedHostCall { immediate: u16 },
     /// The handler does not implement this SVC.
     UnimplementedSvc { number: u16 },
+    /// EL0 cannot read `len` bytes at the guest virtual address `va`.
+    InvalidUserAddress { va: u64, len: u64 },
 }
 
 /// Converts the return code of a Hypervisor.framework call.
@@ -160,6 +162,9 @@ impl fmt::Display for Error {
                 write!(f, "unimplemented host call hvc #{immediate:#x}")
             }
             Error::UnimplementedSvc { number } => write!(f, "unimplemented SVC {number:#04x}"),
+            Error::InvalidUserAddress { va, len } => {
+                write!(f, "EL0 cannot read {len:#x} bytes at VA {va:#x}")
+            }
         }
     }
 }
@@ -309,6 +314,14 @@ mod tests {
         assert_eq!(svc.to_string(), "unimplemented SVC 0x29");
         let small = Error::UnimplementedSvc { number: 7 };
         assert_eq!(small.to_string(), "unimplemented SVC 0x07");
+        let address = Error::InvalidUserAddress {
+            va: 0x4002_0000,
+            len: 4,
+        };
+        assert_eq!(
+            address.to_string(),
+            "EL0 cannot read 0x4 bytes at VA 0x40020000"
+        );
     }
 
     #[test]

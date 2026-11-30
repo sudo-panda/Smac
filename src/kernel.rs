@@ -1,0 +1,203 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The HLE kernel: Rust code that replaces the Horizon kernel calls (SVCs)
+//! of one process.
+//!
+//! The SVC numbers and calling conventions come from the libnx source:
+//! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
+
+use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+
+/// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
+pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcOutputDebugString (`svc 0x27` in libnx svc.s). X0 is the address of
+/// the text and X1 its size in bytes. W0 returns a Result code.
+pub const SVC_OUTPUT_DEBUG_STRING: u16 = 0x27;
+
+/// The Horizon Result code for success.
+const RESULT_SUCCESS: u64 = 0;
+
+/// The kernel reads guest buffers in pieces of this size, so that the size
+/// that the guest gives cannot make the host allocate more memory than the
+/// guest can read.
+const READ_CHUNK: usize = 4096;
+
+/// Guest memory as EL0 sees it.
+pub trait UserMemory {
+    /// Copies the bytes at the guest virtual address `va` into `bytes`.
+    /// Returns [`Error::InvalidUserAddress`] if EL0 cannot read all of them.
+    fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error>;
+}
+
+/// The kernel of one process: it handles the SVCs of the process.
+pub struct Kernel<M> {
+    memory: M,
+    debug_output: Vec<String>,
+    exited: bool,
+}
+
+impl<M: UserMemory> Kernel<M> {
+    pub fn new(memory: M) -> Kernel<M> {
+        Kernel {
+            memory,
+            debug_output: Vec::new(),
+            exited: false,
+        }
+    }
+
+    /// The texts from svcOutputDebugString, in order. Bytes that are not
+    /// UTF-8 become U+FFFD.
+    pub fn debug_output(&self) -> &[String] {
+        &self.debug_output
+    }
+
+    /// True after svcExitProcess.
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+
+    fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let bytes = read_user_bytes(&self.memory, address, size)?;
+        self.debug_output
+            .push(String::from_utf8_lossy(&bytes).into_owned());
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
+        Ok(Control::Continue)
+    }
+}
+
+/// Reads `size` bytes at the guest virtual address `address`, in pieces of
+/// `READ_CHUNK` bytes.
+fn read_user_bytes(memory: &impl UserMemory, address: u64, size: u64) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; READ_CHUNK];
+    while (bytes.len() as u64) < size {
+        let offset = bytes.len() as u64;
+        let len = (size - offset).min(READ_CHUNK as u64) as usize;
+        let va = address
+            .checked_add(offset)
+            .ok_or(Error::InvalidUserAddress {
+                va: address,
+                len: size,
+            })?;
+        memory.read(va, &mut chunk[..len])?;
+        bytes.extend_from_slice(&chunk[..len]);
+    }
+    Ok(bytes)
+}
+
+impl<M: UserMemory> HostCallHandler for Kernel<M> {
+    fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+        Err(Error::UnimplementedHostCall { immediate })
+    }
+
+    fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+        match number {
+            SVC_EXIT_PROCESS => {
+                self.exited = true;
+                Ok(Control::Stop)
+            }
+            SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
+            _ => Err(Error::UnimplementedSvc { number }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
+    /// read.
+    struct FakeMemory {
+        base: u64,
+        size: u64,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl FakeMemory {
+        fn new(base: u64, size: u64) -> FakeMemory {
+            FakeMemory {
+                base,
+                size,
+                reads: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl UserMemory for FakeMemory {
+        fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            // A broken read loop fails here, and does not run and allocate
+            // for ever.
+            assert!(self.reads.borrow().len() < 64, "more than 64 reads");
+            self.reads.borrow_mut().push((va, bytes.len()));
+            let invalid = Error::InvalidUserAddress {
+                va,
+                len: bytes.len() as u64,
+            };
+            let offset = va.checked_sub(self.base).ok_or(invalid.clone())?;
+            if offset + bytes.len() as u64 > self.size {
+                return Err(invalid);
+            }
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = ((offset + i as u64) % 251) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    fn pattern(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn reads_in_4_kib_pieces() {
+        let memory = FakeMemory::new(0x1000, 0x2000);
+        let bytes = read_user_bytes(&memory, 0x1000, 5000).unwrap();
+        assert_eq!(bytes, pattern(5000));
+        assert_eq!(*memory.reads.borrow(), [(0x1000, 4096), (0x2000, 904)]);
+    }
+
+    #[test]
+    fn size_zero_reads_nothing() {
+        let memory = FakeMemory::new(0x1000, 0x1000);
+        assert_eq!(read_user_bytes(&memory, 0, 0).unwrap(), []);
+        assert!(memory.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn stops_at_the_first_piece_that_cannot_be_read() {
+        // A huge size: the read stops after the memory, so the host does
+        // not allocate the size.
+        let memory = FakeMemory::new(0x1000, 0x2000);
+        let error = read_user_bytes(&memory, 0x1000, u64::MAX).unwrap_err();
+        assert_eq!(
+            error,
+            Error::InvalidUserAddress {
+                va: 0x3000,
+                len: 4096
+            }
+        );
+        assert_eq!(memory.reads.borrow().len(), 3);
+    }
+
+    #[test]
+    fn address_that_wraps_is_an_error() {
+        let base = u64::MAX - 0xfff;
+        let memory = FakeMemory::new(base, 0x1000);
+        let error = read_user_bytes(&memory, base, 0x2000).unwrap_err();
+        assert_eq!(
+            error,
+            Error::InvalidUserAddress {
+                va: base,
+                len: 0x2000
+            }
+        );
+    }
+}

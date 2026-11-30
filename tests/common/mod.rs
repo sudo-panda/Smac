@@ -15,6 +15,7 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
+use smac::kernel::{Kernel, UserMemory};
 use smac::mmu::{self, Access, PageTables};
 use smac::{boot, vectors};
 
@@ -79,6 +80,9 @@ fn stage_1_tables(mode: Mode) -> PageTables {
     tables.map_identity(CODE_VA, page, code).unwrap();
     tables.map_identity(DATA_VA, 2 * page, data).unwrap();
     tables
+        .map_identity(KERNEL_DATA_VA, page, Access::ReadWrite)
+        .unwrap();
+    tables
         .map_identity(VECTORS_IPA, page, Access::ReadExecute)
         .unwrap();
     tables.map_identity(NO_MEMORY_VA, page, data).unwrap();
@@ -122,6 +126,10 @@ pub const CODE_VA: u64 = LOAD_IPA;
 pub const DATA_VA: u64 = LOAD_IPA + 0x1000;
 /// A page of guest memory that the stage 1 tables do not map.
 pub const UNMAPPED_VA: u64 = LOAD_IPA + 0x3000;
+/// A read and write page of guest memory that only EL1 can access.
+pub const KERNEL_DATA_VA: u64 = LOAD_IPA + 0x4000;
+/// The size of the guest memory at `LOAD_IPA`.
+pub const RAM_SIZE: usize = 2 * PAGE_SIZE;
 /// A read and write page in the stage 1 tables with no guest memory behind
 /// it, so an access is a stage 2 fault.
 pub const NO_MEMORY_VA: u64 = 0x4800_0000;
@@ -153,7 +161,69 @@ pub fn run_el0_guest(
     run(program, handler, Mode::El0)
 }
 
-/// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
+/// What `run_el0_process` gives back.
+pub struct Process {
+    pub result: Result<Registers, Error>,
+    /// The texts from svcOutputDebugString.
+    pub debug_output: Vec<String>,
+    /// True after svcExitProcess.
+    pub exited: bool,
+}
+
+/// Like `run_el0_guest`, with the HLE kernel (`smac::kernel`) as the
+/// handler. The kernel reads guest memory through the stage 1 tables.
+pub fn run_el0_process(program: &[u8]) -> Result<Process, Error> {
+    let _lock = one_vm();
+    let vm = Vm::new()?;
+    let mut guest = boot(&vm, program, Mode::El0)?;
+    let memory = RunMemory {
+        tables: guest.tables.as_ref().unwrap(),
+        ram: &guest.ram,
+    };
+    let mut kernel = Kernel::new(memory);
+    let result = execute(&mut guest.vcpu, &mut kernel);
+    Ok(Process {
+        result,
+        debug_output: kernel.debug_output().to_vec(),
+        exited: kernel.exited(),
+    })
+}
+
+/// The guest memory of a run as EL0 sees it: the stage 1 tables translate
+/// each address, and the page must be readable at EL0 and be in the RAM at
+/// `LOAD_IPA`.
+struct RunMemory<'a, 'vm> {
+    tables: &'a PageTables,
+    ram: &'a GuestMemory<'vm>,
+}
+
+impl UserMemory for RunMemory<'_, '_> {
+    fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        let invalid = Error::InvalidUserAddress {
+            va,
+            len: bytes.len() as u64,
+        };
+        let mut done = 0;
+        while done < bytes.len() {
+            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
+            let translation = self
+                .tables
+                .translate(address)
+                .filter(|translation| translation.access.user_can_read())
+                .ok_or(invalid.clone())?;
+            let in_page = (mmu::GRANULE - address % mmu::GRANULE) as usize;
+            let len = in_page.min(bytes.len() - done);
+            self.ram
+                .read(translation.ipa, &mut bytes[done..done + len])
+                .map_err(|_| invalid.clone())?;
+            done += len;
+        }
+        Ok(())
+    }
+}
+
+/// Boots `program` in `RAM_SIZE` bytes of read, write and execute guest
+/// memory at `LOAD_IPA`, in
 /// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
 /// `handler`. Returns the registers at the `hvc #0`. An exception that the
 /// guest takes at EL1 goes to the vector table at `VECTORS_IPA`, and the run
@@ -167,14 +237,28 @@ pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<R
 fn run(program: &[u8], handler: &mut impl HostCallHandler, mode: Mode) -> Result<Registers, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
+    let mut guest = boot(&vm, program, mode)?;
+    execute(&mut guest.vcpu, handler)
+}
+
+/// The VM state of a run.
+struct Guest<'vm> {
+    ram: GuestMemory<'vm>,
+    _vectors: GuestMemory<'vm>,
+    tables: Option<PageTables>,
+    _table_memory: Option<GuestMemory<'vm>>,
+    vcpu: Vcpu<'vm>,
+}
+
+fn boot<'vm>(vm: &'vm Vm, program: &[u8], mode: Mode) -> Result<Guest<'vm>, Error> {
     let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
-    let mut memory = GuestMemory::new(&vm, LOAD_IPA, PAGE_SIZE, permissions)?;
+    let mut memory = GuestMemory::new(vm, LOAD_IPA, RAM_SIZE, permissions)?;
     memory.write(LOAD_IPA, program)?;
     let execute = Permissions::READ | Permissions::EXECUTE;
-    let mut vector_memory = GuestMemory::new(&vm, VECTORS_IPA, PAGE_SIZE, execute)?;
+    let mut vector_memory = GuestMemory::new(vm, VECTORS_IPA, PAGE_SIZE, execute)?;
     vector_memory.write(VECTORS_IPA, &vectors::table())?;
     vector_memory.write(BOOT_VA, &boot::stub())?;
-    let mut vcpu = Vcpu::new(&vm)?;
+    let mut vcpu = Vcpu::new(vm)?;
     vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
     vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
     if mode == Mode::El0 {
@@ -184,22 +268,33 @@ fn run(program: &[u8], handler: &mut impl HostCallHandler, mode: Mode) -> Result
     } else {
         vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     }
-    let _table_memory = if mode != Mode::MmuOff {
+    let (tables, table_memory) = if mode != Mode::MmuOff {
         assert!(
             program.len() <= 0x1000,
             "the program does not fit in the code page"
         );
         let tables = stage_1_tables(mode);
-        let mut table_memory = GuestMemory::new(&vm, TABLES_IPA, PAGE_SIZE, Permissions::READ)?;
+        let mut table_memory = GuestMemory::new(vm, TABLES_IPA, PAGE_SIZE, Permissions::READ)?;
         table_memory.write(TABLES_IPA, &tables.bytes())?;
         vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
         vcpu.set_sys_reg(SysReg::TCR_EL1, mmu::TCR_EL1)?;
         vcpu.set_sys_reg(SysReg::TTBR0_EL1, tables.root())?;
         vcpu.set_sys_reg(SysReg::SCTLR_EL1, mmu::SCTLR_EL1)?;
-        Some(table_memory)
+        (Some(tables), Some(table_memory))
     } else {
-        None
+        (None, None)
     };
+    Ok(Guest {
+        ram: memory,
+        _vectors: vector_memory,
+        tables,
+        _table_memory: table_memory,
+        vcpu,
+    })
+}
+
+/// Runs the vCPU with the watchdog until the handler stops it or an error.
+fn execute(vcpu: &mut Vcpu<'_>, handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
     let canceler = vcpu.canceler();
     let (finished, wait_for_finish) = mpsc::channel::<()>();
     thread::scope(|scope| {
@@ -211,7 +306,7 @@ fn run(program: &[u8], handler: &mut impl HostCallHandler, mode: Mode) -> Result
                 canceler.cancel().unwrap();
             }
         });
-        let result = run_until_stop(&mut vcpu, &mut StopAtHvc0(handler));
+        let result = run_until_stop(vcpu, &mut StopAtHvc0(handler));
         // The watchdog then stops waiting. If it already canceled the vCPU,
         // the vCPU is destroyed before it runs again.
         let _ = finished.send(());
