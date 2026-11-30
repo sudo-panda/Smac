@@ -27,6 +27,11 @@ mod needs_devkitpro {
         Nro::parse(&homebrew::nro("service")).unwrap();
     }
 
+    #[test]
+    fn threads_builds_into_an_nro_that_smac_parses() {
+        Nro::parse(&homebrew::nro("threads")).unwrap();
+    }
+
     mod needs_vm {
         use smac::hv::Error;
         use smac::layout::{CODE_START, STACK_REGION};
@@ -109,6 +114,27 @@ mod needs_devkitpro {
                 }
             );
             assert_eq!(error.to_string(), "unimplemented smac:t command 1");
+        }
+
+        /// The milestone 7 test: the program starts two threads with libnx
+        /// threadCreate, on cores 0 and 1. Each thread marks that it runs,
+        /// then spins until it sees the other thread run, for at most one
+        /// second of the system counter.
+        /// Neither thread lets another thread run on its core, so both see
+        /// the other one only if the two cores run them at the same time.
+        #[test]
+        fn threads_run_at_the_same_time_on_two_cores() {
+            let run = run_nro(&homebrew::nro("threads")).unwrap();
+            assert_eq!(run.debug_output, ["saw the other thread: 1 1"]);
+            run.result.unwrap();
+            // svcCreateThread (0x08): W4 is the priority and W5 the core.
+            let creates: Vec<[u64; 2]> = run
+                .svc_history
+                .iter()
+                .filter(|call| call.number == 0x08)
+                .map(|call| [call.args[4], call.args[5]])
+                .collect();
+            assert_eq!(creates, [[0x2c, 0], [0x2c, 1]]);
         }
     }
 }
