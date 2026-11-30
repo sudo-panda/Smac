@@ -5,3 +5,6 @@
 //! Smac is a Nintendo Switch 2 emulator for macOS on Apple silicon.
 
 pub mod syndrome;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod hv;
