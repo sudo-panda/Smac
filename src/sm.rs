@@ -107,11 +107,9 @@ mod tests {
         Request {
             message_type: 4,
             pid: Some(0x51),
-            copy_handles: vec![],
-            move_handles: vec![],
-            buffers: [0; 5],
             command,
             data: data.to_vec(),
+            ..Request::default()
         }
     }
 

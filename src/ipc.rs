@@ -29,22 +29,36 @@ const CMIF_IN_MAGIC: u32 = u32::from_le_bytes(*b"SFCI");
 const CMIF_OUT_MAGIC: u32 = u32::from_le_bytes(*b"SFCO");
 const CMIF_HEADER_SIZE: usize = 0x10;
 
-/// The size of a pointer (X) descriptor, and of a send (A), receive (B)
-/// or exchange (W) descriptor.
+/// The size of a pointer (X) descriptor, of a send (A), receive (B) or
+/// exchange (W) descriptor, and of a receive list (C) descriptor.
 const POINTER_SIZE: usize = 8;
 const MAP_SIZE: usize = 12;
+const RECEIVE_LIST_SIZE: usize = 8;
+
+/// A buffer of a request: `size` bytes at the guest virtual address
+/// `address`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Buffer {
+    pub address: u64,
+    pub size: u64,
+}
 
 /// A request that a client sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub message_type: u16,
     /// The process ID, if the client asked the kernel to send it.
     pub pid: Option<u64>,
     pub copy_handles: Vec<u32>,
     pub move_handles: Vec<u32>,
-    /// The number of buffer descriptors: pointer (X), send (A), receive
-    /// (B), exchange (W) and receive list (C).
-    pub buffers: [usize; 5],
+    /// The pointer (X) buffers, in the order of their descriptors.
+    pub pointers: Vec<Buffer>,
+    /// The send (A), receive (B) and exchange (W) buffers.
+    pub sends: Vec<Buffer>,
+    pub receives: Vec<Buffer>,
+    pub exchanges: Vec<Buffer>,
+    /// The receive list (C) buffers.
+    pub receive_list: Vec<Buffer>,
     /// The CMIF method ID, for a request or a control message.
     pub command: u32,
     /// The CMIF input parameters: the raw data after the CMIF header.
@@ -92,24 +106,19 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
     let header1 = word(4);
     let message_type = header0 as u16;
     let field = |value: u32, shift: u32, bits: u32| ((value >> shift) & ((1 << bits) - 1)) as usize;
-    let buffers = [
-        field(header0, 16, 4),
+    let pointers = field(header0, 16, 4);
+    let maps = [
         field(header0, 20, 4),
         field(header0, 24, 4),
         field(header0, 28, 4),
-        receive_list_count(field(header1, 10, 4)),
     ];
+    let receive_list = receive_list_count(field(header1, 10, 4));
     let raw_words = field(header1, 0, 10);
     let has_special = header1 >> 31 != 0;
     let mut offset = 8;
     let mut request = Request {
         message_type,
-        pid: None,
-        copy_handles: Vec::new(),
-        move_handles: Vec::new(),
-        buffers,
-        command: 0,
-        data: Vec::new(),
+        ..Request::default()
     };
     if has_special {
         let special = word(offset);
@@ -130,10 +139,32 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
             offset += 4;
         }
     }
-    offset += POINTER_SIZE * buffers[0] + MAP_SIZE * (buffers[1] + buffers[2] + buffers[3]);
-    let raw_end = offset + 4 * raw_words;
-    if raw_end > MESSAGE_SIZE {
+    let raw_start = offset + POINTER_SIZE * pointers + MAP_SIZE * maps.iter().sum::<usize>();
+    let raw_end = raw_start + 4 * raw_words;
+    if raw_end + RECEIVE_LIST_SIZE * receive_list > MESSAGE_SIZE {
         return Err(MessageError::TooLong);
+    }
+    for _ in 0..pointers {
+        request
+            .pointers
+            .push(pointer_buffer(word(offset), word(offset + 4)));
+        offset += POINTER_SIZE;
+    }
+    for (count, list) in maps.into_iter().zip([
+        &mut request.sends,
+        &mut request.receives,
+        &mut request.exchanges,
+    ]) {
+        for _ in 0..count {
+            list.push(map_buffer(word(offset), word(offset + 4), word(offset + 8)));
+            offset += MAP_SIZE;
+        }
+    }
+    for i in 0..receive_list {
+        let at = raw_end + RECEIVE_LIST_SIZE * i;
+        request
+            .receive_list
+            .push(receive_list_buffer(word(at), word(at + 4)));
     }
     match message_type {
         TYPE_CLOSE => Ok(request),
@@ -147,6 +178,43 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
             Ok(request)
         }
         other => Err(MessageError::UnsupportedType(other)),
+    }
+}
+
+/// The buffer of a pointer (X) descriptor: HipcStaticDescriptor in libnx
+/// nx/include/switch/sf/hipc.h, Pointer0Tag and Pointer1Tag on the
+/// Switchbrew HIPC page. The address has bits 32 to 35 at bits 12 to 15
+/// and bits 36 and up at bits 6 to 11, and the size is bits 16 to 31.
+fn pointer_buffer(word0: u32, word1: u32) -> Buffer {
+    let word0 = u64::from(word0);
+    Buffer {
+        address: u64::from(word1) | ((word0 >> 12) & 0xf) << 32 | ((word0 >> 6) & 0x3f) << 36,
+        size: word0 >> 16,
+    }
+}
+
+/// The buffer of a send, receive or exchange descriptor:
+/// HipcBufferDescriptor in libnx hipc.h, Map0Tag to Map2Tag on the
+/// Switchbrew HIPC page. The third word has the mode at bits 0 and 1,
+/// address bits 36 and up at bits 2 to 23, size bits 32 to 35 at bits 24
+/// to 27, and address bits 32 to 35 at bits 28 to 31.
+fn map_buffer(size_low: u32, address_low: u32, word2: u32) -> Buffer {
+    let word2 = u64::from(word2);
+    Buffer {
+        address: u64::from(address_low) | (word2 >> 28) << 32 | ((word2 >> 2) & 0x3f_ffff) << 36,
+        size: u64::from(size_low) | ((word2 >> 24) & 0xf) << 32,
+    }
+}
+
+/// The buffer of a receive list descriptor: HipcRecvListEntry in libnx
+/// hipc.h, ReceiveList0Tag and ReceiveList1Tag on the Switchbrew HIPC
+/// page. The second word has address bits 32 and up at bits 0 to 15, and
+/// the size at bits 16 to 31.
+fn receive_list_buffer(address_low: u32, word1: u32) -> Buffer {
+    let word1 = u64::from(word1);
+    Buffer {
+        address: u64::from(address_low) | (word1 & 0xffff) << 32,
+        size: word1 >> 16,
     }
 }
 
@@ -298,24 +366,63 @@ mod tests {
         assert_eq!(request.message_type, TYPE_CLOSE);
     }
 
+    /// A request with one buffer of each kind, as libnx hipcMakeRequest
+    /// lays them out: the X, A, B and W descriptors after HeaderData, then
+    /// the raw data, then the C descriptor (receive list mode 2: one
+    /// descriptor). The addresses use more than 32 bits.
     #[test]
-    fn counts_the_buffer_descriptors() {
-        let mut message = request(5, false, &[], &[]);
-        // One X, two A and one B descriptor, and receive list mode 3: one C
-        // descriptor. The raw data moves after the X, A and B descriptors.
-        let header0 = 4 | 1 << 16 | 2 << 20 | 1 << 24;
+    fn parses_the_buffer_descriptors() {
+        let mut message = [0; MESSAGE_SIZE];
+        let mut put = |offset: usize, value: u32| {
+            message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0, 4 | 1 << 16 | 1 << 20 | 1 << 24 | 1 << 28);
         let raw_words = 8;
-        let header1 = raw_words | 3 << 10;
-        message.fill(0);
-        message[0..4].copy_from_slice(&(header0 as u32).to_le_bytes());
-        message[4..8].copy_from_slice(&(header1 as u32).to_le_bytes());
-        let raw: usize = 8 + 8 + 3 * 12;
+        put(4, raw_words | 2 << 10);
+        // X: index 1, address 0x7a_5678_9abc (high 0x7, mid 0xa), size 0x40.
+        put(8, 1 | 0x7 << 6 | 0xa << 12 | 0x40 << 16);
+        put(12, 0x5678_9abc);
+        // A: size 0x1_0000_0010, address 0x23_1111_2220 (high 0x2, mid 0x3),
+        // mode 1.
+        put(16, 0x10);
+        put(20, 0x1111_2220);
+        put(24, 1 | 0x2 << 2 | 0x1 << 24 | 0x3 << 28);
+        // B: size 0x2000 at 0x80_0000_1000.
+        put(28, 0x2000);
+        put(32, 0x1000);
+        put(36, 0x8 << 2);
+        // W: size 0x30 at 0x4000.
+        put(40, 0x30);
+        put(44, 0x4000);
+        put(48, 0);
+        let raw: usize = 52;
         let cmif = raw.next_multiple_of(16);
         message[cmif..cmif + 4].copy_from_slice(b"SFCI");
         message[cmif + 8] = 5;
+        // C after the raw data: size 0x80 at 0x12_3456_7000.
+        let receive = raw + 4 * raw_words as usize;
+        message[receive..receive + 4].copy_from_slice(&0x3456_7000_u32.to_le_bytes());
+        message[receive + 4..receive + 8].copy_from_slice(&(0x12_u32 | 0x80 << 16).to_le_bytes());
         let request = parse_request(&message, 0x51).unwrap();
-        assert_eq!(request.buffers, [1, 2, 1, 0, 1]);
+        let buffer = |address, size| Buffer { address, size };
+        assert_eq!(request.pointers, [buffer(0x7a_5678_9abc, 0x40)]);
+        assert_eq!(request.sends, [buffer(0x23_1111_2220, 0x1_0000_0010)]);
+        assert_eq!(request.receives, [buffer(0x80_0000_1000, 0x2000)]);
+        assert_eq!(request.exchanges, [buffer(0x4000, 0x30)]);
+        assert_eq!(request.receive_list, [buffer(0x12_3456_7000, 0x80)]);
         assert_eq!(request.command, 5);
+    }
+
+    #[test]
+    fn descriptors_must_fit_in_the_message() {
+        // 15 descriptors of each map kind: 540 bytes.
+        let message = message_with(4 | 0xf << 20 | 0xf << 24 | 0xf << 28, 0, 0, 0);
+        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+        // One receive list descriptor (mode 2) after raw data that ends at
+        // 0x100.
+        let mut message = request(1, false, &[], &[]);
+        message[4..6].copy_from_slice(&(0x3e_u16 | 2 << 10).to_le_bytes());
+        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
     }
 
     /// Writes HeaderData, a special header with `copies` copy handles
@@ -368,10 +475,10 @@ mod tests {
     fn a_pointer_descriptor_has_8_bytes_and_an_exchange_descriptor_12() {
         // One X descriptor: the raw data starts at 16.
         let request = parse_request(&message_with(4 | 1 << 16, 0, 0, 8), 0x51).unwrap();
-        assert_eq!((request.buffers, request.command), ([1, 0, 0, 0, 0], 9));
+        assert_eq!((request.pointers.len(), request.command), (1, 9));
         // One W descriptor: the raw data starts at 20, the CMIF header at 32.
         let request = parse_request(&message_with(4 | 1 << 28, 0, 0, 12), 0x51).unwrap();
-        assert_eq!((request.buffers, request.command), ([0, 0, 0, 1, 0], 9));
+        assert_eq!((request.exchanges.len(), request.command), (1, 9));
     }
 
     #[test]

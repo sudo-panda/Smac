@@ -1629,11 +1629,9 @@ mod tests {
         let request = |message_type, command| Request {
             message_type,
             pid: None,
-            copy_handles: vec![],
-            move_handles: vec![],
-            buffers: [0; 5],
             command,
             data: vec![],
+            ..Request::default()
         };
         let sm = Sm::default();
         assert_eq!(
