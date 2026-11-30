@@ -235,6 +235,33 @@ mod needs_vm {
         );
     }
 
+    /// The resident memory of this process in bytes, from `ps`.
+    fn resident_bytes() -> u64 {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let kib: u64 = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        kib * 1024
+    }
+
+    #[test]
+    fn memory_that_the_guest_cannot_execute_takes_host_pages_only_when_used() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let size = 256 << 20;
+        let before = resident_bytes();
+        let read_write = Permissions::READ | Permissions::WRITE;
+        let mut memory = GuestMemory::new(&vm, IPA, size, read_write).unwrap();
+        memory.write(IPA + size as u64 - 4, &[1, 2, 3, 4]).unwrap();
+        let more = resident_bytes().saturating_sub(before);
+        assert!(more < 64 << 20, "{} MiB more resident memory", more >> 20);
+    }
+
     #[test]
     fn unaligned_mapping_is_an_error() {
         let _lock = one_vm();
