@@ -88,6 +88,21 @@ guest_program!(
 
 guest_program!(breakpoint, "brk #3");
 
+// Waits 10 seconds by the virtual counter, then stops: longer than the
+// watchdog DEADLINE.
+guest_program!(
+    wait_10_seconds,
+    "    mrs  x1, cntfrq_el0",
+    "    movz x2, #10",
+    "    mul  x1, x1, x2",
+    "    mrs  x2, cntvct_el0",
+    "    add  x1, x1, x2",
+    "1:  mrs  x2, cntvct_el0",
+    "    cmp  x2, x1",
+    "    b.lo 1b",
+    "    hvc  #0",
+);
+
 guest_program!(
     unaligned_load,
     "    adr  x1, 2f",
@@ -171,13 +186,14 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 }
 
 mod needs_vm {
-    use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+    use smac::hv::{Control, Error, Exit, HostCallHandler, Reg, Vcpu};
     use smac::syndrome::{EC_DATA_ABORT_LOWER, EC_DATA_ABORT_SAME, FaultStatus, Syndrome};
 
-    use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
+    use super::common::{CPSR_EL1H, DEADLINE, LOAD_IPA, NoHostCalls, run_guest};
     use super::{
         add_through_host, adrp_and_adr, breakpoint, counting_loop, el1_registers,
         load_from_unmapped_ipa, store_to_unmapped_ipa, sum_of_table, unaligned_load,
+        wait_10_seconds,
     };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
@@ -352,5 +368,24 @@ mod needs_vm {
         // The quad is at offset 16; the load is the third instruction.
         assert_eq!(address, LOAD_IPA + 16 + 1);
         assert_eq!(pc, LOAD_IPA + 8);
+    }
+
+    #[test]
+    fn guest_that_runs_too_long_is_stopped() {
+        let start = std::time::Instant::now();
+        let error = run_guest(wait_10_seconds(), &mut NoHostCalls).unwrap_err();
+        let elapsed = start.elapsed();
+        let Error::UnexpectedExit {
+            exit: Exit::Canceled,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        let end = LOAD_IPA + wait_10_seconds().len() as u64;
+        assert!((LOAD_IPA..end).contains(&pc), "{error}");
+        // The time also includes the wait for the one-VM lock, so it has no
+        // upper limit.
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
     }
 }

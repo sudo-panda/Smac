@@ -6,7 +6,10 @@
 
 #![allow(dead_code, unused_macros, unused_imports)]
 
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
 
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
@@ -23,6 +26,11 @@ pub const VECTORS_IPA: u64 = 0x4002_0000;
 
 /// EL1h with D, A, I and F masked: the state that `run_guest` starts in.
 pub const CPSR_EL1H: u64 = 0x3c5;
+
+/// The longest time that `run_guest` lets a guest run. A test guest needs a
+/// few milliseconds, so a guest that runs longer is in a loop, for example an
+/// exception in the vector table that causes the same exception again.
+pub const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Hypervisor.framework allows one VM for each process, and the tests of a
 /// binary run in one process. A test holds this lock while it has a VM.
@@ -67,7 +75,9 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
 /// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
 /// `handler`. Returns the registers at the `hvc #0`. An exception that the
 /// guest takes at EL1 goes to the vector table at `VECTORS_IPA`, and the run
-/// ends with `Error::GuestException`. Takes the `one_vm` lock.
+/// ends with `Error::GuestException`. A guest that runs longer than
+/// `DEADLINE` ends with `Error::UnexpectedExit` and `Exit::Canceled`. Takes
+/// the `one_vm` lock.
 pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
@@ -81,7 +91,23 @@ pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<R
     vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
     vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
-    run_until_stop(&mut vcpu, &mut StopAtHvc0(handler))?;
+    let canceler = vcpu.canceler();
+    let (finished, wait_for_finish) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        // The closure owns the sender, so that a panic in the handler drops
+        // it and the watchdog stops at once.
+        let finished = finished;
+        scope.spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = wait_for_finish.recv_timeout(DEADLINE) {
+                canceler.cancel().unwrap();
+            }
+        });
+        let result = run_until_stop(&mut vcpu, &mut StopAtHvc0(handler));
+        // The watchdog then stops waiting. If it already canceled the vCPU,
+        // the vCPU is destroyed before it runs again.
+        let _ = finished.send(());
+        result
+    })?;
     let mut x = [0; 31];
     for (n, value) in (0..).zip(x.iter_mut()) {
         *value = vcpu.reg(Reg::x(n))?;
