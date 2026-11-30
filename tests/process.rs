@@ -1784,7 +1784,7 @@ mod needs_vm {
             let vm = Vm::new().unwrap();
             let image = loader::nro_image(&Nro::parse(&nro(return_to_the_loader())).unwrap());
             let process = Process::new(&vm, &image).unwrap();
-            let mut kernel = Kernel::new(process.memory());
+            let mut kernel = Kernel::new(process.memory(), image.settings);
             let trace = Trace {
                 svc: true,
                 ipc: false,

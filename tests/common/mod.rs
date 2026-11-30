@@ -25,7 +25,9 @@ use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
 use smac::memory_map::{MemoryMap, Regions};
 use smac::mmu::{self, Access, PageTables};
+use smac::npdm::Npdm;
 use smac::nro::Nro;
+use smac::nso::Nso;
 use smac::process::{Process, ProcessMemory};
 use smac::service::{Command, Context, Service};
 use smac::syndrome::SystemRegisterAccess;
@@ -222,7 +224,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     // The harness memory has no memory states, so the map is empty.
     let map = MemoryMap::new(ADDRESS_SPACE, Regions::PROCESS);
     let memory = ProcessMemory::new(tables.unwrap(), table_memory.unwrap(), vec![ram], map);
-    let mut kernel = Kernel::new(memory);
+    let mut kernel = Kernel::new(memory, loader::NRO_SETTINGS);
     let start = Instant::now();
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
@@ -291,6 +293,64 @@ pub fn nro(program: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// An uncompressed NSO with `program` (at most 4 KiB) as its text
+/// segment, then a read-only page of `NRO_RO_BYTE` and a data page of
+/// `NRO_DATA_BYTE`, and 0x1800 bytes of BSS. The layout is that of the
+/// Switchbrew NSO page.
+pub fn nso(program: &[u8]) -> Vec<u8> {
+    assert!(
+        program.len() <= 0x1000,
+        "the program does not fit in a page"
+    );
+    let mut text = program.to_vec();
+    text.resize(0x1000, 0);
+    let segments = [text, vec![NRO_RO_BYTE; 0x1000], vec![NRO_DATA_BYTE; 0x1000]];
+    let mut bytes = vec![0; 0x100];
+    bytes[..4].copy_from_slice(b"NSO0");
+    let put = |bytes: &mut Vec<u8>, offset: usize, value: u32| {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(&mut bytes, 0x3c, NRO_BSS_SIZE as u32);
+    for (i, segment) in segments.iter().enumerate() {
+        let file_offset = bytes.len() as u32;
+        // File offset, memory offset and size; then the file size.
+        put(&mut bytes, 0x10 + 0x10 * i, file_offset);
+        put(&mut bytes, 0x14 + 0x10 * i, 0x1000 * i as u32);
+        put(&mut bytes, 0x18 + 0x10 * i, 0x1000);
+        put(&mut bytes, 0x60 + 4 * i, 0x1000);
+        bytes.extend_from_slice(segment);
+    }
+    bytes
+}
+
+/// An NPDM for a 64-bit program with a 39-bit address space, whose main
+/// thread has `priority`, `core` and a stack of `stack_size` bytes. The
+/// "ACID" magic of the ACID block is at 0x300 for a Switch 2 program
+/// (`switch_2`), and at 0x200 for a Switch 1 program. The layout is that
+/// of the Switchbrew NPDM page.
+pub fn npdm(switch_2: bool, priority: u8, core: u8, stack_size: u32) -> Vec<u8> {
+    let keys = if switch_2 { 0x300 } else { 0x200 };
+    let acid_size = keys + 0x40;
+    let aci0 = 0x80 + acid_size;
+    let mut bytes = vec![0; aci0 + 0x40];
+    let put = |bytes: &mut Vec<u8>, offset: usize, value: u32| {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    bytes[..4].copy_from_slice(b"META");
+    // Flags0: Is64BitInstruction, and AddressSpace64Bit39 (3) in bits 1-3.
+    bytes[0xc] = 1 | 3 << 1;
+    bytes[0xe] = priority;
+    bytes[0xf] = core;
+    put(&mut bytes, 0x1c, stack_size);
+    put(&mut bytes, 0x70, aci0 as u32);
+    put(&mut bytes, 0x74, 0x40);
+    put(&mut bytes, 0x78, 0x80);
+    put(&mut bytes, 0x7c, acid_size as u32);
+    bytes[0x80 + keys..0x80 + keys + 4].copy_from_slice(b"ACID");
+    bytes[aci0..aci0 + 4].copy_from_slice(b"ACI0");
+    bytes
+}
+
 /// Loads the NRO `bytes` with `smac::loader` and `smac::process`, and runs
 /// it on the cores of `smac::cores` with the HLE kernel, with `DEADLINE` as
 /// the time limit. The kernel has the test service `AddOne`. Takes the
@@ -337,11 +397,31 @@ pub fn run_nro_with(
     trace: Trace,
     limit: Duration,
 ) -> Result<(Run, Vec<String>), Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    run_image(&image, trace, limit)
+}
+
+/// Like `run_nro`, for an ExeFS: the NSO `modules` in their load order and
+/// the NPDM `npdm`.
+pub fn run_exefs(modules: &[Vec<u8>], npdm: &[u8]) -> Result<Run, Error> {
+    let modules: Vec<Nso> = modules
+        .iter()
+        .map(|module| Nso::parse(module).unwrap())
+        .collect();
+    let image = loader::exefs_image(&modules, &Npdm::parse(npdm).unwrap());
+    run_image(&image, Trace::default(), DEADLINE).map(|(run, _)| run)
+}
+
+/// Runs the process of `image` as `run_nro_with` does.
+pub fn run_image(
+    image: &loader::Image,
+    trace: Trace,
+    limit: Duration,
+) -> Result<(Run, Vec<String>), Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
-    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
-    let process = Process::new(&vm, &image)?;
-    let mut kernel = Kernel::new(process.memory());
+    let process = Process::new(&vm, image)?;
+    let mut kernel = Kernel::new(process.memory(), image.settings);
     kernel.registry_mut().register::<AddOne>();
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&lines);

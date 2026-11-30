@@ -1,0 +1,157 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! ExeFS processes: NSO modules and an NPDM. Each program is the text
+//! segment of an NSO from `common::nso`.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+mod common;
+
+use common::guest_program;
+
+// SVC numbers from libnx svc.s: svcQueryMemory 0x06, svcExitProcess 0x07,
+// svcCreateThread 0x08, svcStartThread 0x09, svcExitThread 0x0a,
+// svcWaitSynchronization 0x18.
+
+// A runtime linker that finds the next module as rtld does (Switchbrew
+// Rtld page): it queries the memory from its own start, and takes the
+// first region after itself with state Code (3) and permission R-X (5).
+// MemoryInfo (Switchbrew SVC page) has the address at 0, the size at 8,
+// the state at 0x10 and the permission at 0x18. It jumps there with its
+// own X0 and X1.
+guest_program!(
+    find_main,
+    "0:  mov  x19, x0",
+    "    mov  x20, x1",
+    "    adr  x21, 0b            // the start of this module",
+    "    mov  x22, x21           // the address to query",
+    "    sub  sp, sp, #0x30      // MemoryInfo",
+    "1:  mov  x0, sp",
+    "    mov  x2, x22",
+    "    svc  #0x06",
+    "    ldp  x22, x9, [sp]      // the address and the size",
+    "    ldr  w10, [sp, #0x10]",
+    "    ldr  w11, [sp, #0x18]",
+    "    cmp  x22, x21",
+    "    b.eq 2f",
+    "    cmp  w10, #3",
+    "    ccmp w11, #5, #0, eq",
+    "    b.eq 3f",
+    "2:  add  x22, x22, x9",
+    "    b    1b",
+    "3:  add  sp, sp, #0x30",
+    "    mov  x0, x19",
+    "    mov  x1, x20",
+    "    br   x22",
+);
+
+// Records its entry state, then ends the process.
+guest_program!(
+    entry_state,
+    "0:  mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x21, x30",
+    "    mov  x22, sp",
+    "    mrs  x23, tpidrro_el0",
+    "    adr  x24, 0b",
+    "    svc  #0x07",
+);
+
+// A thread created with processor ID -2 and priority 0x3f sets a flag in
+// the data page of the module, with the BSS as its stack. It cannot run on
+// the core of the main thread while the main thread spins there, and it
+// runs while the main thread waits for it.
+guest_program!(
+    create_a_thread_on_the_default_core,
+    "0:  adr  x19, 0b",
+    "    add  x19, x19, #0x2, lsl #12 // the data page",
+    "    str  xzr, [x19]",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x2, lsl #12",
+    "    add  x3, x3, #0x800     // the end of the BSS",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #-2",
+    "    svc  #0x08",
+    "    mov  x22, x1",
+    "    mov  w0, w22",
+    "    svc  #0x09",
+    "    movz x9, #0x100, lsl #16 // 0x1000000 times: some ms",
+    "1:  subs x9, x9, #1",
+    "    b.ne 1b",
+    "    ldr  x20, [x19]",
+    "    str  w22, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    ldr  x21, [x19]",
+    "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    str  x9, [x0]",
+    "    svc  #0x0a",
+);
+
+mod needs_vm {
+    use super::*;
+    use common::{npdm, nso, run_exefs};
+    use smac::layout::{CODE_START, STACK_REGION};
+    use smac::loader::{MAIN_THREAD_HANDLE, MAIN_THREAD_TLS};
+
+    /// The size of a module from `common::nso` in memory: three pages and
+    /// 0x1800 bytes of BSS, rounded up to a page.
+    const MODULE_SIZE: u64 = 0x5000;
+
+    /// The first module starts with X0 = 0 and X1 = the main thread
+    /// handle, and the stack of the NPDM size.
+    #[test]
+    fn the_first_module_starts_with_the_main_thread_handle() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 2,
+            /* stack_size= */ 0x8000,
+        );
+        let run = run_exefs(&[nso(entry_state())], &npdm).unwrap();
+        assert!(run.exited);
+        let x = run.result.unwrap().x;
+        assert_eq!(
+            x[19..25],
+            [
+                0,
+                MAIN_THREAD_HANDLE,
+                0,
+                STACK_REGION.start + 0x8000,
+                MAIN_THREAD_TLS,
+                CODE_START,
+            ]
+        );
+    }
+
+    /// The loader puts the modules next to each other in their order, and
+    /// a runtime linker in the first one finds the second one.
+    #[test]
+    fn a_runtime_linker_finds_the_next_module() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x4000,
+        );
+        let modules = [nso(find_main()), nso(entry_state())];
+        let run = run_exefs(&modules, &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..21], [0, MAIN_THREAD_HANDLE]);
+        assert_eq!(x[24], CODE_START + MODULE_SIZE);
+    }
+
+    /// Processor ID -2 is the core of the main thread of the NPDM, core 2
+    /// here.
+    #[test]
+    fn the_default_core_is_the_core_of_the_npdm() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 2,
+            /* stack_size= */ 0x4000,
+        );
+        let run = run_exefs(&[nso(create_a_thread_on_the_default_core())], &npdm).unwrap();
+        assert_eq!(run.result.unwrap().x[20..22], [0, 1]);
+    }
+}

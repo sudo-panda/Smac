@@ -23,7 +23,7 @@ use crate::ipc::{
 };
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
-    MAIN_THREAD_PRIORITY, MAIN_THREAD_TLS, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+    MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
@@ -327,12 +327,6 @@ const CPSR_EL1H: u64 = 0x3c5;
 /// The main thread, which the loader starts.
 pub const MAIN_THREAD: ThreadId = ThreadId(1);
 
-/// The core of the main thread.
-const MAIN_THREAD_CORE: usize = 0;
-
-/// The default core of the process: the core of the main thread.
-const DEFAULT_CORE: usize = MAIN_THREAD_CORE;
-
 /// The kernel data of a thread.
 struct Thread {
     /// The context of the thread while no core runs it.
@@ -379,6 +373,9 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
+    /// The core of the main thread when the process starts, which is also
+    /// the core of processor ID -2 (`DEFAULT_PROCESSOR`).
+    default_core: usize,
     /// True after a change that a waiting core or the timer must see: a
     /// thread became runnable, or a thread got a deadline.
     wakeup: bool,
@@ -396,11 +393,14 @@ pub struct Kernel<M> {
 }
 
 impl<M: UserMemory> Kernel<M> {
-    pub fn new(memory: M) -> Kernel<M> {
+    /// The kernel of a process with `settings`, whose main thread runs on
+    /// its core.
+    pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
+        let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
-        scheduler.add(MAIN_THREAD, MAIN_THREAD_PRIORITY, MAIN_THREAD_CORE);
+        scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
         scheduler.make_runnable(MAIN_THREAD);
-        scheduler.take_next(MAIN_THREAD_CORE);
+        scheduler.take_next(core);
         let main_thread = Thread {
             context: None,
             deadline: None,
@@ -418,6 +418,7 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
+            default_core: core,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
             registry: Registry::default(),
@@ -581,7 +582,7 @@ impl<M: UserMemory> Kernel<M> {
         let stack_top = vcpu.reg(Reg::x(3))?;
         let priority = vcpu.reg(Reg::x(4))? as u32;
         let core = match vcpu.reg(Reg::x(5))? as u32 as i32 {
-            DEFAULT_PROCESSOR => DEFAULT_CORE,
+            DEFAULT_PROCESSOR => self.default_core,
             core => core as u32 as usize,
         };
         if core >= CORE_COUNT {
@@ -786,7 +787,7 @@ impl<M: UserMemory> Kernel<M> {
     /// `context`, and no core runs it.
     pub fn prepare_main_thread(&mut self, context: ThreadContext) {
         self.scheduler
-            .stop_running(MAIN_THREAD_CORE, State::Runnable);
+            .stop_running(self.default_core, State::Runnable);
         self.threads.get_mut(&MAIN_THREAD).unwrap().context = Some(context);
     }
 
@@ -1231,10 +1232,10 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     }
 
     /// The SVCs of a process that runs on one vCPU, as the main thread on
-    /// core 0. An SVC that switches threads needs the cores of
+    /// its core. An SVC that switches threads needs the cores of
     /// `smac::cores`.
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
-        match self.dispatch(vcpu, number, MAIN_THREAD_CORE)? {
+        match self.dispatch(vcpu, number, self.default_core)? {
             Next::Continue => Ok(Control::Continue),
             Next::Stop => Ok(Control::Stop),
             Next::Switch => Err(Error::Unsupported(format!(
@@ -1279,6 +1280,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::loader::NRO_SETTINGS;
 
     /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
     /// read.
@@ -1378,11 +1380,40 @@ mod tests {
         kernel.threads.insert(id, thread);
     }
 
+    /// The main thread has the priority and the core of the settings, and
+    /// the core is the default core.
+    #[test]
+    fn the_main_thread_has_the_priority_and_core_of_the_settings() {
+        let settings = ProcessSettings {
+            main_thread_priority: 0x31,
+            main_thread_core: 3,
+        };
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), settings);
+        assert_eq!(kernel.scheduler.running(3), Some(MAIN_THREAD));
+        assert_eq!(kernel.default_core, 3);
+        kernel.prepare_main_thread(ThreadContext::new(0, 0, 0, 0));
+        assert_eq!(kernel.scheduler.state(MAIN_THREAD), Some(State::Runnable));
+        // A thread of priority 0x30 on core 3 runs before the main thread,
+        // and one of priority 0x32 after it.
+        for (id, priority) in [(2, 0x32), (3, 0x30)] {
+            kernel.scheduler.add(ThreadId(id), priority, 3);
+            kernel.scheduler.make_runnable(ThreadId(id));
+        }
+        let order: Vec<_> = (0..3)
+            .map(|_| {
+                let id = kernel.scheduler.take_next(3).unwrap();
+                kernel.scheduler.stop_running(3, State::Exited);
+                id.0
+            })
+            .collect();
+        assert_eq!(order, [3, MAIN_THREAD.0, 2]);
+    }
+
     /// Threads that are due in one pass wake in the order of their
     /// deadlines, then of their waits, not of their IDs.
     #[test]
     fn due_threads_wake_in_the_order_of_deadlines_then_waits() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         let start = Instant::now();
         let later = start + Duration::from_millis(1);
         add_waiting_thread(&mut kernel, 2, later, 5);
@@ -1401,7 +1432,7 @@ mod tests {
 
     #[test]
     fn svc_history_keeps_the_last_svcs() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         for number in 0..SVC_HISTORY as u16 + 6 {
             kernel.record(SvcCall {
                 number,
@@ -1428,7 +1459,7 @@ mod tests {
 
     #[test]
     fn debug_output_keeps_the_last_texts() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         for n in 0..DEBUG_OUTPUT_HISTORY + 6 {
             kernel.record_debug_text(n.to_string());
         }
