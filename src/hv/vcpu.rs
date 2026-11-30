@@ -46,6 +46,7 @@ pub struct SysReg(sys::hv_sys_reg_t);
 
 impl SysReg {
     pub const SCTLR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SCTLR_EL1);
+    pub const CPACR_EL1: SysReg = SysReg(sys::HV_SYS_REG_CPACR_EL1);
     pub const TTBR0_EL1: SysReg = SysReg(sys::HV_SYS_REG_TTBR0_EL1);
     pub const TCR_EL1: SysReg = SysReg(sys::HV_SYS_REG_TCR_EL1);
     pub const SPSR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SPSR_EL1);
@@ -62,6 +63,7 @@ impl fmt::Debug for SysReg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self.0 {
             sys::HV_SYS_REG_SCTLR_EL1 => "SCTLR_EL1",
+            sys::HV_SYS_REG_CPACR_EL1 => "CPACR_EL1",
             sys::HV_SYS_REG_TTBR0_EL1 => "TTBR0_EL1",
             sys::HV_SYS_REG_TCR_EL1 => "TCR_EL1",
             sys::HV_SYS_REG_SPSR_EL1 => "SPSR_EL1",

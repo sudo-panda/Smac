@@ -56,6 +56,7 @@ pub const HV_REG_CPSR: hv_reg_t = 34;
 pub type hv_sys_reg_t = u16;
 
 pub const HV_SYS_REG_SCTLR_EL1: hv_sys_reg_t = 0xc080;
+pub const HV_SYS_REG_CPACR_EL1: hv_sys_reg_t = 0xc082;
 pub const HV_SYS_REG_TTBR0_EL1: hv_sys_reg_t = 0xc100;
 pub const HV_SYS_REG_TCR_EL1: hv_sys_reg_t = 0xc102;
 pub const HV_SYS_REG_SPSR_EL1: hv_sys_reg_t = 0xc200;

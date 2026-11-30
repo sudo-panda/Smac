@@ -59,6 +59,13 @@ guest_program!(
     "    svc  #0x07",
 );
 
+guest_program!(
+    simd,
+    "    movi v0.16b, #1",
+    "    umov w19, v0.b[0]",
+    "    svc  #0x07",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -138,7 +145,7 @@ mod needs_vm {
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
-        return_to_the_loader, run_data, store_to_read_only, store_to_text,
+        return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
 
     /// The entry, syndrome and address of the guest exception that ends
@@ -206,6 +213,12 @@ mod needs_vm {
                 KERNEL_MAP_REGION.start,
             ]
         );
+    }
+
+    #[test]
+    fn el0_can_use_simd() {
+        let run = run_nro(&nro(simd())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 1);
     }
 
     #[test]

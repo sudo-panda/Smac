@@ -24,6 +24,12 @@ const BOOT_OFFSET: u64 = vectors::TABLE_SIZE as u64;
 /// EL1h with D, A, I and F masked: the state of the vCPU at the boot stub.
 const CPSR_EL1H: u64 = 0x3c5;
 
+/// CPACR_EL1 with FPEN (bits [21:20]) = 0b11: FP and SIMD instructions do
+/// not trap at EL0 or EL1. Compiled code uses them, for example in
+/// memset. Source: the CPACR_EL1 description in the Arm Architecture
+/// Reference Manual for A-profile (DDI 0487 M.d).
+const CPACR_EL1_FP_ENABLED: u64 = 0b11 << 20;
+
 /// A process in the VM.
 pub struct Process<'vm> {
     vm: &'vm Vm,
@@ -98,6 +104,7 @@ impl<'vm> Process<'vm> {
         vcpu.set_sys_reg(SysReg::TTBR0_EL1, self.memory.tables.root())?;
         vcpu.set_sys_reg(SysReg::SCTLR_EL1, mmu::SCTLR_EL1)?;
         vcpu.set_sys_reg(SysReg::VBAR_EL1, KERNEL_CODE)?;
+        vcpu.set_sys_reg(SysReg::CPACR_EL1, CPACR_EL1_FP_ENABLED)?;
         vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
         vcpu.set_reg(Reg::PC, KERNEL_CODE + BOOT_OFFSET)?;
         vcpu.set_sys_reg(SysReg::ELR_EL1, self.entry.pc)?;
