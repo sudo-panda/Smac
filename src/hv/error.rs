@@ -6,6 +6,7 @@ use std::fmt;
 
 use super::{Exit, sys};
 use crate::syndrome::Syndrome;
+use crate::vectors;
 
 /// An error from the Hypervisor.framework wrappers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,15 @@ pub enum Error {
         pc: u64,
         virtual_address: u64,
         physical_address: u64,
+    },
+    /// The guest took an exception at EL1, and the vector table entry
+    /// `entry` (see `crate::vectors`) made a host call. The syndrome, the
+    /// address and PC come from ESR_EL1, FAR_EL1 and ELR_EL1.
+    GuestException {
+        entry: u16,
+        syndrome: u64,
+        address: u64,
+        pc: u64,
     },
     /// The vCPU stopped for a reason other than an exception.
     UnexpectedExit { exit: Exit, pc: u64 },
@@ -111,12 +121,8 @@ impl fmt::Display for Error {
                 // An abort that exits to the host is a stage 2 abort. A
                 // stage 1 fault goes to the guest's EL1.
                 let syndrome = Syndrome(*syndrome);
-                if let Some(status) = syndrome.fault_status() {
-                    let access = if syndrome.is_write() { ", write" } else { "" };
-                    write!(f, ": stage 2 {status}{access}")?;
-                    if syndrome.address_is_valid() {
-                        write!(f, " at address {virtual_address:#x}")?;
-                    }
+                write_abort(f, "stage 2 ", syndrome, *virtual_address)?;
+                if syndrome.is_abort() {
                     if syndrome.is_stage_1_walk() {
                         write!(
                             f,
@@ -128,6 +134,23 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Error::GuestException {
+                entry,
+                syndrome,
+                address,
+                pc,
+            } => {
+                let offset = u64::from(*entry) * vectors::ENTRY_SIZE;
+                write!(
+                    f,
+                    "guest {} (vector offset {offset:#05x}): EC {:#04x}, syndrome {syndrome:#x}, \
+                     PC {pc:#x}",
+                    vectors::describe(*entry),
+                    Syndrome(*syndrome).exception_class()
+                )?;
+                // A stage 1 fault: the guest took it at EL1.
+                write_abort(f, "", Syndrome(*syndrome), *address)
+            }
             Error::UnexpectedExit { exit, pc } => {
                 write!(f, "unexpected vCPU exit {exit:?} at PC {pc:#x}")
             }
@@ -136,6 +159,24 @@ impl fmt::Display for Error {
             }
         }
     }
+}
+
+/// Writes the fault status, the access and the address of an abort.
+/// `stage` comes before the fault status, for example "stage 2 ".
+fn write_abort(
+    f: &mut fmt::Formatter<'_>,
+    stage: &str,
+    syndrome: Syndrome,
+    address: u64,
+) -> fmt::Result {
+    if let Some(status) = syndrome.fault_status() {
+        let access = if syndrome.is_write() { ", write" } else { "" };
+        write!(f, ": {stage}{status}{access}")?;
+        if syndrome.address_is_valid() {
+            write!(f, " at address {address:#x}")?;
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for Error {}
@@ -261,6 +302,46 @@ mod tests {
         );
         let call = Error::UnimplementedHostCall { immediate: 5 };
         assert_eq!(call.to_string(), "unimplemented host call hvc #0x5");
+    }
+
+    #[test]
+    fn messages_for_guest_exceptions() {
+        let load = Error::GuestException {
+            entry: 4,
+            syndrome: 0x9600_0007,
+            address: 0x4000_3008,
+            pc: 0x4000_0008,
+        };
+        assert_eq!(
+            load.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x25, syndrome 0x96000007, PC 0x40000008: translation fault, level 3 at \
+             address 0x40003008"
+        );
+        // A synchronous external abort with FnV set: FAR_EL1 is not valid,
+        // so the message has no address.
+        let external = Error::GuestException {
+            entry: 4,
+            syndrome: 0x9600_0410,
+            address: 0x1234,
+            pc: 0x4000_0004,
+        };
+        assert_eq!(
+            external.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x25, syndrome 0x96000410, PC 0x40000004: fault status 0x10"
+        );
+        let breakpoint = Error::GuestException {
+            entry: 4,
+            syndrome: 0xf200_0003,
+            address: 0,
+            pc: 0x4000_0000,
+        };
+        assert_eq!(
+            breakpoint.to_string(),
+            "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
+             EC 0x3c, syndrome 0xf2000003, PC 0x40000000"
+        );
     }
 
     #[test]

@@ -9,12 +9,17 @@
 use std::sync::{Mutex, MutexGuard};
 
 use smac::hv::{
-    Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
+    Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
+use smac::vectors;
 
 /// The IPA where `run_guest` loads a program.
 pub const LOAD_IPA: u64 = 0x4000_0000;
+
+/// The IPA of the vector table (`smac::vectors`) that `run_guest` maps.
+/// VBAR_EL1 holds it.
+pub const VECTORS_IPA: u64 = 0x4002_0000;
 
 /// EL1h with D, A, I and F masked: the state that `run_guest` starts in.
 pub const CPSR_EL1H: u64 = 0x3c5;
@@ -60,16 +65,22 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
 
 /// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
 /// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
-/// `handler`. Returns the registers at the `hvc #0`. Takes the `one_vm` lock.
+/// `handler`. Returns the registers at the `hvc #0`. An exception that the
+/// guest takes at EL1 goes to the vector table at `VECTORS_IPA`, and the run
+/// ends with `Error::GuestException`. Takes the `one_vm` lock.
 pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
     let mut memory = GuestMemory::new(&vm, LOAD_IPA, PAGE_SIZE, permissions)?;
     memory.write(LOAD_IPA, program)?;
+    let execute = Permissions::READ | Permissions::EXECUTE;
+    let mut vector_memory = GuestMemory::new(&vm, VECTORS_IPA, PAGE_SIZE, execute)?;
+    vector_memory.write(VECTORS_IPA, &vectors::table())?;
     let mut vcpu = Vcpu::new(&vm)?;
     vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
+    vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
     run_until_stop(&mut vcpu, &mut StopAtHvc0(handler))?;
     let mut x = [0; 31];
     for (n, value) in (0..).zip(x.iter_mut()) {

@@ -86,6 +86,18 @@ guest_program!(
     "    hvc  #0",
 );
 
+guest_program!(breakpoint, "brk #3");
+
+guest_program!(
+    unaligned_load,
+    "    adr  x1, 2f",
+    "    add  x1, x1, #1",
+    "    ldr  x0, [x1]       // the MMU is off, so this is Device memory",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 0",
+);
+
 guest_program!(
     named_label_loop,
     "    movz x0, #3",
@@ -160,12 +172,12 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 
 mod needs_vm {
     use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
-    use smac::syndrome::{EC_DATA_ABORT_LOWER, FaultStatus, Syndrome};
+    use smac::syndrome::{EC_DATA_ABORT_LOWER, EC_DATA_ABORT_SAME, FaultStatus, Syndrome};
 
     use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
     use super::{
-        add_through_host, adrp_and_adr, counting_loop, el1_registers, load_from_unmapped_ipa,
-        store_to_unmapped_ipa, sum_of_table,
+        add_through_host, adrp_and_adr, breakpoint, counting_loop, el1_registers,
+        load_from_unmapped_ipa, store_to_unmapped_ipa, sum_of_table, unaligned_load,
     };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
@@ -299,5 +311,46 @@ mod needs_vm {
         let (syndrome, _, address, ipa) = data_abort(store_to_unmapped_ipa());
         assert!(syndrome.is_write());
         assert_eq!((address, ipa), (0x4001_0010, 0x4001_0010));
+    }
+
+    /// Runs a program that must end with a guest exception, and returns the
+    /// vector entry, the syndrome, the address and PC.
+    fn guest_exception(program: &[u8]) -> (u16, Syndrome, u64, u64) {
+        let error = run_guest(program, &mut NoHostCalls).unwrap_err();
+        let Error::GuestException {
+            entry,
+            syndrome,
+            address,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        (entry, Syndrome(syndrome), address, pc)
+    }
+
+    /// The vector entry for a synchronous exception at the current EL with
+    /// SP_ELx (offset 0x200): the guests run in EL1h.
+    const EL1H_SYNCHRONOUS: u16 = 4;
+
+    #[test]
+    fn breakpoint_is_a_guest_exception() {
+        let (entry, syndrome, _, pc) = guest_exception(breakpoint());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        // EC 0x3c: BRK. ISS bits [15:0] hold the immediate.
+        assert_eq!(syndrome.exception_class(), 0x3c);
+        assert_eq!(syndrome.0 & 0xffff, 3);
+        assert_eq!(pc, LOAD_IPA);
+    }
+
+    #[test]
+    fn unaligned_load_with_the_mmu_off_is_an_alignment_fault() {
+        let (entry, syndrome, address, pc) = guest_exception(unaligned_load());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), EC_DATA_ABORT_SAME);
+        assert_eq!(syndrome.fault_status(), Some(FaultStatus::Alignment));
+        // The quad is at offset 16; the load is the third instruction.
+        assert_eq!(address, LOAD_IPA + 16 + 1);
+        assert_eq!(pc, LOAD_IPA + 8);
     }
 }
