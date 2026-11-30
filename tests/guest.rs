@@ -1,0 +1,245 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Guest test programs, written in assembly with `guest_program!`.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+mod common;
+
+use common::guest_program;
+
+guest_program!(
+    counting_loop,
+    "    movz x0, #1",
+    "1:  hvc  #1        // the host records x0",
+    "    add  x0, x0, x0",
+    "    cmp  x0, #256",
+    "    b.ne 1b",
+    "    hvc  #0        // the host stops",
+);
+
+guest_program!(
+    add_through_host,
+    "    movz x0, #20",
+    "    movz x1, #22",
+    "    hvc  #2        // the host sets x0 to x0 + x1",
+    "    add  x0, x0, #1",
+    "    hvc  #0",
+);
+
+guest_program!(
+    sum_of_table,
+    "    adr  x1, 2f            // the table",
+    "    adr  x2, 3f            // a buffer in the same page",
+    "    ldp  x3, x4, [x1]",
+    "    ldp  x5, x6, [x1, #16]",
+    "    stp  x3, x4, [x2]",
+    "    stp  x5, x6, [x2, #16]",
+    "    movz x0, #0",
+    "    movz x7, #4",
+    "1:  ldr  x8, [x2], #8      // load from the buffer, then x2 += 8",
+    "    add  x0, x0, x8",
+    "    subs x7, x7, #1",
+    "    b.ne 1b",
+    "    ldrb w9, [x1, #8]      // the low byte of the second word",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 1, 20, 300, 4000",
+    "3:  .space 32",
+);
+
+guest_program!(
+    el1_registers,
+    "    mrs  x0, currentel",
+    "    movz x1, #0x1234",
+    "    msr  tpidr_el1, x1",
+    "    mrs  x2, tpidr_el1",
+    "    hvc  #0",
+);
+
+guest_program!(
+    adrp_and_adr,
+    "    adrp x0, 2f@PAGE",
+    "    add  x0, x0, 2f@PAGEOFF",
+    "    adr  x1, 2f",
+    "    ldr  x2, [x0]",
+    "    hvc  #0",
+    "    .p2align 3",
+    "2:  .quad 0x55",
+);
+
+guest_program!(
+    named_label_loop,
+    "    movz x0, #3",
+    "again:",
+    "    subs x0, x0, #1",
+    "    b.ne again",
+    "    hvc  #0",
+);
+
+guest_program!(literal_load, "ldr x0, =0x1122334455667788", "hvc #0");
+
+guest_program!(
+    data_in_other_section,
+    "    movz x0, #1",
+    "    .data",
+    "    .quad 7",
+);
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect()
+}
+
+// The expected words in these tests come from clang -c and otool -tv.
+
+#[test]
+fn guest_program_gives_the_assembled_words() {
+    assert_eq!(
+        words(counting_loop()),
+        [
+            0xd280_0020,
+            0xd400_0022,
+            0x8b00_0000,
+            0xf104_001f,
+            0x54ff_ffa1,
+            0xd400_0002,
+        ]
+    );
+}
+
+#[test]
+fn guest_program_keeps_code_after_a_named_label() {
+    assert_eq!(
+        words(named_label_loop()),
+        [0xd280_0060, 0xf100_0400, 0x54ff_ffe1, 0xd400_0002]
+    );
+}
+
+#[test]
+fn guest_program_contains_its_literal_pool() {
+    // ldr x0, =... loads from the pool 8 bytes after the ldr.
+    assert_eq!(words(&literal_load()[..8]), [0x5800_0040, 0xd400_0002]);
+    assert_eq!(
+        &literal_load()[8..],
+        0x1122_3344_5566_7788_u64.to_le_bytes()
+    );
+}
+
+#[test]
+fn guest_program_ignores_bytes_in_other_sections() {
+    assert_eq!(words(data_in_other_section()), [0xd280_0020]);
+}
+
+#[test]
+fn guest_programs_start_on_a_4_kib_boundary() {
+    for program in [counting_loop(), named_label_loop(), literal_load()] {
+        assert_eq!(program.as_ptr() as usize % 4096, 0);
+    }
+}
+
+mod needs_vm {
+    use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+
+    use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
+    use super::{add_through_host, adrp_and_adr, counting_loop, el1_registers, sum_of_table};
+
+    /// Records X0 at each `hvc #1`, at most 8 times.
+    #[derive(Default)]
+    struct Recorder {
+        values: Vec<u64>,
+    }
+
+    impl HostCallHandler for Recorder {
+        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            match immediate {
+                1 => {
+                    // The counting loop makes 8 calls. A broken loop fails
+                    // here instead of running for ever.
+                    assert!(
+                        self.values.len() < 8,
+                        "more than 8 calls: {:?}",
+                        self.values
+                    );
+                    self.values.push(vcpu.reg(Reg::x(0))?);
+                    Ok(Control::Continue)
+                }
+                _ => Err(Error::UnimplementedHostCall { immediate }),
+            }
+        }
+    }
+
+    /// Adds X1 to X0 at each `hvc #2`.
+    #[derive(Default)]
+    struct Adder {
+        calls: u32,
+    }
+
+    impl HostCallHandler for Adder {
+        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            match immediate {
+                2 => {
+                    let sum = vcpu.reg(Reg::x(0))? + vcpu.reg(Reg::x(1))?;
+                    vcpu.set_reg(Reg::x(0), sum)?;
+                    self.calls += 1;
+                    Ok(Control::Continue)
+                }
+                _ => Err(Error::UnimplementedHostCall { immediate }),
+            }
+        }
+    }
+
+    #[test]
+    fn counting_loop_records_powers_of_two() {
+        let mut recorder = Recorder::default();
+        let registers = run_guest(counting_loop(), &mut recorder).unwrap();
+        assert_eq!(recorder.values, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(registers.x[0], 256);
+        // The hvc #0 is the last instruction, and PC is the address after it.
+        assert_eq!(registers.pc, LOAD_IPA + counting_loop().len() as u64);
+        assert_eq!(
+            registers.cpsr & 0xf,
+            CPSR_EL1H & 0xf,
+            "the guest is not in EL1h"
+        );
+    }
+
+    #[test]
+    fn host_call_reads_arguments_and_writes_a_result() {
+        let mut adder = Adder::default();
+        let registers = run_guest(add_through_host(), &mut adder).unwrap();
+        assert_eq!(adder.calls, 1);
+        // 20 + 22 from the host, then + 1 in the guest.
+        assert_eq!(registers.x[0], 43);
+        assert_eq!(registers.x[1], 22);
+    }
+
+    #[test]
+    fn guest_loads_and_stores_memory() {
+        let registers = run_guest(sum_of_table(), &mut NoHostCalls).unwrap();
+        assert_eq!(registers.x[0], 1 + 20 + 300 + 4000);
+        assert_eq!(registers.x[9], 20);
+        // The loop read the four words of the buffer that the guest wrote.
+        assert_eq!(registers.x[2], registers.x[1] + 32 + 32);
+        assert_eq!(registers.x[1] % 8, 0, "the table is not aligned");
+    }
+
+    #[test]
+    fn guest_runs_at_el1() {
+        let registers = run_guest(el1_registers(), &mut NoHostCalls).unwrap();
+        // CurrentEL holds the exception level in bits [3:2].
+        assert_eq!(registers.x[0], 1 << 2);
+        assert_eq!(registers.x[2], 0x1234);
+    }
+
+    #[test]
+    fn adrp_gives_the_same_address_as_adr() {
+        let registers = run_guest(adrp_and_adr(), &mut NoHostCalls).unwrap();
+        assert_eq!(registers.x[0], registers.x[1]);
+        assert_eq!(registers.x[2], 0x55);
+    }
+}

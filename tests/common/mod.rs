@@ -1,0 +1,142 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Code that the integration tests share. Each test binary uses a part of it.
+
+#![allow(dead_code, unused_macros, unused_imports)]
+
+use std::sync::{Mutex, MutexGuard};
+
+use smac::hv::{
+    Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
+    run_until_stop,
+};
+
+/// The IPA where `run_guest` loads a program.
+pub const LOAD_IPA: u64 = 0x4000_0000;
+
+/// EL1h with D, A, I and F masked: the state that `run_guest` starts in.
+pub const CPSR_EL1H: u64 = 0x3c5;
+
+/// Hypervisor.framework allows one VM for each process, and the tests of a
+/// binary run in one process. A test holds this lock while it has a VM.
+static ONE_VM: Mutex<()> = Mutex::new(());
+
+pub fn one_vm() -> MutexGuard<'static, ()> {
+    ONE_VM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The registers of a guest when it stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registers {
+    pub x: [u64; 31],
+    pub pc: u64,
+    pub cpsr: u64,
+}
+
+/// A host call handler that knows no host calls.
+pub struct NoHostCalls;
+
+impl HostCallHandler for NoHostCalls {
+    fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+        Err(Error::UnimplementedHostCall { immediate })
+    }
+}
+
+/// Stops at `hvc #0` and gives every other host call to the inner handler.
+struct StopAtHvc0<'h, H>(&'h mut H);
+
+impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
+    fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+        match immediate {
+            0 => Ok(Control::Stop),
+            _ => self.0.host_call(vcpu, immediate),
+        }
+    }
+}
+
+/// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
+/// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
+/// `handler`. Returns the registers at the `hvc #0`. Takes the `one_vm` lock.
+pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
+    let _lock = one_vm();
+    let vm = Vm::new()?;
+    let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
+    let mut memory = GuestMemory::new(&vm, LOAD_IPA, PAGE_SIZE, permissions)?;
+    memory.write(LOAD_IPA, program)?;
+    let mut vcpu = Vcpu::new(&vm)?;
+    vcpu.set_reg(Reg::PC, LOAD_IPA)?;
+    vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
+    run_until_stop(&mut vcpu, &mut StopAtHvc0(handler))?;
+    let mut x = [0; 31];
+    for (n, value) in (0..).zip(x.iter_mut()) {
+        *value = vcpu.reg(Reg::x(n))?;
+    }
+    Ok(Registers {
+        x,
+        pc: vcpu.reg(Reg::PC)?,
+        cpsr: vcpu.reg(Reg::CPSR)?,
+    })
+}
+
+/// Defines `fn $name() -> &'static [u8]`, which returns the machine code of
+/// a guest program.
+///
+/// The program is AArch64 assembly, one line for each string. In this
+/// syntax, `;` starts a comment. The Rust compiler assembles it with
+/// `global_asm!` (LLVM's integrated assembler, which clang also uses) into
+/// the section `__TEXT,__smac_guest` of the test binary. Rules:
+///
+/// - The guest runs a copy of the bytes at another address. The program
+///   starts on a 4 KiB boundary and is loaded at a 4 KiB boundary, so `adr`,
+///   `adrp` with `@PAGE` and `@PAGEOFF`, branches and literal loads give the
+///   right address for labels in the program. A reference to anything
+///   outside the program does not.
+/// - Data that `.p2align 12` or less aligns in the program has the same
+///   alignment in the guest. With the MMU off, all data accesses are Device
+///   memory accesses, and an unaligned one is an alignment fault.
+/// - `ldr xN, =value` works: the literal pool is at the end of the program.
+/// - Bytes that a line puts in another section are not part of the program.
+/// - Use numeric labels (`1:`, `1b`). A named label is a symbol of the test
+///   binary, so its name must be unique there. All programs of a test binary
+///   share the numeric labels, so a program must define each label it uses.
+/// - Write `{{` and `}}` for `{` and `}`.
+macro_rules! guest_program {
+    ($name:ident, $($line:literal),* $(,)?) => {
+        core::arch::global_asm!(concat!(
+            // no_dead_strip keeps the code after a named label, which starts
+            // a new linker atom that nothing else refers to.
+            ".pushsection __TEXT,__smac_guest,regular,no_dead_strip\n",
+            ".p2align 12\n",
+            ".private_extern _smac_guest_", stringify!($name), "_start\n",
+            ".private_extern _smac_guest_", stringify!($name), "_end\n",
+            "_smac_guest_", stringify!($name), "_start:\n",
+            $($line, "\n",)*
+            // Back to the program section, if a line changed the section.
+            ".section __TEXT,__smac_guest,regular,no_dead_strip\n",
+            ".ltorg\n",
+            "_smac_guest_", stringify!($name), "_end:\n",
+            ".popsection\n",
+        ));
+
+        fn $name() -> &'static [u8] {
+            unsafe extern "C" {
+                #[link_name = concat!("smac_guest_", stringify!($name), "_start")]
+                static START: u8;
+                #[link_name = concat!("smac_guest_", stringify!($name), "_end")]
+                static END: u8;
+            }
+            let start = &raw const START;
+            let len = &raw const END as usize - start as usize;
+            // SAFETY: the macro puts START and then END in __TEXT,__smac_guest,
+            // around the bytes of the program. The section is read-only for
+            // the life of the process.
+            unsafe { std::slice::from_raw_parts(start, len) }
+        }
+    };
+}
+
+pub(crate) use guest_program;
