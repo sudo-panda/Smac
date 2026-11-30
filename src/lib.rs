@@ -23,3 +23,6 @@ pub mod nro;
 pub mod layout;
 
 pub mod loader;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod process;

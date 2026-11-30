@@ -5,6 +5,7 @@
 use std::fmt;
 
 use super::{Exit, sys};
+use crate::mmu::MapError;
 use crate::syndrome::Syndrome;
 use crate::vectors;
 
@@ -50,6 +51,8 @@ pub enum Error {
     UnimplementedSvc { number: u16 },
     /// EL0 cannot read `len` bytes at the guest virtual address `va`.
     InvalidUserAddress { va: u64, len: u64 },
+    /// The stage 1 page tables cannot map process memory.
+    Map(MapError),
 }
 
 /// Converts the return code of a Hypervisor.framework call.
@@ -165,6 +168,7 @@ impl fmt::Display for Error {
             Error::InvalidUserAddress { va, len } => {
                 write!(f, "EL0 cannot read {len:#x} bytes at VA {va:#x}")
             }
+            Error::Map(error) => write!(f, "cannot map process memory: {error}"),
         }
     }
 }

@@ -16,7 +16,7 @@ mod needs_vm {
     };
     use smac::syndrome::EC_HVC64;
 
-    use super::common::{guest_program, one_vm};
+    use super::common::{guest_program, one_vm, resident_bytes};
 
     const IPA: u64 = 0x4000_0000;
 
@@ -233,20 +233,6 @@ mod needs_vm {
                 len: 4
             })
         );
-    }
-
-    /// The resident memory of this process in bytes, from `ps`.
-    fn resident_bytes() -> u64 {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .unwrap();
-        let kib: u64 = String::from_utf8(output.stdout)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        kib * 1024
     }
 
     #[test]

@@ -45,6 +45,12 @@ pub trait UserMemory {
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error>;
 }
 
+impl<T: UserMemory + ?Sized> UserMemory for &T {
+    fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        (**self).read(va, bytes)
+    }
+}
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,

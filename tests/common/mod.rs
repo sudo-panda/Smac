@@ -16,7 +16,11 @@ use smac::hv::{
     run_until_stop,
 };
 use smac::kernel::{Kernel, SvcCall, UserMemory};
+use smac::layout::CODE_START;
+use smac::loader;
 use smac::mmu::{self, Access, PageTables};
+use smac::nro::Nro;
+use smac::process::Process;
 use smac::{boot, vectors};
 
 /// The IPA where `run_guest` loads a program.
@@ -172,8 +176,8 @@ pub fn run_el0_guest(
     run(program, handler, Mode::El0)
 }
 
-/// What `run_el0_process` gives back.
-pub struct Process {
+/// What `run_el0_process` and `run_nro` give back.
+pub struct Run {
     pub result: Result<Registers, Error>,
     /// The texts from svcOutputDebugString.
     pub debug_output: Vec<String>,
@@ -185,7 +189,7 @@ pub struct Process {
 
 /// Like `run_el0_guest`, with the HLE kernel (`smac::kernel`) as the
 /// handler. The kernel reads guest memory through the stage 1 tables.
-pub fn run_el0_process(program: &[u8]) -> Result<Process, Error> {
+pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let mut guest = boot(&vm, program, Mode::El0)?;
@@ -195,7 +199,83 @@ pub fn run_el0_process(program: &[u8]) -> Result<Process, Error> {
     };
     let mut kernel = Kernel::new(memory);
     let result = execute(&mut guest.vcpu, &mut kernel);
-    Ok(Process {
+    Ok(Run {
+        result,
+        debug_output: kernel.debug_output().to_vec(),
+        exited: kernel.exited(),
+        svc_history: kernel.svc_history().iter().copied().collect(),
+    })
+}
+
+/// The resident memory of this process in bytes, from `ps`.
+pub fn resident_bytes() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let kib: u64 = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kib * 1024
+}
+
+/// The addresses of an NRO from `nro`: the program in the second text
+/// page, then a read-only page, a data page and the BSS.
+pub const NRO_PROGRAM_VA: u64 = CODE_START + 0x1000;
+pub const NRO_RO_VA: u64 = CODE_START + 0x2000;
+pub const NRO_DATA_VA: u64 = CODE_START + 0x3000;
+pub const NRO_BSS_VA: u64 = CODE_START + 0x4000;
+pub const NRO_BSS_SIZE: u64 = 0x1800;
+
+/// The bytes of the read-only page and of the data page of an NRO from
+/// `nro`.
+pub const NRO_RO_BYTE: u8 = b'R';
+pub const NRO_DATA_BYTE: u8 = b'D';
+
+/// An NRO with `program` (at most 4 KiB) in the second page of the text
+/// segment. The first page is the header, and it starts with `b .+0x1000`
+/// (0x14000400, from clang -c), so the entry goes to the program.
+pub fn nro(program: &[u8]) -> Vec<u8> {
+    assert!(
+        program.len() <= 0x1000,
+        "the program does not fit in a page"
+    );
+    let mut bytes = vec![0; 0x4000];
+    bytes[..4].copy_from_slice(&0x1400_0400_u32.to_le_bytes());
+    bytes[0x10..0x14].copy_from_slice(b"NRO0");
+    let header = [
+        (0x18, 0x4000), // size
+        (0x20, 0),      // text
+        (0x24, 0x2000),
+        (0x28, 0x2000), // read-only
+        (0x2c, 0x1000),
+        (0x30, 0x3000), // data
+        (0x34, 0x1000),
+        (0x38, NRO_BSS_SIZE as u32),
+    ];
+    for (offset, value) in header {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[0x1000..0x1000 + program.len()].copy_from_slice(program);
+    bytes[0x2000..0x3000].fill(NRO_RO_BYTE);
+    bytes[0x3000..0x4000].fill(NRO_DATA_BYTE);
+    bytes
+}
+
+/// Loads the NRO `bytes` with `smac::loader` and `smac::process`, and runs
+/// its main thread with the HLE kernel and the watchdog. Takes the
+/// `one_vm` lock.
+pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
+    let _lock = one_vm();
+    let vm = Vm::new()?;
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    let process = Process::new(&vm, &image)?;
+    let mut vcpu = process.main_thread()?;
+    let mut kernel = Kernel::new(process.memory());
+    let result = execute(&mut vcpu, &mut kernel);
+    Ok(Run {
         result,
         debug_output: kernel.debug_output().to_vec(),
         exited: kernel.exited(),
@@ -358,6 +438,10 @@ fn execute(vcpu: &mut Vcpu<'_>, handler: &mut impl HostCallHandler) -> Result<Re
 ///   alignment in the guest. With the MMU off, all data accesses are Device
 ///   memory accesses, and an unaligned one is an alignment fault.
 /// - `ldr xN, =value` works: the literal pool is at the end of the program.
+///   But the assembler can reuse a literal with the same value from an
+///   earlier program of the test binary, which is outside the program. Use
+///   a value in `ldr xN, =value` in one program of a test binary only, or
+///   use `movz` and `movk`.
 /// - Bytes that a line puts in another section are not part of the program.
 /// - Use numeric labels (`1:`, `1b`). A named label is a symbol of the test
 ///   binary, so its name must be unique there. All programs of a test binary

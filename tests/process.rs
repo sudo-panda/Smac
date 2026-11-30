@@ -1,0 +1,296 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! NRO processes: the loader, the process memory and the main thread.
+//! Each program is in the second text page of an NRO from `common::nro`.
+//! The addresses in the programs are the `NRO_*_VA` values and the layout
+//! values; a test checks them.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+mod common;
+
+use common::guest_program;
+
+// SVC numbers from libnx svc.s: svcExitProcess 0x07,
+// svcOutputDebugString 0x27.
+
+guest_program!(
+    entry_state,
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x21, x30",
+    "    mov  x22, sp",
+    "    mrs  x23, tpidrro_el0",
+    "    ldr  w24, [x0]          // the key of the first config entry",
+    "    svc  #0x07",
+);
+
+guest_program!(return_to_the_loader, "    ret");
+
+guest_program!(
+    memory,
+    "    movz x9, #0x800, lsl #16",
+    "    movk x9, #0x2000        // NRO_RO_VA",
+    "    ldrb w19, [x9]",
+    "    movk x9, #0x3000        // NRO_DATA_VA",
+    "    ldrb w20, [x9]",
+    "    mov  w10, #0x77",
+    "    strb w10, [x9, #1]",
+    "    ldrb w21, [x9, #1]",
+    "    movk x9, #0x57f8        // the last 8 bytes of the BSS",
+    "    ldr  x22, [x9]",
+    "    str  x9, [x9]",
+    "    ldr  x23, [x9]",
+    "    movz x9, #0x20, lsl #32 // the start of the heap",
+    "    str  x9, [x9]",
+    "    ldr  x24, [x9]",
+    "    movk x9, #0x0fff, lsl #16",
+    "    movk x9, #0xfff8        // the last 8 bytes of the heap",
+    "    str  x9, [x9]",
+    "    ldr  x25, [x9]",
+    "    mov  x10, #0x5a",
+    "    str  x10, [sp, #-16]!   // the stack",
+    "    ldr  x26, [sp], #16",
+    "    mrs  x9, tpidrro_el0",
+    "    str  x9, [x9]",
+    "    ldr  x27, [x9]",
+    "    svc  #0x07",
+);
+
+guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
+
+guest_program!(
+    store_to_read_only,
+    "    movz x9, #0x800, lsl #16",
+    "    movk x9, #0x2000        // NRO_RO_VA",
+    "    str  x9, [x9]",
+);
+
+guest_program!(
+    run_data,
+    "    movz x9, #0x800, lsl #16",
+    "    movk x9, #0x3000        // NRO_DATA_VA",
+    "    br   x9",
+);
+
+guest_program!(
+    read_kernel_code,
+    "    movz x9, #0x400, lsl #16 // KERNEL_CODE",
+    "    ldr  x10, [x9]",
+);
+
+guest_program!(
+    print_read_only,
+    "    movz x0, #0x800, lsl #16",
+    "    movk x0, #0x2000        // NRO_RO_VA",
+    "    mov  x1, #4",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    print_across_blocks,
+    "    movz x0, #0x800, lsl #16",
+    "    movk x0, #0x1ffc        // NRO_RO_VA - 4: the end of the text",
+    "    mov  x1, #8",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    print_kernel_code,
+    "    movz x0, #0x400, lsl #16 // KERNEL_CODE",
+    "    mov  x1, #4",
+    "    svc  #0x27",
+);
+
+#[test]
+fn program_addresses_match_the_layout() {
+    use common::{NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_VA};
+    use smac::layout::{CODE_START, HEAP_REGION, KERNEL_CODE};
+    use smac::loader::HEAP_SIZE;
+
+    assert_eq!(NRO_PROGRAM_VA, CODE_START + 0x1000);
+    assert_eq!(NRO_PROGRAM_VA + 0xffc, 0x800_1ffc);
+    assert_eq!(NRO_RO_VA, 0x800_2000);
+    assert_eq!(NRO_DATA_VA, 0x800_3000);
+    assert_eq!(NRO_BSS_VA + NRO_BSS_SIZE - 8, 0x800_57f8);
+    assert_eq!(HEAP_REGION.start, 0x20_0000_0000);
+    assert_eq!(HEAP_REGION.start + HEAP_SIZE - 8, 0x20_0fff_fff8);
+    assert_eq!(KERNEL_CODE, 0x400_0000);
+}
+
+mod needs_vm {
+    use smac::hv::Error;
+    use smac::hv::Vm;
+    use smac::layout::{HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION};
+    use smac::loader::{self, HEAP_SIZE};
+    use smac::nro::Nro;
+    use smac::process::Process;
+    use smac::syndrome::{FaultStatus, Syndrome};
+    use smac::vectors::LOWER_EL_AARCH64_SYNCHRONOUS;
+
+    use super::common::{
+        NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro,
+    };
+    use super::{
+        entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
+        return_to_the_loader, run_data, store_to_read_only, store_to_text,
+    };
+
+    /// The entry, syndrome and address of the guest exception that ends
+    /// `run`.
+    fn exception(run: Run) -> (u16, Syndrome, u64) {
+        let error = run.result.unwrap_err();
+        let Error::GuestException {
+            entry,
+            syndrome,
+            address,
+            ..
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        (entry, Syndrome(syndrome), address)
+    }
+
+    #[test]
+    fn nro_starts_with_the_homebrew_abi_registers() {
+        let bytes = nro(entry_state());
+        let entry = loader::nro_image(&Nro::parse(&bytes).unwrap()).entry;
+        let run = run_nro(&bytes).unwrap();
+        let registers = run.result.unwrap();
+        assert!(run.exited);
+        assert_eq!(
+            registers.x[19..25],
+            [
+                entry.x0,
+                u64::MAX,
+                entry.x30,
+                entry.sp,
+                KERNEL_MAP_REGION.start,
+                1
+            ]
+        );
+    }
+
+    #[test]
+    fn nro_that_returns_ends_the_process() {
+        let run = run_nro(&nro(return_to_the_loader())).unwrap();
+        run.result.unwrap();
+        assert!(run.exited);
+        let numbers: Vec<u16> = run.svc_history.iter().map(|call| call.number).collect();
+        assert_eq!(numbers, [0x07]);
+    }
+
+    #[test]
+    fn nro_memory_has_its_contents_and_el0_can_write_it() {
+        let run = run_nro(&nro(memory())).unwrap();
+        let registers = run.result.unwrap();
+        let bss_end = NRO_BSS_VA + NRO_BSS_SIZE - 8;
+        let heap_end = HEAP_REGION.start + HEAP_SIZE - 8;
+        assert_eq!(
+            registers.x[19..28],
+            [
+                NRO_RO_BYTE.into(),
+                NRO_DATA_BYTE.into(),
+                0x77,
+                0, // the BSS is zero
+                bss_end,
+                HEAP_REGION.start,
+                heap_end,
+                0x5a,
+                KERNEL_MAP_REGION.start,
+            ]
+        );
+    }
+
+    #[test]
+    fn el0_cannot_write_the_text() {
+        let (entry, syndrome, address) = exception(run_nro(&nro(store_to_text())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!(address, NRO_PROGRAM_VA);
+    }
+
+    #[test]
+    fn el0_cannot_write_the_read_only_segment() {
+        let (entry, syndrome, address) = exception(run_nro(&nro(store_to_read_only())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert_eq!(address, NRO_RO_VA);
+    }
+
+    #[test]
+    fn el0_cannot_run_the_data_segment() {
+        let (entry, syndrome, address) = exception(run_nro(&nro(run_data())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert_eq!(address, NRO_DATA_VA);
+    }
+
+    #[test]
+    fn el0_cannot_read_the_kernel_code() {
+        let (entry, syndrome, address) = exception(run_nro(&nro(read_kernel_code())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert_eq!(address, KERNEL_CODE);
+    }
+
+    #[test]
+    fn kernel_reads_process_memory() {
+        let run = run_nro(&nro(print_read_only())).unwrap();
+        run.result.unwrap();
+        assert_eq!(run.debug_output, ["RRRR"]);
+    }
+
+    /// The heap and the stack take host pages only when they are used.
+    #[test]
+    fn process_memory_takes_host_pages_only_when_used() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let bytes = nro(super::return_to_the_loader());
+        let image = loader::nro_image(&Nro::parse(&bytes).unwrap());
+        let before = resident_bytes();
+        let _process = Process::new(&vm, &image).unwrap();
+        let more = resident_bytes().saturating_sub(before);
+        assert!(more < 64 << 20, "{} MiB more resident memory", more >> 20);
+    }
+
+    /// The text and the read-only segment are next to each other at EL0,
+    /// but in different guest memory blocks.
+    #[test]
+    fn kernel_reads_across_memory_blocks() {
+        let run = run_nro(&nro(super::print_across_blocks())).unwrap();
+        run.result.unwrap();
+        assert_eq!(run.debug_output, ["\0\0\0\0RRRR"]);
+    }
+
+    #[test]
+    fn kernel_does_not_read_memory_that_el0_cannot_read() {
+        let run = run_nro(&nro(print_kernel_code())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err(),
+            Error::InvalidUserAddress {
+                va: KERNEL_CODE,
+                len: 4
+            }
+        );
+    }
+}
