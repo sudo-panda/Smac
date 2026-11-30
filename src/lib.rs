@@ -3,3 +3,5 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Smac is a Nintendo Switch 2 emulator for macOS on Apple silicon.
+
+pub mod syndrome;
