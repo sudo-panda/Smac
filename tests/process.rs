@@ -1547,8 +1547,8 @@ mod needs_vm {
         );
     }
 
-    /// CNTFRQ_EL0 is 31.25 MHz, and the counters grow from the start of
-    /// the process.
+    /// CNTFRQ_EL0 is 19.2 MHz for an NRO, a Switch 1 program, and the
+    /// counters grow from the start of the process.
     #[test]
     fn el0_reads_the_counter() {
         let run = run_nro(&nro(super::read_the_counter())).unwrap();
@@ -1556,25 +1556,25 @@ mod needs_vm {
         let [frequency, physical, virtual_count, later] = registers.x[19..23] else {
             unreachable!();
         };
-        assert_eq!(frequency, 31_250_000);
-        // The kernel sets up the process for longer than one tick (32 ns)
+        assert_eq!(frequency, 19_200_000);
+        // The kernel sets up the process for longer than one tick (52 ns)
         // before the program starts.
         assert!(physical > 0);
         assert!(physical <= virtual_count && virtual_count <= later);
         // Less than a minute since the process started.
-        assert!(later < 60 * 31_250_000, "{later}");
+        assert!(later < 60 * 19_200_000, "{later}");
     }
 
     /// The milestone 7 counter test: the difference of two reads around a
-    /// 20 ms sleep is 20 ms at 31.25 MHz, with some time for the host.
+    /// 20 ms sleep is 20 ms at 19.2 MHz, with some time for the host.
     #[test]
     fn counter_difference_around_a_sleep_matches_the_frequency() {
         let run = run_nro(&nro(super::read_the_counter_around_a_sleep())).unwrap();
         let registers = run.result.unwrap();
         let ticks = registers.x[20] - registers.x[19];
-        let twenty_ms = 31_250_000 / 50;
+        let twenty_ms = 19_200_000 / 50;
         assert!(ticks >= twenty_ms, "{ticks}");
-        assert!(ticks < twenty_ms + 31_250_000 / 2, "{ticks}");
+        assert!(ticks < twenty_ms + 19_200_000 / 2, "{ticks}");
     }
 
     /// A yield returns: the program reaches its second svcSleepThread. -3
@@ -1683,8 +1683,8 @@ mod needs_vm {
         let run = run_nro(&nro(super::wait_errors())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[20..24], [0xee01, 0xe601, 0xe401, 0xea01]);
-        // 1 ms is 31250 ticks at 31.25 MHz.
-        assert!(x[25] - x[24] >= 31_250, "{} ticks", x[25] - x[24]);
+        // 1 ms is 19200 ticks at 19.2 MHz.
+        assert!(x[25] - x[24] >= 19_200, "{} ticks", x[25] - x[24]);
         assert_eq!(x[26], 0xea01);
     }
 

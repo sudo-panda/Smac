@@ -14,6 +14,7 @@
 //! module: X0 is 0 and X1 is the handle of the main thread (Switchbrew
 //! Rtld page).
 
+use crate::console::Console;
 use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, Region, STACK_REGION};
 use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
@@ -48,14 +49,17 @@ pub struct Entry {
 /// The settings of a new process that are not in its memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessSettings {
+    pub console: Console,
     pub main_thread_priority: u8,
     /// The core of the main thread, which is also the default core of the
     /// process.
     pub main_thread_core: usize,
 }
 
-/// The settings of an NRO process: an NRO has no NPDM.
+/// The settings of an NRO process: an NRO has no NPDM, and it is a Switch 1
+/// program.
 pub const NRO_SETTINGS: ProcessSettings = ProcessSettings {
+    console: Console::Switch1,
     main_thread_priority: MAIN_THREAD_PRIORITY,
     main_thread_core: 0,
 };
@@ -223,6 +227,7 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
             tpidrro_el0: MAIN_THREAD_TLS,
         },
         settings: ProcessSettings {
+            console: npdm.console,
             main_thread_priority: npdm.main_thread_priority,
             main_thread_core: npdm.main_thread_core,
         },
@@ -608,6 +613,7 @@ mod tests {
         assert_eq!(
             exefs.settings,
             ProcessSettings {
+                console: Console::Switch1,
                 main_thread_priority: 0x31,
                 main_thread_core: 2,
             }

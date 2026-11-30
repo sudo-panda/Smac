@@ -13,7 +13,7 @@ use common::guest_program;
 
 // SVC numbers from libnx svc.s: svcQueryMemory 0x06, svcExitProcess 0x07,
 // svcCreateThread 0x08, svcStartThread 0x09, svcExitThread 0x0a,
-// svcWaitSynchronization 0x18.
+// svcSleepThread 0x0b, svcWaitSynchronization 0x18.
 
 // A runtime linker that finds the next module as rtld does (Switchbrew
 // Rtld page): it queries the memory from its own start, and takes the
@@ -94,6 +94,18 @@ guest_program!(
     "    svc  #0x0a",
 );
 
+// Reads CNTFRQ_EL0, and CNTPCT_EL0 around a 20 ms sleep.
+guest_program!(
+    counter,
+    "    mrs  x19, cntfrq_el0",
+    "    mrs  x20, cntpct_el0",
+    "    movz x0, #0x2d00",
+    "    movk x0, #0x131, lsl #16 // 20 ms in ns",
+    "    svc  #0x0b",
+    "    mrs  x21, cntpct_el0",
+    "    svc  #0x07",
+);
+
 mod needs_vm {
     use super::*;
     use common::{npdm, nso, run_exefs};
@@ -153,5 +165,24 @@ mod needs_vm {
         );
         let run = run_exefs(&[nso(create_a_thread_on_the_default_core())], &npdm).unwrap();
         assert_eq!(run.result.unwrap().x[20..22], [0, 1]);
+    }
+
+    /// The counter of a process has the frequency of the console of its
+    /// NPDM: 31.25 MHz for the Switch 2, and 19.2 MHz for the Switch 1.
+    #[test]
+    fn the_counter_has_the_frequency_of_the_console() {
+        for (switch_2, frequency) in [(true, 31_250_000), (false, 19_200_000)] {
+            let npdm = npdm(
+                switch_2, /* priority= */ 0x2c, /* core= */ 0,
+                /* stack_size= */ 0x4000,
+            );
+            let run = run_exefs(&[nso(counter())], &npdm).unwrap();
+            let x = run.result.unwrap().x;
+            assert_eq!(x[19], frequency);
+            let ticks = x[21] - x[20];
+            let twenty_ms = frequency / 50;
+            assert!(ticks >= twenty_ms, "{ticks}");
+            assert!(ticks < twenty_ms + frequency / 2, "{ticks}");
+        }
     }
 }

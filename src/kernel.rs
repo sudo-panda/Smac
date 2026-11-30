@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use crate::clock::{COUNTER_FREQUENCY, Clock};
+use crate::clock::Clock;
 use crate::context::ThreadContext;
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
@@ -427,7 +427,7 @@ impl<M: UserMemory> Kernel<M> {
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
-            clock: Clock::new(),
+            clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
         }
     }
@@ -1244,7 +1244,8 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         }
     }
 
-    /// The counter registers: CNTFRQ_EL0 gives `COUNTER_FREQUENCY`, and
+    /// The counter registers: CNTFRQ_EL0 gives the frequency of the clock
+    /// of the process, and
     /// CNTPCT_EL0 and CNTVCT_EL0 give the clock of the process. Other
     /// accesses are unimplemented.
     fn system_register_trap(
@@ -1254,7 +1255,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     ) -> Result<Option<Control>, Error> {
         let value = match access.register {
             _ if !access.read => None,
-            SystemRegister::CNTFRQ_EL0 => Some(COUNTER_FREQUENCY),
+            SystemRegister::CNTFRQ_EL0 => Some(self.clock.frequency()),
             SystemRegister::CNTPCT_EL0 | SystemRegister::CNTVCT_EL0 => Some(self.clock.ticks()),
             _ => None,
         };
@@ -1280,6 +1281,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::console::Console;
     use crate::loader::NRO_SETTINGS;
 
     /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
@@ -1385,6 +1387,7 @@ mod tests {
     #[test]
     fn the_main_thread_has_the_priority_and_core_of_the_settings() {
         let settings = ProcessSettings {
+            console: Console::Switch2,
             main_thread_priority: 0x31,
             main_thread_core: 3,
         };
