@@ -51,8 +51,8 @@ struct Shared<M> {
 }
 
 /// Runs `process` on `CORE_COUNT` cores with `kernel`, until the process
-/// exits, a core has an error, or `limit` passes. Gives back the kernel,
-/// and how the run ended.
+/// exits, a core has an error, a host thread of the run panics, or `limit`
+/// passes. Gives back the kernel, and how the run ended.
 pub fn run<M: UserMemory + Send>(
     process: &Process<'_>,
     mut kernel: Kernel<M>,
@@ -67,11 +67,19 @@ pub fn run<M: UserMemory + Send>(
     thread::scope(|scope| {
         for core in 0..CORE_COUNT {
             let shared = &shared;
-            scope.spawn(move || {
-                if let Err(error) = catch_panic(|| run_core(shared, process, core)) {
-                    end(shared, Err(error));
-                }
-            });
+            let spawned = thread::Builder::new()
+                .name(format!("core {core}"))
+                .spawn_scoped(scope, move || {
+                    if let Err(error) = catch_panic(|| run_core(shared, process, core)) {
+                        end(shared, Err(error));
+                    }
+                });
+            // The cores that started stop, and the timer returns at once.
+            if let Err(error) = spawned {
+                let reason = error.to_string();
+                end(shared, Err(Error::HostThread { core, reason }));
+                break;
+            }
         }
         let timer = catch_panic(|| {
             keep_time(&shared, limit);
@@ -109,14 +117,9 @@ fn keep_time<M: UserMemory>(shared: &Shared<M>, limit: Option<Duration>) {
         signal(shared, &mut kernel, None);
         let next = end_at.into_iter().chain(kernel.next_deadline()).min();
         kernel = match next {
-            None => shared.changed.wait(kernel).expect("a core panicked"),
+            None => wait(&shared.changed, kernel),
             Some(next) => {
-                let timeout = next.saturating_duration_since(now);
-                let (kernel, _) = shared
-                    .changed
-                    .wait_timeout(kernel, timeout)
-                    .expect("a core panicked");
-                kernel
+                wait_timeout(&shared.changed, kernel, next.saturating_duration_since(now))
             }
         };
     }
@@ -145,12 +148,28 @@ fn signal<M: UserMemory>(shared: &Shared<M>, kernel: &mut Kernel<M>, current: Op
 
 /// Runs `f` on a host thread of the run, and gives a panic of `f` as
 /// `Error::Panicked`. The thread then ends the run, so a panic does not
-/// leave the other cores to run or wait for ever.
+/// leave the other cores to run or wait for ever. A thread that stops
+/// because another thread panicked with a lock (`Poisoned`) gives no
+/// error: the thread that panicked ends the run with its own message.
 fn catch_panic(f: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
     // After a panic, the run only ends: `end` and `run` accept a poisoned
     // kernel, and nothing else uses the state that the panic left.
-    panic::catch_unwind(AssertUnwindSafe(f))
-        .unwrap_or_else(|payload| Err(Error::Panicked(panic_message(payload.as_ref()))))
+    match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) if payload.is::<Poisoned>() => Ok(()),
+        Err(payload) => Err(Error::Panicked(panic_message(payload.as_ref()))),
+    }
+}
+
+/// The unwind of a host thread of the run that found a lock poisoned:
+/// another thread panicked with it.
+struct Poisoned;
+
+/// Stops this host thread of the run, because another thread panicked
+/// with a lock. `resume_unwind` does not run the panic hook: this is not a
+/// new panic.
+fn stop_poisoned() -> ! {
+    panic::resume_unwind(Box::new(Poisoned))
 }
 
 /// The message of a panic.
@@ -256,7 +275,7 @@ impl<M: UserMemory> CoreHandler<'_, M> {
             if kernel.enter_next(self.core, vcpu, TLB_FLUSH_RETURN)? {
                 return Ok(Control::Continue);
             }
-            kernel = self.shared.changed.wait(kernel).expect("a core panicked");
+            kernel = wait(&self.shared.changed, kernel);
         }
     }
 
@@ -319,13 +338,59 @@ impl<M: UserMemory> HostCallHandler for CoreHandler<'_, M> {
     }
 }
 
-/// Locks `mutex`. A panic of another core with the lock is a panic here
-/// too.
+/// Locks `mutex`. After a panic of another thread with the lock, stops
+/// this thread (`stop_poisoned`).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().expect("a core panicked")
+    mutex.lock().unwrap_or_else(|_| stop_poisoned())
+}
+
+/// Waits on `condvar` with `guard`, as `lock` does after a panic.
+fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar.wait(guard).unwrap_or_else(|_| stop_poisoned())
+}
+
+/// Waits on `condvar` with `guard` for at most `timeout`, as `lock` does
+/// after a panic.
+fn wait_timeout<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    timeout: Duration,
+) -> MutexGuard<'a, T> {
+    match condvar.wait_timeout(guard, timeout) {
+        Ok((guard, _)) => guard,
+        Err(_) => stop_poisoned(),
+    }
 }
 
 /// Locks `mutex`, also after a panic of another thread with the lock.
 fn lock_poisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_gives_its_message() {
+        let result = catch_panic(|| panic!("a test panic"));
+        assert_eq!(result, Err(Error::Panicked("a test panic".into())));
+    }
+
+    /// A thread that finds a lock poisoned stops without an error, so the
+    /// thread that panicked gives the error of the run.
+    #[test]
+    fn a_thread_that_finds_a_lock_poisoned_stops_without_an_error() {
+        let mutex = Mutex::new(());
+        let _ = panic::catch_unwind(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("a test panic with the lock");
+        });
+        assert!(mutex.is_poisoned());
+        let result = catch_panic(|| {
+            let _guard = lock(&mutex);
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+    }
 }
