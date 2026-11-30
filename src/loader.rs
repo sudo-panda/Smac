@@ -68,9 +68,14 @@ const APPLET_TYPE_APPLICATION: u64 = 0;
 /// The loader information text in the EndOfList entry.
 const LOADER_INFO: &[u8] = b"Smac";
 
-/// `svc #0x7`, svcExitProcess. The program returns here when it ends.
-/// Clang assembled the same word.
-const EXIT_PROCESS: u32 = 0xd400_00e1;
+/// Smac's SVC for the return to the loader, with the result code in W0.
+/// The program returns to `svc #0x8000` in the loader page when it ends.
+/// No Horizon SVC has this number: their numbers fit in 8 bits, and the
+/// highest on the Switchbrew SVC page is 0x88.
+pub const SVC_RETURN_TO_LOADER: u16 = 0x8000;
+
+/// `svc #0x8000`. Clang assembled the same word.
+const RETURN_TO_LOADER: u32 = 0xd410_0001;
 
 // Offsets in the loader page.
 const RETURN_OFFSET: usize = 0;
@@ -160,7 +165,7 @@ fn loader_page_bytes(base: u64) -> Vec<u8> {
         ),
     ];
     let mut page = vec![0; CONFIG_OFFSET + entries.len() * CONFIG_ENTRY_SIZE];
-    page[RETURN_OFFSET..RETURN_OFFSET + 4].copy_from_slice(&EXIT_PROCESS.to_le_bytes());
+    page[RETURN_OFFSET..RETURN_OFFSET + 4].copy_from_slice(&RETURN_TO_LOADER.to_le_bytes());
     page[INFO_OFFSET..INFO_OFFSET + LOADER_INFO.len()].copy_from_slice(LOADER_INFO);
     for (i, (key, flags, values)) in entries.into_iter().enumerate() {
         let entry = CONFIG_OFFSET + i * CONFIG_ENTRY_SIZE;
@@ -240,8 +245,8 @@ mod tests {
         let page = loader_page(&image);
         assert_eq!(page.va, CODE_START + 0x6000);
         assert_eq!((page.size, page.access), (0x1000, Access::UserReadExecute));
-        // The return address is `svc #0x7`.
-        assert_eq!(page.bytes[..4], [0xe1, 0x00, 0x00, 0xd4]);
+        // The return address is `svc #0x8000`.
+        assert_eq!(page.bytes[..4], [0x01, 0x00, 0x10, 0xd4]);
     }
 
     #[test]

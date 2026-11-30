@@ -27,7 +27,11 @@ guest_program!(
     "    svc  #0x07",
 );
 
-guest_program!(return_to_the_loader, "    ret");
+guest_program!(return_to_the_loader, "    mov  x0, #0", "    ret");
+
+// The Result for an unknown mandatory loader config key 8, which libnx
+// env.c gives: MAKERESULT(Module_HomebrewAbi (346), 100 + 8).
+guest_program!(return_an_error, "    movz x0, #0xd95a", "    ret");
 
 guest_program!(
     memory,
@@ -190,7 +194,19 @@ mod needs_vm {
         run.result.unwrap();
         assert!(run.exited);
         let numbers: Vec<u16> = run.svc_history.iter().map(|call| call.number).collect();
-        assert_eq!(numbers, [0x07]);
+        assert_eq!(numbers, [0x8000]);
+    }
+
+    #[test]
+    fn nro_that_returns_an_error_result_is_an_error() {
+        let run = run_nro(&nro(super::return_an_error())).unwrap();
+        assert!(run.exited);
+        let error = run.result.unwrap_err();
+        assert_eq!(error, Error::ProgramFailed { result: 0xd95a });
+        assert_eq!(
+            error.to_string(),
+            "the program returned to the loader with result 0xd95a (module 346, description 108)"
+        );
     }
 
     #[test]

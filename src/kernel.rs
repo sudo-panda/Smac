@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+use crate::loader::SVC_RETURN_TO_LOADER;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
@@ -98,7 +99,8 @@ impl<M: UserMemory> Kernel<M> {
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
     }
 
-    /// True after svcExitProcess.
+    /// True after the process ended: with svcExitProcess, or with a
+    /// return to the loader.
     pub fn exited(&self) -> bool {
         self.exited
     }
@@ -164,6 +166,14 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             SVC_EXIT_PROCESS => {
                 self.exited = true;
                 Ok(Control::Stop)
+            }
+            SVC_RETURN_TO_LOADER => {
+                self.exited = true;
+                // The homebrew ABI: W0 is a Result code. Zero is success.
+                match vcpu.reg(Reg::x(0))? as u32 {
+                    0 => Ok(Control::Stop),
+                    result => Err(Error::ProgramFailed { result }),
+                }
             }
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
