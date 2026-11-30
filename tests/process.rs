@@ -324,7 +324,7 @@ guest_program!(
 
 guest_program!(
     get_unimplemented_info,
-    "    mov  x1, #6              // TotalMemorySize",
+    "    mov  x1, #10             // IdleTickCount",
     "    movz x2, #0xffff, lsl #16",
     "    movk x2, #0x8001",
     "    mov  x3, #0",
@@ -1425,7 +1425,7 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_unimplemented_info())).unwrap();
         assert_eq!(
             run.result.unwrap_err().to_string(),
-            "unimplemented svcGetInfo info type 6"
+            "unimplemented svcGetInfo info type 10"
         );
     }
 

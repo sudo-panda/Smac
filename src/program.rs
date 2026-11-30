@@ -353,9 +353,11 @@ mod tests {
     #[test]
     fn an_nro_file_loads() {
         let folder = Folder::new();
-        let path = folder.write("hello.nro", &nro::tests::nro(0x1000, 0x1000, 0x1000, 0));
+        let bytes = nro::tests::nro(0x1000, 0x1000, 0x1000, 0);
+        let path = folder.write("hello.nro", &bytes);
         let program = load(&path).unwrap();
-        assert_eq!(program.image.settings, loader::NRO_SETTINGS);
+        let image = loader::nro_image(&Nro::parse(&bytes).unwrap());
+        assert_eq!(program.image.settings, image.settings);
         // The loader page follows the BSS.
         assert_eq!(program.image.entry.x30, CODE_START + 0x3000);
     }

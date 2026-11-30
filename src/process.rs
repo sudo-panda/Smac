@@ -51,11 +51,12 @@ pub const TLB_FLUSH_CODE: Range<u64> = TLB_FLUSH_RETURN..TLB_FLUSH_RETURN + 16;
 pub const EXCEPTION_RETURN: u64 =
     KERNEL_CODE + vectors::LOWER_EL_AARCH64_SYNCHRONOUS as u64 * vectors::ENTRY_SIZE + 4;
 
-/// The size of the guest memory for the page tables: room for 4096
-/// tables. New mappings, for example of svcMapMemory, can add tables. The
-/// memory is read-only for the guest, so the host gets each page only when
-/// it writes a table there.
-const TABLE_MEMORY_SIZE: usize = 16 << 20;
+/// The size of the guest memory for the page tables: room for 16384
+/// tables, which map 32 GiB of 4 KiB pages. A full 8 GiB heap needs 16 MiB
+/// of tables. New mappings, for example of svcMapMemory, can add tables.
+/// The memory is read-only for the guest, so the host gets each page only
+/// when it writes a table there.
+const TABLE_MEMORY_SIZE: usize = 64 << 20;
 
 /// EL1h with D, A, I and F masked: the state of the vCPU at the boot stub.
 const CPSR_EL1H: u64 = 0x3c5;
@@ -399,6 +400,10 @@ impl UserMemory for ProcessMemory<'_> {
         tables.protect(va, size, access).map_err(Error::Map)?;
         write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
+    }
+
+    fn heap_size(&self) -> u64 {
+        lock(&self.map).heap_size()
     }
 
     /// A larger heap gets new blocks for its new pages. A smaller heap

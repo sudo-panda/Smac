@@ -13,7 +13,8 @@ use common::guest_program;
 
 // SVC numbers from libnx svc.s: svcSetHeapSize 0x01, svcQueryMemory 0x06,
 // svcExitProcess 0x07, svcCreateThread 0x08, svcStartThread 0x09,
-// svcExitThread 0x0a, svcSleepThread 0x0b, svcWaitSynchronization 0x18.
+// svcExitThread 0x0a, svcSleepThread 0x0b, svcWaitSynchronization 0x18,
+// svcGetInfo 0x29.
 
 // A runtime linker that finds the next module as rtld does (Switchbrew
 // Rtld page): it queries the memory from its own start, and takes the
@@ -151,9 +152,45 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// Reads TotalMemorySize (6) and UsedMemorySize (7) with svcGetInfo, then
+// makes a 4 MiB heap and reads UsedMemorySize again. Then it asks for a
+// heap of 3328 MiB, more than the Switch 1 application pool.
+guest_program!(
+    memory_limits,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #6",
+    "    svc  #0x29",
+    "    mov  x19, x1",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x20, x1",
+    "    mov  x1, #0x400000",
+    "    svc  #0x01",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #0xd0000000",
+    "    svc  #0x01",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+);
+
+// Asks for a heap of 8 GiB - 2 MiB.
+guest_program!(
+    heap_of_8_gib_minus_2_mib,
+    "    movz x1, #0x1, lsl #32",
+    "    movk x1, #0xffe0, lsl #16",
+    "    svc  #0x01",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
 mod needs_vm {
     use super::*;
-    use common::{npdm, nso, run_exefs};
+    use std::time::Duration;
+
+    use common::{npdm, nso, run_exefs, run_exefs_for};
     use smac::hv::Error;
     use smac::layout::{CODE_START, HEAP_REGION, STACK_REGION};
     use smac::loader::{MAIN_THREAD_HANDLE, MAIN_THREAD_TLS};
@@ -271,5 +308,43 @@ mod needs_vm {
             Some(FaultStatus::Translation { .. })
         ));
         assert_eq!(address, HEAP_REGION.start + 0x20_0000);
+    }
+
+    /// The time limit of the tests that map a heap of several GiB: the
+    /// kernel builds the page tables of each page.
+    const LARGE_HEAP_LIMIT: Duration = Duration::from_secs(20);
+
+    /// TotalMemorySize is the application pool of the console: 3285 MiB on
+    /// the Switch 1, and 9809 MiB on the Switch 2. UsedMemorySize counts
+    /// the code, the main thread stack and the heap. A heap must fit in
+    /// the pool: LimitReached (0x10801) on the Switch 1, where 3328 MiB
+    /// does not fit.
+    #[test]
+    fn memory_info_and_the_pool_follow_the_console() {
+        // One module of five pages, and a 4 MiB stack.
+        let startup = 0x5000 + 0x40_0000;
+        for (switch_2, total, result) in [(false, 0xcd50_0000, 0x10801), (true, 0x2_6510_0000, 0)] {
+            let npdm = npdm(
+                switch_2, /* priority= */ 0x2c, /* core= */ 0,
+                /* stack_size= */ 0x40_0000,
+            );
+            let run = run_exefs_for(&[nso(memory_limits())], &npdm, LARGE_HEAP_LIMIT).unwrap();
+            let x = run.result.unwrap().x;
+            assert_eq!(x[19..22], [total, startup, startup + 0x40_0000]);
+            assert_eq!(x[22], result, "switch_2: {switch_2}");
+        }
+    }
+
+    /// A heap must leave room for the code and the main thread stack in
+    /// the memory that a process can use, the 8 GiB heap region on the
+    /// Switch 1: OutOfMemory (0xd001) for 8 GiB - 2 MiB with a 4 MiB stack.
+    #[test]
+    fn a_heap_leaves_room_for_the_code_and_the_stack() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let run = run_exefs(&[nso(heap_of_8_gib_minus_2_mib())], &npdm).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0xd001);
     }
 }

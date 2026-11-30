@@ -54,14 +54,22 @@ pub struct ProcessSettings {
     /// The core of the main thread, which is also the default core of the
     /// process.
     pub main_thread_core: usize,
+    /// The size of the code and of the main thread stack, which count as
+    /// used memory (m_code_size and m_main_thread_stack_size of KProcess in
+    /// Eden src/core/hle/kernel/k_process.cpp).
+    pub startup_memory: u64,
+    /// The memory that the kernel takes from the process for its own data.
+    pub system_resource_size: u64,
 }
 
-/// The settings of an NRO process: an NRO has no NPDM, and it is a Switch 1
-/// program.
+/// The settings of an NRO process before the loader adds its startup
+/// memory: an NRO has no NPDM, and it is a Switch 1 program.
 pub const NRO_SETTINGS: ProcessSettings = ProcessSettings {
     console: Console::Switch1,
     main_thread_priority: MAIN_THREAD_PRIORITY,
     main_thread_core: 0,
+    startup_memory: 0,
+    system_resource_size: 0,
 };
 
 /// A new process: its memory, the entry state of its main thread, and its
@@ -168,6 +176,7 @@ pub fn nro_image(nro: &Nro) -> Image {
     });
     mappings.push(stack_mapping(STACK_SIZE));
     mappings.push(thread_local_mapping());
+    let startup_memory = startup_memory(&mappings);
     Image {
         mappings,
         heap_size: HEAP_SIZE,
@@ -179,7 +188,10 @@ pub fn nro_image(nro: &Nro) -> Image {
             sp: STACK_REGION.start + STACK_SIZE,
             tpidrro_el0: MAIN_THREAD_TLS,
         },
-        settings: NRO_SETTINGS,
+        settings: ProcessSettings {
+            startup_memory,
+            ..NRO_SETTINGS
+        },
     }
 }
 
@@ -213,6 +225,7 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
     let stack_size = u64::from(npdm.main_thread_stack_size);
     mappings.push(stack_mapping(stack_size));
     mappings.push(thread_local_mapping());
+    let startup_memory = startup_memory(&mappings);
     Image {
         mappings,
         heap_size: 0,
@@ -228,8 +241,24 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
             console: npdm.console,
             main_thread_priority: npdm.main_thread_priority,
             main_thread_core: npdm.main_thread_core,
+            startup_memory,
+            system_resource_size: u64::from(npdm.system_resource_size),
         },
     }
+}
+
+/// The size of the code mappings and of the stack mapping of an image.
+fn startup_memory(mappings: &[Mapping]) -> u64 {
+    let counted = [
+        MemoryState::CODE,
+        MemoryState::CODE_DATA,
+        MemoryState::STACK,
+    ];
+    mappings
+        .iter()
+        .filter(|mapping| counted.contains(&mapping.state))
+        .map(|mapping| mapping.size)
+        .sum()
 }
 
 /// The mappings of the text, read-only and data segments of a module at
@@ -523,6 +552,7 @@ mod tests {
             priority: 0x31,
             core: 2,
             stack_size: 0x8000,
+            system_resource_size: 0x20_0000,
             ..npdm::tests::Settings::default()
         };
         exefs_image(&modules, &Npdm::parse(&settings.bytes()).unwrap())
@@ -607,9 +637,19 @@ mod tests {
                 console: Console::Switch1,
                 main_thread_priority: 0x31,
                 main_thread_core: 2,
+                // Two modules with four mapped pages each, and the stack.
+                startup_memory: 0x8000 + 0x8000,
+                system_resource_size: 0x20_0000,
             }
         );
         let (_, nro_image) = image(0x1000, 0x1000, 0x1000, 0);
-        assert_eq!(nro_image.settings, NRO_SETTINGS);
+        assert_eq!(
+            nro_image.settings,
+            ProcessSettings {
+                // Three segments, the loader page and the stack.
+                startup_memory: 0x4000 + STACK_SIZE,
+                ..NRO_SETTINGS
+            }
+        );
     }
 }

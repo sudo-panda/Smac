@@ -415,12 +415,17 @@ pub fn run_nro_with(
 /// Like `run_nro`, for an ExeFS: the NSO `modules` in their load order and
 /// the NPDM `npdm`.
 pub fn run_exefs(modules: &[Vec<u8>], npdm: &[u8]) -> Result<Run, Error> {
+    run_exefs_for(modules, npdm, DEADLINE)
+}
+
+/// Like `run_exefs`, with the time limit `limit`.
+pub fn run_exefs_for(modules: &[Vec<u8>], npdm: &[u8], limit: Duration) -> Result<Run, Error> {
     let modules: Vec<Nso> = modules
         .iter()
         .map(|module| Nso::parse(module).unwrap())
         .collect();
     let image = loader::exefs_image(&modules, &Npdm::parse(npdm).unwrap());
-    run_image(&image, Trace::default(), DEADLINE).map(|(run, _)| run)
+    run_image(&image, Trace::default(), limit).map(|(run, _)| run)
 }
 
 /// Runs the process of `image` as `run_nro_with` does.

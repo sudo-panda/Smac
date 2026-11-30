@@ -25,7 +25,7 @@ use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
-use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE};
+use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE, RESULT_OUT_OF_MEMORY};
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Context, Registry, Service, Session};
@@ -38,6 +38,11 @@ pub const SVC_EXIT_PROCESS: u16 = 0x07;
 /// svcSetHeapSize (`svc 0x1` in libnx svc.s). X1 is the size. W0 returns a
 /// Result code, and X1 the address of the heap.
 pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
+
+/// svcGetInfo TotalMemorySize and UsedMemorySize (Switchbrew SVC page,
+/// InfoType).
+const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
+const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
 
 /// The size of svcSetHeapSize is a multiple of 2 MiB (Switchbrew SVC page),
 /// and less than 8 GiB: SetHeapSize in Eden
@@ -158,6 +163,10 @@ pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
 pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
 pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
+/// LimitReached (module 1, description 132): the 0x10801 "Memory resource
+/// limit reached" of svcSetHeapSize on the Switchbrew SVC page.
+pub const RESULT_LIMIT_REACHED: u32 = 132 << 9 | 1;
+
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
 const PORT_NAME_SIZE: usize = 12;
@@ -219,6 +228,9 @@ pub trait UserMemory {
     /// gives the Result code.
     fn set_heap_size(&self, size: u64) -> Result<u32, Error>;
 
+    /// The size of the heap.
+    fn heap_size(&self) -> u64;
+
     /// svcSetMemoryAttribute for `size` bytes at `va`: changes the
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
@@ -251,6 +263,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_heap_size(&self, size: u64) -> Result<u32, Error> {
         (**self).set_heap_size(size)
+    }
+
+    fn heap_size(&self) -> u64 {
+        (**self).heap_size()
     }
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
@@ -396,9 +412,9 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
-    /// The core of the main thread when the process starts, which is also
-    /// the core of processor ID -2 (`DEFAULT_PROCESSOR`).
-    default_core: usize,
+    /// The settings of the process. The core of the main thread is also the
+    /// core of processor ID -2 (`DEFAULT_PROCESSOR`).
+    settings: ProcessSettings,
     /// True after a change that a waiting core or the timer must see: a
     /// thread became runnable, or a thread got a deadline.
     wakeup: bool,
@@ -441,7 +457,7 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
-            default_core: core,
+            settings,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
             registry: Registry::default(),
@@ -507,13 +523,41 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    /// The used memory of the process (svcGetInfo UsedMemorySize): the
+    /// heap, the code, the main thread stack and the system resource, as
+    /// in Eden (k_process.cpp, GetUsedUserPhysicalMemorySize).
+    fn used_memory(&self) -> u64 {
+        self.memory.heap_size() + self.settings.startup_memory + self.settings.system_resource_size
+    }
+
+    /// The largest heap: the memory that the process can use, less the
+    /// code and the main thread stack (the maximum heap size that
+    /// KProcess::Run sets in Eden k_process.cpp). An image whose code and
+    /// stack are larger than that memory has no room for a heap.
+    fn max_heap_size(&self) -> u64 {
+        let console = self.settings.console;
+        console
+            .max_process_memory()
+            .saturating_sub(self.settings.startup_memory)
+    }
+
     /// svcSetHeapSize. The size checks are those of Eden
-    /// (svc_physical_memory.cpp, SetHeapSize), and the memory map checks
+    /// (svc_physical_memory.cpp, SetHeapSize): a multiple of 2 MiB and
+    /// less than 8 GiB. Then a heap must be at most `max_heap_size`, and a
+    /// larger heap must fit in the application pool (the memory reservation
+    /// of Eden k_page_table_base.cpp, SetHeapSize). The memory map checks
     /// the rest.
     fn set_heap_size(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let size = vcpu.reg(Reg::x(1))?;
         if !size.is_multiple_of(HEAP_SIZE_ALIGNMENT) || size >= HEAP_SIZE_LIMIT {
             return reply(vcpu, RESULT_INVALID_SIZE);
+        }
+        if size > self.max_heap_size() {
+            return reply(vcpu, RESULT_OUT_OF_MEMORY);
+        }
+        let growth = size.saturating_sub(self.memory.heap_size());
+        if self.used_memory() + growth > self.settings.console.application_pool_size() {
+            return reply(vcpu, RESULT_LIMIT_REACHED);
         }
         let result = self.memory.set_heap_size(size)?;
         if result == RESULT_SUCCESS {
@@ -568,7 +612,12 @@ impl<M: UserMemory> Kernel<M> {
         if info_type == INFO_TYPE_RANDOM_ENTROPY {
             return self.random_entropy(vcpu, handle, sub_type);
         }
-        let Some(info) = process_info(info_type) else {
+        let info = match info_type {
+            INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
+            INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            _ => process_info(info_type),
+        };
+        let Some(info) = info else {
             return Err(Error::Unimplemented(format!(
                 "svcGetInfo info type {info_type}"
             )));
@@ -622,7 +671,7 @@ impl<M: UserMemory> Kernel<M> {
         let stack_top = vcpu.reg(Reg::x(3))?;
         let priority = vcpu.reg(Reg::x(4))? as u32;
         let core = match vcpu.reg(Reg::x(5))? as u32 as i32 {
-            DEFAULT_PROCESSOR => self.default_core,
+            DEFAULT_PROCESSOR => self.settings.main_thread_core,
             core => core as u32 as usize,
         };
         if core >= CORE_COUNT {
@@ -827,7 +876,7 @@ impl<M: UserMemory> Kernel<M> {
     /// `context`, and no core runs it.
     pub fn prepare_main_thread(&mut self, context: ThreadContext) {
         self.scheduler
-            .stop_running(self.default_core, State::Runnable);
+            .stop_running(self.settings.main_thread_core, State::Runnable);
         self.threads.get_mut(&MAIN_THREAD).unwrap().context = Some(context);
     }
 
@@ -1276,7 +1325,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     /// its core. An SVC that switches threads needs the cores of
     /// `smac::cores`.
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
-        match self.dispatch(vcpu, number, self.default_core)? {
+        match self.dispatch(vcpu, number, self.settings.main_thread_core)? {
             Next::Continue => Ok(Control::Continue),
             Next::Stop => Ok(Control::Stop),
             Next::Switch => Err(Error::Unsupported(format!(
@@ -1387,6 +1436,10 @@ mod tests {
             Err(Error::Unsupported("no memory map".into()))
         }
 
+        fn heap_size(&self) -> u64 {
+            0
+        }
+
         fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
@@ -1435,10 +1488,12 @@ mod tests {
             console: Console::Switch2,
             main_thread_priority: 0x31,
             main_thread_core: 3,
+            startup_memory: 0,
+            system_resource_size: 0,
         };
         let mut kernel = Kernel::new(FakeMemory::new(0, 0), settings);
         assert_eq!(kernel.scheduler.running(3), Some(MAIN_THREAD));
-        assert_eq!(kernel.default_core, 3);
+        assert_eq!(kernel.settings.main_thread_core, 3);
         kernel.prepare_main_thread(ThreadContext::new(0, 0, 0, 0));
         assert_eq!(kernel.scheduler.state(MAIN_THREAD), Some(State::Runnable));
         // A thread of priority 0x30 on core 3 runs before the main thread,
@@ -1455,6 +1510,21 @@ mod tests {
             })
             .collect();
         assert_eq!(order, [3, MAIN_THREAD.0, 2]);
+    }
+
+    /// The code and the stack of an image can be larger than the memory
+    /// that the process can use, for example with a large BSS. Then the
+    /// process has no room for a heap.
+    #[test]
+    fn the_max_heap_size_leaves_room_for_the_code_and_the_stack() {
+        let settings = |startup_memory| ProcessSettings {
+            startup_memory,
+            ..NRO_SETTINGS
+        };
+        let kernel = Kernel::new(FakeMemory::new(0, 0), settings(0x40_0000));
+        assert_eq!(kernel.max_heap_size(), (8 << 30) - 0x40_0000);
+        let kernel = Kernel::new(FakeMemory::new(0, 0), settings(12 << 30));
+        assert_eq!(kernel.max_heap_size(), 0);
     }
 
     /// Threads that are due in one pass wake in the order of their
