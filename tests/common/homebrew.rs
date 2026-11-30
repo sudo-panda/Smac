@@ -22,6 +22,13 @@ pub fn nro(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
 }
 
+/// The folder of the test ExeFS `name` (`tests/homebrew/<name>/` with an
+/// `npdm.json`): `exefs/` and `romfs/`. It builds the homebrew as `nro`
+/// does.
+pub fn exefs(name: &str) -> PathBuf {
+    built().join(name)
+}
+
 fn built() -> &'static Path {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     OUT.get_or_init(|| {

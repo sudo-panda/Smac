@@ -4,6 +4,13 @@ Each folder here is a small homebrew program. The tests build it from
 source with devkitA64 and libnx into `<folder>.nro`. A test that builds
 them has `needs_devkitpro` in its name.
 
+A folder with an `npdm.json` is a test ExeFS instead. The build makes
+`<folder>/exefs/` with three files: `rtld` (the test runtime linker in
+`rtld/`, converted with `elf2nso`), `main` (the program, converted with
+`elf2nso`) and `main.npdm` (from `npdm.json`, with `npdmtool`). It copies
+the `romfs` folder of the program to `<folder>/romfs/`. `elf2nso` and
+`npdmtool` are in the switch-tools package.
+
 ## Install devkitPro on macOS
 
 `pins.toml` gives the package versions in its `[devkitpro]` table. The
@@ -35,7 +42,7 @@ change `pins.toml` in the same commit as the changes that they need.
 make -C tests/homebrew
 ```
 
-The NROs go to `target/homebrew/`. pacman gives installed files the build
+The NROs and the test ExeFS folders go to `target/homebrew/`. pacman gives installed files the build
 date of their package, so make cannot see a devkitPro update. After an
 update, use `make -B`.
 

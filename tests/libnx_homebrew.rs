@@ -10,6 +10,8 @@
 mod common;
 
 mod needs_devkitpro {
+    use smac::console::Console;
+    use smac::mmu::Access;
     use smac::nro::Nro;
 
     use super::common::homebrew;
@@ -32,13 +34,49 @@ mod needs_devkitpro {
         Nro::parse(&homebrew::nro("threads")).unwrap();
     }
 
+    /// elf2nso compresses each segment with LZ4, and npdmtool makes the
+    /// NPDM of npdm.json: a Switch 1 program with priority 44 on core 0
+    /// and a 1 MiB stack.
+    #[test]
+    fn read_romfs_builds_into_an_exefs_that_smac_loads() {
+        let path = homebrew::exefs("read_romfs");
+        let program = smac::program::load(&path).unwrap();
+        let settings = program.image.settings;
+        assert_eq!(settings.console, Console::Switch1);
+        assert_eq!(
+            (settings.main_thread_priority, settings.main_thread_core),
+            (44, 0)
+        );
+        assert_eq!(
+            program.image.entry.sp,
+            smac::layout::STACK_REGION.start + 0x10_0000
+        );
+        // The text of rtld and of main.
+        let texts = program
+            .image
+            .mappings
+            .iter()
+            .filter(|mapping| mapping.access == Access::UserReadExecute)
+            .count();
+        assert_eq!(texts, 2);
+        assert!(path.join("romfs/folder/nested.txt").is_file());
+        // Flags bits 0 to 2: each segment is compressed (Switchbrew NSO
+        // page).
+        for module in ["rtld", "main"] {
+            let bytes = std::fs::read(path.join("exefs").join(module)).unwrap();
+            assert_eq!(bytes[0xc] & 0b111, 0b111, "{module}");
+        }
+    }
+
     mod needs_vm {
+        use smac::console::Console;
         use smac::hv::Error;
+        use smac::kernel::Trace;
         use smac::layout::{CODE_START, STACK_REGION};
         use smac::loader::STACK_SIZE;
         use smac::nro::Nro;
 
-        use super::super::common::{homebrew, run_nro};
+        use super::super::common::{DEADLINE, homebrew, run_image, run_nro};
 
         /// The HLE loop: hello runs until the first SVC that the kernel
         /// does not implement. The SVC numbers are from libnx svc.s, and
@@ -135,6 +173,41 @@ mod needs_devkitpro {
                 .map(|call| [call.args[4], call.args[5]])
                 .collect();
             assert_eq!(creates, [[0x2c, 0], [0x2c, 1]]);
+        }
+
+        /// The HLE loop for the test ExeFS read_romfs:
+        ///
+        /// 1. The test rtld queries the memory from CODE_START with
+        ///    svcQueryMemory (0x06), finds main and jumps to it.
+        /// 2. libnx starts as an NSO: after __nx_dynamic and virtmemSetup
+        ///    (see hello), __libnx_initheap asks svcGetInfo (0x29) for
+        ///    TotalMemorySize (6) and UsedMemorySize (7), and makes a heap
+        ///    of the total minus the used memory minus 2 MiB, rounded down
+        ///    to 2 MiB, with svcSetHeapSize (0x01).
+        /// 3. __appInit starts sm:, then fsInitialize asks sm: for
+        ///    "fsp-srv". Smac has no fsp-srv service.
+        #[test]
+        fn read_romfs_runs_until_the_first_unimplemented_service() {
+            let program = smac::program::load(&homebrew::exefs("read_romfs")).unwrap();
+            let (run, _) = run_image(&program.image, Trace::default(), DEADLINE).unwrap();
+            assert_eq!(
+                run.result.unwrap_err().to_string(),
+                "unimplemented service fsp-srv"
+            );
+            let first = run.svc_history[0];
+            assert_eq!((first.number, first.args[2]), (0x06, CODE_START));
+            let heap_size = run
+                .svc_history
+                .iter()
+                .find(|call| call.number == 0x01)
+                .expect("svcSetHeapSize")
+                .args[1];
+            let total = Console::Switch1.total_memory();
+            assert!(
+                heap_size < total && heap_size > total - (64 << 20),
+                "{heap_size:#x}"
+            );
+            assert_eq!(heap_size % (2 << 20), 0);
         }
     }
 }
