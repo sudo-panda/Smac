@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::sys;
+use super::{Exit, sys};
 
 /// An error from the Hypervisor.framework wrappers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,12 @@ pub enum Error {
     BadMapping { ipa: u64, size: usize },
     /// A guest memory access is outside the mapping.
     OutOfRange { ipa: u64, len: usize },
+    /// The guest caused an exception that is not a host call.
+    Exception { class: u8, syndrome: u64, pc: u64 },
+    /// The vCPU stopped for a reason other than an exception.
+    UnexpectedExit { exit: Exit, pc: u64 },
+    /// A host call handler does not know the HVC immediate.
+    UnimplementedHostCall { immediate: u16 },
 }
 
 /// Converts the return code of a Hypervisor.framework call.
@@ -83,6 +89,20 @@ impl fmt::Display for Error {
                 f,
                 "guest memory access at IPA {ipa:#x} with length {len:#x} is outside the mapping"
             ),
+            Error::Exception {
+                class,
+                syndrome,
+                pc,
+            } => write!(
+                f,
+                "unexpected exception: EC {class:#04x}, syndrome {syndrome:#x}, PC {pc:#x}"
+            ),
+            Error::UnexpectedExit { exit, pc } => {
+                write!(f, "unexpected vCPU exit {exit:?} at PC {pc:#x}")
+            }
+            Error::UnimplementedHostCall { immediate } => {
+                write!(f, "unimplemented host call hvc #{immediate:#x}")
+            }
         }
     }
 }
@@ -148,6 +168,29 @@ mod tests {
             range.to_string(),
             "guest memory access at IPA 0x40003fff with length 0x2 is outside the mapping"
         );
+    }
+
+    #[test]
+    fn messages_for_guest_errors() {
+        let exception = Error::Exception {
+            class: 0x20,
+            syndrome: 0x8200_0006,
+            pc: 0x8000_0000,
+        };
+        assert_eq!(
+            exception.to_string(),
+            "unexpected exception: EC 0x20, syndrome 0x82000006, PC 0x80000000"
+        );
+        let exit = Error::UnexpectedExit {
+            exit: Exit::VtimerActivated,
+            pc: 0x4000_0010,
+        };
+        assert_eq!(
+            exit.to_string(),
+            "unexpected vCPU exit VtimerActivated at PC 0x40000010"
+        );
+        let call = Error::UnimplementedHostCall { immediate: 5 };
+        assert_eq!(call.to_string(), "unimplemented host call hvc #0x5");
     }
 
     #[test]

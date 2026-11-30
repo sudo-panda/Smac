@@ -10,7 +10,10 @@
 mod needs_vm {
     use std::sync::{Mutex, MutexGuard};
 
-    use smac::hv::{Error, Exit, GuestMemory, PAGE_SIZE, Permissions, Reg, Vcpu, Vm};
+    use smac::hv::{
+        Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
+        run_until_stop,
+    };
     use smac::syndrome::EC_HVC64;
 
     const IPA: u64 = 0x4000_0000;
@@ -32,6 +35,21 @@ mod needs_vm {
     const LDR_X2_X1_8: u32 = 0xf940_0422; // ldr x2, [x1, #8]
     const HVC_0: u32 = 0xd400_0002; // hvc #0
     const HVC_1: u32 = 0xd400_0022; // hvc #1
+    const HVC_5: u32 = 0xd400_00a2; // hvc #5
+    const MSR_CNTV_CVAL_EL0_XZR: u32 = 0xd51b_e35f; // msr cntv_cval_el0, xzr
+    const MSR_CNTV_CTL_EL0_X0: u32 = 0xd51b_e320; // msr cntv_ctl_el0, x0
+    const ISB: u32 = 0xd503_3fdf; // isb
+    const B_SELF: u32 = 0x1400_0000; // b .
+
+    /// The guest program of milestone 1.
+    const COUNTING_LOOP: [u32; 6] = [
+        0xd280_0020, // movz x0, #1
+        0xd400_0022, // hvc #1      ; the host records x0
+        0x8b00_0000, // add x0, x0, x0
+        0xf104_001f, // cmp x0, #256
+        0x54ff_ffa1, // b.ne        ; back to the hvc #1
+        0xd400_0002, // hvc #0      ; the host stops
+    ];
 
     fn read_write_execute() -> Permissions {
         Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
@@ -312,5 +330,103 @@ mod needs_vm {
             assert_eq!(exception(run_at_ipa(&mut vcpu)).0, EC_HVC64);
             assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), expected, "run {run}");
         }
+    }
+
+    /// Records X0 at each `hvc #1` and stops at `hvc #0`.
+    #[derive(Default)]
+    struct Recorder {
+        values: Vec<u64>,
+    }
+
+    impl HostCallHandler for Recorder {
+        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            match immediate {
+                0 => Ok(Control::Stop),
+                1 => {
+                    self.values.push(vcpu.reg(Reg::x(0))?);
+                    Ok(Control::Continue)
+                }
+                _ => Err(Error::UnimplementedHostCall { immediate }),
+            }
+        }
+    }
+
+    /// Maps one read, write and execute page at IPA with the program in it,
+    /// and makes a vCPU that starts at IPA in EL1h with the MMU off.
+    fn boot<'vm>(vm: &'vm Vm, program: &[u32]) -> (GuestMemory<'vm>, Vcpu<'vm>) {
+        let mut memory = GuestMemory::new(vm, IPA, PAGE_SIZE, read_write_execute()).unwrap();
+        memory.write(IPA, &bytes(program)).unwrap();
+        let mut vcpu = Vcpu::new(vm).unwrap();
+        vcpu.set_reg(Reg::PC, IPA).unwrap();
+        vcpu.set_reg(Reg::CPSR, CPSR_EL1H).unwrap();
+        (memory, vcpu)
+    }
+
+    #[test]
+    fn counting_loop_records_powers_of_two() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, &COUNTING_LOOP);
+        let mut recorder = Recorder::default();
+        run_until_stop(&mut vcpu, &mut recorder).unwrap();
+        assert_eq!(recorder.values, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), 256);
+    }
+
+    #[test]
+    fn unknown_host_call_is_an_error() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, &[HVC_5]);
+        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        assert_eq!(error, Error::UnimplementedHostCall { immediate: 5 });
+    }
+
+    #[test]
+    fn other_exception_is_an_error_with_class_syndrome_and_pc() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, &COUNTING_LOOP);
+        // Nothing is mapped here, so the instruction fetch faults.
+        let unmapped = IPA + PAGE_SIZE as u64;
+        vcpu.set_reg(Reg::PC, unmapped).unwrap();
+        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        let Error::Exception {
+            class,
+            syndrome,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        // EC 0x20: instruction abort from a lower exception level.
+        assert_eq!(class, 0x20, "{error}");
+        assert_eq!((syndrome >> 26) & 0x3f, 0x20);
+        assert_eq!(pc, unmapped);
+    }
+
+    #[test]
+    fn timer_exit_is_an_error() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        // The compare value 0 is in the past, so the virtual timer fires as
+        // soon as the guest enables it. Then the guest waits in a loop.
+        let program = [
+            MSR_CNTV_CVAL_EL0_XZR,
+            MOVZ_X0_1,
+            MSR_CNTV_CTL_EL0_X0,
+            ISB,
+            B_SELF,
+        ];
+        let (_memory, mut vcpu) = boot(&vm, &program);
+        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        let Error::UnexpectedExit {
+            exit: Exit::VtimerActivated,
+            pc,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        assert!((IPA..IPA + 20).contains(&pc), "{error}");
     }
 }
