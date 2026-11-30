@@ -17,7 +17,7 @@ use crate::ipc::{
     MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
     parse_request, reply_message,
 };
-use crate::layout::{ADDRESS_SPACE, ALIAS_REGION, HEAP_REGION, STACK_REGION};
+use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::SVC_RETURN_TO_LOADER;
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
@@ -127,9 +127,8 @@ pub trait UserMemory {
     /// [`Error::InvalidUserWrite`] if EL0 cannot write all of them.
     fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
 
-    /// The memory info for `va` in the memory map of the process, or
-    /// `None` if `va` is outside the address space.
-    fn query(&self, va: u64) -> Option<MemoryInfo>;
+    /// The memory info for `va` in the memory map of the process.
+    fn query(&self, va: u64) -> MemoryInfo;
 
     /// svcSetMemoryPermission for `size` bytes at `va`: changes the
     /// memory map and the page tables, and gives the Result code.
@@ -150,7 +149,7 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
         (**self).write(va, bytes)
     }
 
-    fn query(&self, va: u64) -> Option<MemoryInfo> {
+    fn query(&self, va: u64) -> MemoryInfo {
         (**self).query(va)
     }
 
@@ -323,11 +322,7 @@ impl<M: UserMemory> Kernel<M> {
     fn query_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let info_address = vcpu.reg(Reg::x(0))?;
         let address = vcpu.reg(Reg::x(2))?;
-        let info = self.memory.query(address).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "svcQueryMemory for {address:#x}, outside the address space"
-            ))
-        })?;
+        let info = self.memory.query(address);
         self.memory.write(info_address, &info.bytes())?;
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         vcpu.set_reg(Reg::x(1), PAGE_INFO)?;
@@ -503,15 +498,15 @@ impl Context for ServiceContext<'_> {
 /// The svcGetInfo info of the current process for `info_type`, or `None`
 /// if the kernel does not implement the type. The types are those of the
 /// Switchbrew SVC page (InfoType), and the values those of Ryujinx
-/// (Syscall.cs, GetInfo): the ASLR region is the whole address space.
+/// (Syscall.cs, GetInfo).
 fn process_info(info_type: u32) -> Option<u64> {
     Some(match info_type {
         2 => ALIAS_REGION.start,
         3 => ALIAS_REGION.size,
         4 => HEAP_REGION.start,
         5 => HEAP_REGION.size,
-        12 => ADDRESS_SPACE.start,
-        13 => ADDRESS_SPACE.size,
+        12 => ASLR_REGION.start,
+        13 => ASLR_REGION.size,
         14 => STACK_REGION.start,
         15 => STACK_REGION.size,
         // AliasRegionExtraSize ([18.0.0+]): Smac creates processes without
@@ -650,8 +645,8 @@ mod tests {
             })
         }
 
-        fn query(&self, _va: u64) -> Option<MemoryInfo> {
-            None
+        fn query(&self, _va: u64) -> MemoryInfo {
+            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE).query(0)
         }
 
         fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
@@ -781,8 +776,8 @@ mod tests {
                 ALIAS_REGION.size,
                 HEAP_REGION.start,
                 HEAP_REGION.size,
-                ADDRESS_SPACE.start,
-                ADDRESS_SPACE.size,
+                ASLR_REGION.start,
+                ASLR_REGION.size,
                 STACK_REGION.start,
                 STACK_REGION.size,
                 0,

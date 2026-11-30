@@ -281,7 +281,7 @@ impl UserMemory for ProcessMemory<'_> {
         )
     }
 
-    fn query(&self, va: u64) -> Option<MemoryInfo> {
+    fn query(&self, va: u64) -> MemoryInfo {
         self.map.borrow().query(va)
     }
 

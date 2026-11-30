@@ -144,6 +144,23 @@ struct Block {
     state: MemoryState,
     permission: Permission,
     attribute: u32,
+    /// True for the first block of a mapping. Horizon does not join a
+    /// mapping with the one before it (the DisableMergeAttribute of the
+    /// memory blocks in Eden src/core/hle/kernel/k_memory_block.h), so a
+    /// query and a merge stop at such a block.
+    head: bool,
+}
+
+impl Block {
+    fn info(&self, address: u64) -> MemoryInfo {
+        MemoryInfo {
+            address,
+            size: self.size,
+            state: self.state,
+            attribute: self.attribute,
+            permission: self.permission,
+        }
+    }
 }
 
 /// The memory map of the addresses in one address space. Addresses that
@@ -174,7 +191,7 @@ impl MemoryMap {
         );
         let end = address.checked_add(size).expect("mapping wraps");
         assert!(
-            address >= self.address_space.start && end <= self.address_space.end(),
+            self.contains(address, end),
             "mapping {address:#x}..{end:#x} is outside the address space"
         );
         let before = self.blocks.range(..end).next_back();
@@ -191,87 +208,113 @@ impl MemoryMap {
                 state,
                 permission,
                 attribute: 0,
+                head: true,
             },
         );
     }
 
-    /// The memory info for `address`, or `None` if the address is outside
-    /// the address space. Neighbor blocks with the same state, permission
-    /// and attribute are one range.
-    pub fn query(&self, address: u64) -> Option<MemoryInfo> {
+    /// The memory info for `address`. Neighbor blocks of one mapping with
+    /// the same state, permission and attribute are one range. For an
+    /// address outside the address space, the info is the Inaccessible
+    /// range from the end of the address space to the end of the 64-bit
+    /// addresses, as in Eden (k_page_table_base.cpp, QueryInfo) and
+    /// Ryujinx (KPageTableBase.cs, QueryMemory).
+    pub fn query(&self, address: u64) -> MemoryInfo {
         let space = self.address_space;
         if address < space.start || address >= space.end() {
-            return None;
+            return MemoryInfo {
+                address: space.end(),
+                size: space.end().wrapping_neg(),
+                state: MemoryState::INACCESSIBLE,
+                attribute: 0,
+                permission: Permission::NONE,
+            };
         }
-        let ranges = self.ranges();
-        let index = ranges
-            .iter()
-            .position(|range| address < range.address + range.size)?;
-        let mut info = ranges[index];
-        // Join the neighbors that look the same.
-        for next in &ranges[index + 1..] {
-            if !same_kind(&info, next) {
+        let before = self.blocks.range(..=address).next_back();
+        let Some((&start, block)) = before.filter(|(start, block)| address < *start + block.size)
+        else {
+            // A free gap between two blocks.
+            let gap_start = before.map_or(space.start, |(start, block)| start + block.size);
+            let gap_end = self
+                .blocks
+                .range(address..)
+                .next()
+                .map_or(space.end(), |(start, _)| *start);
+            return MemoryInfo {
+                address: gap_start,
+                size: gap_end - gap_start,
+                state: MemoryState::FREE,
+                attribute: 0,
+                permission: Permission::NONE,
+            };
+        };
+        let mut info = block.info(start);
+        // Join the blocks after it, while they continue the same mapping.
+        for (&next, next_block) in self.blocks.range(start + 1..) {
+            if next != info.address + info.size
+                || next_block.head
+                || !same_kind(&info, &next_block.info(next))
+            {
                 break;
             }
-            info.size += next.size;
+            info.size += next_block.size;
         }
-        for previous in ranges[..index].iter().rev() {
-            if !same_kind(&info, previous) {
+        // Join the blocks before it, while it is not the head of a mapping.
+        let mut head = block.head;
+        for (&previous, previous_block) in self.blocks.range(..start).rev() {
+            if head
+                || previous + previous_block.size != info.address
+                || !same_kind(&info, &previous_block.info(previous))
+            {
                 break;
             }
-            info.address = previous.address;
-            info.size += previous.size;
+            info.address = previous;
+            info.size += previous_block.size;
+            head = previous_block.head;
         }
-        Some(info)
+        info
     }
 
     /// svcSetMemoryPermission: gives `size` bytes at `address` the
-    /// permission `permission`, or gives the Result code of the error.
-    /// The checks and their Result codes are those of the Switchbrew SVC
-    /// page, in its order.
+    /// permission `permission`, or gives the Result code of the error. The
+    /// Result codes are those of the Switchbrew SVC page. The checks are in
+    /// the order of Ryujinx (Syscall.cs, SetMemoryPermission) and Eden
+    /// (svc_memory.cpp, SetMemoryPermission).
     pub fn set_permission(
         &mut self,
         address: u64,
         size: u64,
         permission: Permission,
     ) -> Result<(), u32> {
-        if !address.is_multiple_of(GRANULE) {
-            return Err(RESULT_INVALID_ADDRESS);
-        }
-        if !size.is_multiple_of(GRANULE) || size == 0 {
-            return Err(RESULT_INVALID_SIZE);
-        }
-        let end = address
-            .checked_add(size)
-            .filter(|&end| address >= self.address_space.start && end <= self.address_space.end())
-            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let end = check_address_and_size(address, size)?;
         if ![Permission::NONE, Permission::READ, Permission::READ_WRITE].contains(&permission) {
             return Err(RESULT_INVALID_NEW_MEMORY_PERMISSION);
         }
-        // The Switchbrew page names Locked and Uncached. Ryujinx refuses each
-        // attribute other than IpcLocked and DeviceShared, so
-        // PermissionLocked memory keeps its permission.
-        let ignored = ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED;
+        if !self.contains(address, end) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        // No attribute is allowed. IpcLocked and DeviceShared may differ
+        // between the parts: the default ignore mask of Eden
+        // (DefaultMemoryIgnoreAttr) and the mask of Ryujinx.
         let check = RangeCheck {
             state: FLAG_CAN_REPROTECT,
-            attribute_mask: ATTRIBUTE_ALL & !ignored,
-            attribute_ignored: ignored,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
         };
         if !self.check_range(address, end, check) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
-        self.split_at(address);
-        self.split_at(end);
-        for (_, block) in self.blocks.range_mut(address..end) {
-            block.permission = permission;
-        }
+        self.change(address, end, |block| block.permission = permission);
         Ok(())
     }
 
     /// svcSetMemoryAttribute: sets the attributes in `mask` to their values
     /// in `value` for `size` bytes at `address`, or gives the Result code
     /// of the error. Uncached and PermissionLocked are the attributes that
-    /// it can change, and it cannot clear PermissionLocked.
+    /// it can change, and it cannot clear PermissionLocked. The checks are
+    /// those of Eden (k_page_table_base.cpp and svc_memory.cpp,
+    /// SetMemoryAttribute), which follows the [17.0.0+] PermissionLocked
+    /// rules.
     pub fn set_attribute(
         &mut self,
         address: u64,
@@ -279,12 +322,7 @@ impl MemoryMap {
         mask: u32,
         value: u32,
     ) -> Result<(), u32> {
-        if !address.is_multiple_of(GRANULE) {
-            return Err(RESULT_INVALID_ADDRESS);
-        }
-        if !size.is_multiple_of(GRANULE) || size == 0 {
-            return Err(RESULT_INVALID_SIZE);
-        }
+        let end = check_address_and_size(address, size)?;
         let changeable = ATTRIBUTE_UNCACHED | ATTRIBUTE_PERMISSION_LOCKED;
         if mask | value != mask || mask & !changeable != 0 {
             return Err(RESULT_INVALID_COMBINATION);
@@ -292,10 +330,9 @@ impl MemoryMap {
         if mask & ATTRIBUTE_PERMISSION_LOCKED != value & ATTRIBUTE_PERMISSION_LOCKED {
             return Err(RESULT_INVALID_COMBINATION);
         }
-        let end = address
-            .checked_add(size)
-            .filter(|&end| address >= self.address_space.start && end <= self.address_space.end())
-            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        if !self.contains(address, end) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
         let mut state = 0;
         if mask & ATTRIBUTE_UNCACHED != 0 {
             state |= FLAG_CAN_CHANGE_ATTRIBUTE;
@@ -303,20 +340,26 @@ impl MemoryMap {
         if mask & ATTRIBUTE_PERMISSION_LOCKED != 0 {
             state |= FLAG_CAN_PERMISSION_LOCK;
         }
+        // The attributes that the call sets, and DeviceShared, may be set
+        // and may differ between the parts. No other attribute is allowed.
+        let ignored = changeable | ATTRIBUTE_DEVICE_SHARED;
         let check = RangeCheck {
             state,
-            attribute_mask: ATTRIBUTE_LOCKED | ATTRIBUTE_IPC_LOCKED,
-            attribute_ignored: ATTRIBUTE_DEVICE_SHARED | ATTRIBUTE_UNCACHED,
+            attribute_mask: ATTRIBUTE_ALL & !ignored,
+            attribute_ignored: ignored,
         };
         if !self.check_range(address, end, check) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
-        self.split_at(address);
-        self.split_at(end);
-        for (_, block) in self.blocks.range_mut(address..end) {
+        self.change(address, end, |block| {
             block.attribute = (block.attribute & !mask) | (mask & value);
-        }
+        });
         Ok(())
+    }
+
+    /// True if `address..end` is in the address space.
+    fn contains(&self, address: u64, end: u64) -> bool {
+        address >= self.address_space.start && end <= self.address_space.end() && address < end
     }
 
     /// True if `address..end` has one state and one permission, and:
@@ -327,13 +370,8 @@ impl MemoryMap {
     ///
     /// Free memory is a state with no flags.
     fn check_range(&self, address: u64, end: u64, check: RangeCheck) -> bool {
-        let ranges = self.ranges();
-        let mut parts = ranges
-            .iter()
-            .filter(|range| range.address < end && address < range.address + range.size);
-        let Some(first) = parts.next() else {
-            return false;
-        };
+        let parts = self.parts(address, end);
+        let first = parts[0];
         let same = |part: &MemoryInfo| {
             part.state == first.state
                 && part.permission == first.permission
@@ -341,11 +379,63 @@ impl MemoryMap {
                 && part.attribute | check.attribute_ignored
                     == first.attribute | check.attribute_ignored
         };
-        first.state.0 & check.state == check.state && same(first) && parts.all(same)
+        first.state.0 & check.state == check.state && parts.iter().all(same)
+    }
+
+    /// The blocks and free gaps that overlap `address..end`, in address
+    /// order. `address..end` must be in the address space.
+    fn parts(&self, address: u64, end: u64) -> Vec<MemoryInfo> {
+        let mut parts = Vec::new();
+        let mut next = address;
+        while next < end {
+            let info = self.query(next);
+            parts.push(info);
+            next = info.address + info.size;
+        }
+        parts
+    }
+
+    /// Calls `change` for each block in `address..end`, after it splits the
+    /// blocks at `address` and `end`. Then it joins the neighbor blocks of
+    /// one mapping that look the same again, so the number of blocks does
+    /// not grow with each change.
+    fn change(&mut self, address: u64, end: u64, change: impl Fn(&mut Block)) {
+        self.split_at(address);
+        self.split_at(end);
+        for (_, block) in self.blocks.range_mut(address..end) {
+            change(block);
+        }
+        let first = self
+            .blocks
+            .range(..address)
+            .next_back()
+            .map_or(address, |(start, _)| *start);
+        let starts: Vec<u64> = self
+            .blocks
+            .range(first..=end)
+            .map(|(start, _)| *start)
+            .collect();
+        for &next in starts.iter().skip(1) {
+            let block = self.blocks[&next];
+            // The block before `next` now, after the joins so far.
+            let (&start, before) = self
+                .blocks
+                .range_mut(..next)
+                .next_back()
+                .expect("a block comes before `next`");
+            if start + before.size == next
+                && !block.head
+                && same_kind(&before.info(start), &block.info(next))
+            {
+                before.size += block.size;
+                self.blocks.remove(&next);
+            }
+        }
     }
 
     /// Splits the block that holds `address` in two at `address`, if
-    /// `address` is inside it.
+    /// `address` is inside it. The second part is not the head of a
+    /// mapping.
     fn split_at(&mut self, address: u64) {
         let Some((&start, block)) = self.blocks.range_mut(..address).next_back() else {
             return;
@@ -355,42 +445,33 @@ impl MemoryMap {
         }
         let second = Block {
             size: start + block.size - address,
+            head: false,
             ..*block
         };
         block.size = address - start;
         self.blocks.insert(address, second);
     }
 
-    /// The blocks and the free gaps between them, in address order, from
-    /// the start to the end of the address space.
-    fn ranges(&self) -> Vec<MemoryInfo> {
-        let mut ranges = Vec::new();
-        let mut next = self.address_space.start;
-        let free = |address, size| MemoryInfo {
-            address,
-            size,
-            state: MemoryState::FREE,
-            attribute: 0,
-            permission: Permission::NONE,
-        };
-        for (&start, block) in &self.blocks {
-            if start > next {
-                ranges.push(free(next, start - next));
-            }
-            ranges.push(MemoryInfo {
-                address: start,
-                size: block.size,
-                state: block.state,
-                attribute: block.attribute,
-                permission: block.permission,
-            });
-            next = start + block.size;
-        }
-        if next < self.address_space.end() {
-            ranges.push(free(next, self.address_space.end() - next));
-        }
-        ranges
+    #[cfg(test)]
+    fn block_count(&self) -> usize {
+        self.blocks.len()
     }
+}
+
+/// The checks of the address and the size that svcSetMemoryPermission and
+/// svcSetMemoryAttribute make first, with their Result codes: an aligned
+/// address, an aligned size that is not zero, and a range that does not
+/// wrap. Gives the end of the range.
+fn check_address_and_size(address: u64, size: u64) -> Result<u64, u32> {
+    if !address.is_multiple_of(GRANULE) {
+        return Err(RESULT_INVALID_ADDRESS);
+    }
+    if !size.is_multiple_of(GRANULE) || size == 0 {
+        return Err(RESULT_INVALID_SIZE);
+    }
+    address
+        .checked_add(size)
+        .ok_or(RESULT_INVALID_CURRENT_MEMORY)
 }
 
 /// What `MemoryMap::check_range` checks.
@@ -400,7 +481,7 @@ struct RangeCheck {
     state: u32,
     /// Attributes that no part may have.
     attribute_mask: u32,
-    /// Attributes that may differ between the parts.
+    /// Attributes that may be set and may differ between the parts.
     attribute_ignored: u32,
 }
 
@@ -417,6 +498,8 @@ mod tests {
         size: 0x1000_0000,
     };
 
+    /// Code r-x and r--, CodeData rw-, then two stack mappings, one after
+    /// the other.
     fn map() -> MemoryMap {
         let mut map = MemoryMap::new(SPACE);
         map.map(
@@ -447,25 +530,30 @@ mod tests {
         map
     }
 
+    fn range(map: &MemoryMap, address: u64) -> (u64, u64) {
+        let info = map.query(address);
+        (info.address, info.size)
+    }
+
     #[test]
     fn query_gives_the_block_that_holds_the_address() {
         let map = map();
         assert_eq!(
             map.query(0x1000_2abc),
-            Some(MemoryInfo {
+            MemoryInfo {
                 address: 0x1000_2000,
                 size: 0x1000,
                 state: MemoryState::CODE,
                 attribute: 0,
                 permission: Permission::READ,
-            })
+            }
         );
     }
 
     #[test]
     fn query_gives_the_free_range_between_blocks() {
         let map = map();
-        let info = map.query(0x1200_0000).unwrap();
+        let info = map.query(0x1200_0000);
         assert_eq!(
             (info.address, info.size),
             (0x1000_6000, 0x0800_0000 - 0x6000)
@@ -474,25 +562,32 @@ mod tests {
             (info.state, info.permission),
             (MemoryState::FREE, Permission::NONE)
         );
-        let last = map.query(0x1fff_ffff).unwrap();
         assert_eq!(
-            (last.address, last.size),
+            range(&map, 0x1fff_ffff),
             (0x1800_2000, 0x0800_0000 - 0x2000)
         );
     }
 
+    /// Horizon does not join two mappings, even if they look the same.
     #[test]
-    fn query_joins_neighbor_blocks_that_look_the_same() {
+    fn query_does_not_join_two_mappings() {
         let map = map();
-        let info = map.query(0x1800_1800).unwrap();
-        assert_eq!((info.address, info.size), (0x1800_0000, 0x2000));
+        assert_eq!(range(&map, 0x1800_0800), (0x1800_0000, 0x1000));
+        assert_eq!(range(&map, 0x1800_1800), (0x1800_1000, 0x1000));
     }
 
+    /// Eden QueryInfo and Ryujinx QueryMemory give this range for an
+    /// address outside the address space.
     #[test]
-    fn query_outside_the_address_space_gives_none() {
+    fn query_outside_the_address_space_gives_the_inaccessible_rest() {
         let map = map();
-        assert_eq!(map.query(0x0fff_ffff), None);
-        assert_eq!(map.query(0x2000_0000), None);
+        for address in [0x0fff_ffff, 0x2000_0000, u64::MAX] {
+            let info = map.query(address);
+            assert_eq!(info.address, 0x2000_0000, "{address:#x}");
+            assert_eq!(info.size, 0u64.wrapping_sub(0x2000_0000));
+            assert_eq!(info.state.memory_type(), 0x10);
+            assert_eq!(info.permission, Permission::NONE);
+        }
     }
 
     #[test]
@@ -526,14 +621,14 @@ mod tests {
     }
 
     #[test]
-    fn set_permission_changes_part_of_a_block() {
+    fn set_permission_changes_part_of_a_block_and_joins_it_again() {
         let mut map = map();
         map.set_permission(0x1000_4000, 0x1000, Permission::READ)
             .unwrap();
         let ranges: Vec<_> = [0x1000_3000, 0x1000_4000, 0x1000_5000]
             .into_iter()
             .map(|address| {
-                let info = map.query(address).unwrap();
+                let info = map.query(address);
                 (info.address, info.size, info.permission)
             })
             .collect();
@@ -545,15 +640,30 @@ mod tests {
                 (0x1000_5000, 0x1000, Permission::READ_WRITE),
             ]
         );
-        // Back to read and write: the three parts look the same again.
+        assert_eq!(map.block_count(), 7);
+        // Back to read and write: the three parts are one block again.
         map.set_permission(0x1000_4000, 0x1000, Permission::READ_WRITE)
             .unwrap();
-        let info = map.query(0x1000_4000).unwrap();
-        assert_eq!((info.address, info.size), (0x1000_3000, 0x3000));
+        assert_eq!(range(&map, 0x1000_4000), (0x1000_3000, 0x3000));
+        assert_eq!(map.block_count(), 5);
     }
 
     #[test]
-    fn set_permission_errors_have_the_switchbrew_result_codes() {
+    fn many_changes_do_not_add_blocks() {
+        let mut map = map();
+        for _ in 0..100 {
+            for page in [0x1000_3000, 0x1000_5000] {
+                map.set_permission(page, 0x1000, Permission::READ).unwrap();
+                map.set_permission(page, 0x1000, Permission::READ_WRITE)
+                    .unwrap();
+            }
+        }
+        assert_eq!(map.block_count(), 5);
+    }
+
+    /// The Result codes are those of the Switchbrew SVC page.
+    #[test]
+    fn set_permission_errors() {
         let mut map = map();
         let rw = Permission::READ_WRITE;
         // Unaligned address, then unaligned and zero size.
@@ -579,8 +689,30 @@ mod tests {
         assert_eq!(map.set_permission(0x1000_0000, 0x1000, rw), Err(0xd401));
         assert_eq!(map.set_permission(0x1000_5000, 0x2000, rw), Err(0xd401));
         // Nothing changed.
-        let info = map.query(0x1000_3000).unwrap();
-        assert_eq!((info.size, info.permission), (0x3000, rw));
+        assert_eq!(range(&map, 0x1000_3000), (0x1000_3000, 0x3000));
+    }
+
+    /// The order of Ryujinx and Eden: the address, the size, a wrap, the
+    /// permission, then the address space.
+    #[test]
+    fn set_permission_checks_in_order() {
+        let mut map = map();
+        assert_eq!(
+            map.set_permission(0x1000_3001, 0, Permission(7)),
+            Err(0xcc01)
+        );
+        assert_eq!(
+            map.set_permission(0x1000_3000, 0, Permission(7)),
+            Err(0xca01)
+        );
+        assert_eq!(
+            map.set_permission(u64::MAX - 0xfff, 0x2000, Permission(7)),
+            Err(0xd401)
+        );
+        assert_eq!(
+            map.set_permission(0x2000_0000, 0x1000, Permission(7)),
+            Err(0xd801)
+        );
     }
 
     #[test]
@@ -592,6 +724,53 @@ mod tests {
         assert_eq!(map.set_permission(0x1000_3000, 0x2000, rw), Err(0xd401));
         map.set_permission(0x1000_4000, 0x2000, Permission::READ)
             .unwrap();
+        // CodeData next to a Normal block with the same permission: two
+        // states.
+        let mut two_states = MemoryMap::new(SPACE);
+        two_states.map(0x1000_0000, 0x1000, MemoryState::CODE_DATA, rw);
+        two_states.map(0x1000_1000, 0x1000, MemoryState::NORMAL, rw);
+        assert_eq!(
+            two_states.set_permission(0x1000_0000, 0x2000, Permission::READ),
+            Err(0xd401)
+        );
+    }
+
+    #[test]
+    fn set_permission_refuses_each_attribute() {
+        for attribute in [
+            ATTRIBUTE_LOCKED,
+            ATTRIBUTE_IPC_LOCKED,
+            ATTRIBUTE_DEVICE_SHARED,
+            ATTRIBUTE_UNCACHED,
+            ATTRIBUTE_PERMISSION_LOCKED,
+        ] {
+            let mut map = map();
+            let block = map.blocks.get_mut(&0x1000_3000).unwrap();
+            block.attribute = attribute;
+            assert_eq!(
+                map.set_permission(0x1000_3000, 0x1000, Permission::READ),
+                Err(0xd401),
+                "{attribute:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_range_compares_the_attributes_that_it_does_not_ignore() {
+        let mut map = map();
+        map.blocks.get_mut(&0x1000_3000).unwrap().size = 0x1000;
+        let mut second = *map.blocks.get(&0x1000_3000).unwrap();
+        second.size = 0x2000;
+        second.attribute = ATTRIBUTE_UNCACHED;
+        second.head = false;
+        map.blocks.insert(0x1000_4000, second);
+        let check = |ignored| RangeCheck {
+            state: 0,
+            attribute_mask: 0,
+            attribute_ignored: ignored,
+        };
+        assert!(!map.check_range(0x1000_3000, 0x1000_6000, check(0)));
+        assert!(map.check_range(0x1000_3000, 0x1000_6000, check(ATTRIBUTE_UNCACHED)));
     }
 
     #[test]
@@ -600,7 +779,7 @@ mod tests {
         let locked = ATTRIBUTE_PERMISSION_LOCKED;
         map.set_attribute(0x1000_3000, 0x1000, locked, locked)
             .unwrap();
-        let info = map.query(0x1000_3000).unwrap();
+        let info = map.query(0x1000_3000);
         assert_eq!((info.size, info.attribute), (0x1000, 0x10));
         assert_eq!(
             map.set_permission(0x1000_3000, 0x1000, Permission::READ),
@@ -654,11 +833,51 @@ mod tests {
             heap.set_attribute(0x1000_0000, 0x1000, locked, locked),
             Err(0xd401)
         );
-        // Uncached needs FlagCanChangeAttribute, which the heap has.
+    }
+
+    /// The order of Eden: the address, the size, a wrap, the combination,
+    /// then the address space.
+    #[test]
+    fn set_attribute_checks_in_order() {
+        let mut map = map();
+        assert_eq!(
+            map.set_attribute(u64::MAX - 0xfff, 0x2000, 0, 1),
+            Err(0xd401)
+        );
+        assert_eq!(map.set_attribute(0x2000_0000, 0x1000, 0, 1), Err(0xe801));
+    }
+
+    #[test]
+    fn set_attribute_sets_and_clears_uncached() {
+        let mut heap = MemoryMap::new(SPACE);
+        heap.map(
+            0x1000_0000,
+            0x2000,
+            MemoryState::NORMAL,
+            Permission::READ_WRITE,
+        );
         let uncached = ATTRIBUTE_UNCACHED;
         heap.set_attribute(0x1000_0000, 0x1000, uncached, uncached)
             .unwrap();
-        assert_eq!(heap.query(0x1000_0000).unwrap().attribute, 0x8);
+        assert_eq!(heap.query(0x1000_0000).attribute, 0x8);
+        heap.set_attribute(0x1000_0000, 0x1000, uncached, 0)
+            .unwrap();
+        assert_eq!(heap.query(0x1000_0000).attribute, 0);
+        assert_eq!(range(&heap, 0x1000_0000), (0x1000_0000, 0x2000));
+    }
+
+    /// Eden ignores PermissionLocked when it compares the parts, so a lock
+    /// can cover memory that is half locked.
+    #[test]
+    fn set_attribute_locks_memory_that_is_half_locked() {
+        let mut map = map();
+        let locked = ATTRIBUTE_PERMISSION_LOCKED;
+        map.set_attribute(0x1000_3000, 0x1000, locked, locked)
+            .unwrap();
+        map.set_attribute(0x1000_3000, 0x2000, locked, locked)
+            .unwrap();
+        assert_eq!(range(&map, 0x1000_3000), (0x1000_3000, 0x2000));
+        assert_eq!(map.query(0x1000_3000).attribute, 0x10);
     }
 
     #[test]

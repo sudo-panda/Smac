@@ -104,11 +104,19 @@ guest_program!(
 );
 
 guest_program!(
-    query_outside_the_address_space,
+    query_outside_the_program_region,
     "    sub  sp, sp, #0x30",
     "    mov  x0, sp",
     "    movz x2, #0x1000",
     "    svc  #0x06",
+    "    ldp  x19, x20, [sp]",
+    "    ldr  w21, [sp, #0x10]",
+    "    mov  x0, sp",
+    "    movz x2, #0x80, lsl #32  // 1 << 39: the end of the address space",
+    "    svc  #0x06",
+    "    ldp  x22, x23, [sp]",
+    "    ldr  w24, [sp, #0x10]",
+    "    svc  #0x07",
 );
 
 guest_program!(
@@ -516,12 +524,15 @@ mod needs_vm {
         );
     }
 
+    /// Below the ASLR region the memory is free, and from 1 << 39 on it is
+    /// Inaccessible (0x10), as in Eden and Ryujinx.
     #[test]
-    fn query_memory_outside_the_address_space_is_unsupported() {
-        let run = run_nro(&nro(super::query_outside_the_address_space())).unwrap();
+    fn query_memory_outside_the_program_region() {
+        let run = run_nro(&nro(super::query_outside_the_program_region())).unwrap();
+        let registers = run.result.unwrap();
         assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unsupported: svcQueryMemory for 0x1000, outside the address space"
+            registers.x[19..25],
+            [0, CODE_START, 0, 1 << 39, 0u64.wrapping_sub(1 << 39), 0x10]
         );
     }
 
