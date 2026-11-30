@@ -15,12 +15,12 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
-use smac::kernel::{Kernel, SvcCall, UserMemory};
+use smac::kernel::{Kernel, SvcCall};
 use smac::layout::CODE_START;
 use smac::loader;
 use smac::mmu::{self, Access, PageTables};
 use smac::nro::Nro;
-use smac::process::Process;
+use smac::process::{Process, ProcessMemory};
 use smac::{boot, vectors};
 
 /// The IPA where `run_guest` loads a program.
@@ -188,17 +188,20 @@ pub struct Run {
 }
 
 /// Like `run_el0_guest`, with the HLE kernel (`smac::kernel`) as the
-/// handler. The kernel reads guest memory through the stage 1 tables.
+/// handler. The kernel reads guest memory through the stage 1 tables, with
+/// `smac::process::ProcessMemory`.
 pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
-    let mut guest = boot(&vm, program, Mode::El0)?;
-    let memory = RunMemory {
-        tables: guest.tables.as_ref().unwrap(),
-        ram: &guest.ram,
-    };
-    let mut kernel = Kernel::new(memory);
-    let result = execute(&mut guest.vcpu, &mut kernel);
+    let Guest {
+        ram,
+        _vectors,
+        tables,
+        _table_memory,
+        mut vcpu,
+    } = boot(&vm, program, Mode::El0)?;
+    let mut kernel = Kernel::new(ProcessMemory::new(tables.unwrap(), vec![ram]));
+    let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
         debug_output: kernel.debug_output().to_vec(),
@@ -281,39 +284,6 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
     })
-}
-
-/// The guest memory of a run as EL0 sees it: the stage 1 tables translate
-/// each address, and the page must be readable at EL0 and be in the RAM at
-/// `LOAD_IPA`.
-struct RunMemory<'a, 'vm> {
-    tables: &'a PageTables,
-    ram: &'a GuestMemory<'vm>,
-}
-
-impl UserMemory for RunMemory<'_, '_> {
-    fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        let invalid = Error::InvalidUserAddress {
-            va,
-            len: bytes.len() as u64,
-        };
-        let mut done = 0;
-        while done < bytes.len() {
-            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
-            let translation = self
-                .tables
-                .translate(address)
-                .filter(|translation| translation.access.user_can_read())
-                .ok_or(invalid.clone())?;
-            let in_page = (mmu::GRANULE - address % mmu::GRANULE) as usize;
-            let len = in_page.min(bytes.len() - done);
-            self.ram
-                .read(translation.ipa, &mut bytes[done..done + len])
-                .map_err(|_| invalid.clone())?;
-            done += len;
-        }
-        Ok(())
-    }
 }
 
 /// Boots `program` in `RAM_SIZE` bytes of read, write and execute guest
