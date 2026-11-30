@@ -7,14 +7,16 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-mod needs_vm {
-    use std::sync::{Mutex, MutexGuard};
+mod common;
 
+mod needs_vm {
     use smac::hv::{
         Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
         run_until_stop,
     };
     use smac::syndrome::EC_HVC64;
+
+    use super::common::{guest_program, one_vm};
 
     const IPA: u64 = 0x4000_0000;
 
@@ -28,29 +30,30 @@ mod needs_vm {
     /// HV_ILLEGAL_GUEST_STATE in arm64/hv/hv_kern_types.h.
     const HV_ILLEGAL_GUEST_STATE: u32 = 0xfae9_4004;
 
-    // Guest instructions. Each word was checked with clang -c and otool -tv.
-    const MOVZ_X0_1: u32 = 0xd280_0020; // movz x0, #1
-    const MOVZ_X0_2: u32 = 0xd280_0040; // movz x0, #2
-    const STR_X0_X1: u32 = 0xf900_0020; // str x0, [x1]
-    const LDR_X2_X1_8: u32 = 0xf940_0422; // ldr x2, [x1, #8]
-    const HVC_0: u32 = 0xd400_0002; // hvc #0
-    const HVC_1: u32 = 0xd400_0022; // hvc #1
-    const HVC_5: u32 = 0xd400_00a2; // hvc #5
-    const MSR_CNTV_CVAL_EL0_XZR: u32 = 0xd51b_e35f; // msr cntv_cval_el0, xzr
-    const MSR_CNTV_CTL_EL0_X0: u32 = 0xd51b_e320; // msr cntv_ctl_el0, x0
-    const ISB: u32 = 0xd503_3fdf; // isb
-    const B_SELF: u32 = 0x1400_0000; // b .
+    guest_program!(hvc_1, "hvc #1");
+    guest_program!(hvc_5, "hvc #5");
+    guest_program!(hvc_0, "hvc #0");
+    guest_program!(set_x0_to_1, "movz x0, #1", "hvc #0");
+    guest_program!(set_x0_to_2, "movz x0, #2", "hvc #0");
+    guest_program!(
+        store_then_load,
+        "str x0, [x1]",
+        "ldr x2, [x1, #8]",
+        "hvc #0"
+    );
+    // The compare value 0 is in the past, so the virtual timer fires as soon
+    // as the guest enables it. Then the guest waits in a loop.
+    guest_program!(
+        enable_timer_then_wait,
+        "    msr cntv_cval_el0, xzr",
+        "    movz x0, #1",
+        "    msr cntv_ctl_el0, x0",
+        "    isb",
+        "1:  b 1b",
+    );
 
     fn read_write_execute() -> Permissions {
         Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
-    }
-
-    /// Hypervisor.framework allows one VM for each process, and the tests in
-    /// this file run in one process. A test holds this lock while it has a VM.
-    static ONE_VM: Mutex<()> = Mutex::new(());
-
-    fn bytes(program: &[u32]) -> Vec<u8> {
-        program.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
     /// Runs the vCPU from IPA in EL1h until the next exit.
@@ -70,12 +73,6 @@ mod needs_vm {
             } => (syndrome.exception_class(), physical_address),
             _ => panic!("unexpected exit: {exit:?}"),
         }
-    }
-
-    fn one_vm() -> MutexGuard<'static, ()> {
-        ONE_VM
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -261,7 +258,7 @@ mod needs_vm {
         let vm = Vm::new().unwrap();
         let permissions = Permissions::READ | Permissions::EXECUTE;
         let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, permissions).unwrap();
-        memory.write(IPA, &bytes(&[HVC_1])).unwrap();
+        memory.write(IPA, hvc_1()).unwrap();
         let mut vcpu = Vcpu::new(&vm).unwrap();
         let exit = run_at_ipa(&mut vcpu);
         let Exit::Exception { syndrome, .. } = exit else {
@@ -277,7 +274,7 @@ mod needs_vm {
     fn guest_store_needs_write_permission() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
-        let program = bytes(&[STR_X0_X1, LDR_X2_X1_8, HVC_0]);
+        let program = store_then_load();
         let data = IPA + 0x100;
         let mut vcpu = Vcpu::new(&vm).unwrap();
         vcpu.set_reg(Reg::x(0), 0x1122_3344_5566_7788).unwrap();
@@ -286,12 +283,12 @@ mod needs_vm {
         // Without write permission, the store is a data abort (EC 0x24).
         let permissions = Permissions::READ | Permissions::EXECUTE;
         let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, permissions).unwrap();
-        memory.write(IPA, &program).unwrap();
+        memory.write(IPA, program).unwrap();
         assert_eq!(exception(run_at_ipa(&mut vcpu)), (0x24, data));
         drop(memory);
 
         let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, read_write_execute()).unwrap();
-        memory.write(IPA, &program).unwrap();
+        memory.write(IPA, program).unwrap();
         memory
             .write(data + 8, &0xa5a5_0000_0000_5a5a_u64.to_le_bytes())
             .unwrap();
@@ -312,11 +309,11 @@ mod needs_vm {
         // runs the old code.
         for run in 0..16 {
             let (program, expected) = if run % 2 == 0 {
-                ([MOVZ_X0_1, HVC_0], 1)
+                (set_x0_to_1(), 1)
             } else {
-                ([MOVZ_X0_2, HVC_0], 2)
+                (set_x0_to_2(), 2)
             };
-            memory.write(IPA, &bytes(&program)).unwrap();
+            memory.write(IPA, program).unwrap();
             assert_eq!(exception(run_at_ipa(&mut vcpu)).0, EC_HVC64);
             assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), expected, "run {run}");
         }
@@ -336,9 +333,9 @@ mod needs_vm {
 
     /// Maps one read, write and execute page at IPA with the program in it,
     /// and makes a vCPU that starts at IPA in EL1h with the MMU off.
-    fn boot<'vm>(vm: &'vm Vm, program: &[u32]) -> (GuestMemory<'vm>, Vcpu<'vm>) {
+    fn boot<'vm>(vm: &'vm Vm, program: &[u8]) -> (GuestMemory<'vm>, Vcpu<'vm>) {
         let mut memory = GuestMemory::new(vm, IPA, PAGE_SIZE, read_write_execute()).unwrap();
-        memory.write(IPA, &bytes(program)).unwrap();
+        memory.write(IPA, program).unwrap();
         let mut vcpu = Vcpu::new(vm).unwrap();
         vcpu.set_reg(Reg::PC, IPA).unwrap();
         vcpu.set_reg(Reg::CPSR, CPSR_EL1H).unwrap();
@@ -349,7 +346,7 @@ mod needs_vm {
     fn unknown_host_call_is_an_error() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
-        let (_memory, mut vcpu) = boot(&vm, &[HVC_5]);
+        let (_memory, mut vcpu) = boot(&vm, hvc_5());
         let error = run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap_err();
         assert_eq!(error, Error::UnimplementedHostCall { immediate: 5 });
     }
@@ -358,7 +355,7 @@ mod needs_vm {
     fn other_exception_is_an_error_with_class_syndrome_and_pc() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
-        let (_memory, mut vcpu) = boot(&vm, &[HVC_0]);
+        let (_memory, mut vcpu) = boot(&vm, hvc_0());
         // Nothing is mapped here, so the instruction fetch faults.
         let unmapped = IPA + PAGE_SIZE as u64;
         vcpu.set_reg(Reg::PC, unmapped).unwrap();
@@ -381,16 +378,7 @@ mod needs_vm {
     fn timer_exit_is_an_error() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
-        // The compare value 0 is in the past, so the virtual timer fires as
-        // soon as the guest enables it. Then the guest waits in a loop.
-        let program = [
-            MSR_CNTV_CVAL_EL0_XZR,
-            MOVZ_X0_1,
-            MSR_CNTV_CTL_EL0_X0,
-            ISB,
-            B_SELF,
-        ];
-        let (_memory, mut vcpu) = boot(&vm, &program);
+        let (_memory, mut vcpu) = boot(&vm, enable_timer_then_wait());
         let error = run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap_err();
         let Error::UnexpectedExit {
             exit: Exit::VtimerActivated,
@@ -399,6 +387,7 @@ mod needs_vm {
         else {
             panic!("unexpected result: {error}");
         };
-        assert!((IPA..IPA + 20).contains(&pc), "{error}");
+        let end = IPA + enable_timer_then_wait().len() as u64;
+        assert!((IPA..end).contains(&pc), "{error}");
     }
 }
