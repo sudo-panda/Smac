@@ -57,6 +57,16 @@ mod needs_vm {
         "    b.lo 1b",
         "    hvc  #0",
     );
+    // Copies Q5 to X0 and X1, sets Q6 from X2 and X3, and stops.
+    guest_program!(
+        simd_registers,
+        "    fmov x0, d5",
+        "    mov  x1, v5.d[1]",
+        "    fmov d6, x2",
+        "    mov  v6.d[1], x3",
+        "    hvc  #1",
+    );
+
     guest_program!(hvc_1, "hvc #1");
     guest_program!(hvc_5, "hvc #5");
     guest_program!(hvc_0, "hvc #0");
@@ -290,6 +300,55 @@ mod needs_vm {
         let second_page = IPA + PAGE_SIZE as u64;
         let _first = GuestMemory::new(&vm, IPA, PAGE_SIZE, Permissions::READ).unwrap();
         let _second = GuestMemory::new(&vm, second_page, PAGE_SIZE, Permissions::READ).unwrap();
+    }
+
+    #[test]
+    fn simd_fp_registers_and_tpidr_el0_read_back_writes() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        let value = |n: u8| {
+            u128::from(n) << 120 | 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00 | u128::from(n)
+        };
+        for n in 0..=31 {
+            vcpu.set_simd_fp_reg(n, value(n)).unwrap();
+        }
+        for n in 0..=31 {
+            assert_eq!(vcpu.simd_fp_reg(n).unwrap(), value(n), "Q{n}");
+        }
+        // FPCR: the FZ bit (24). FPSR: the IOC bit (0).
+        vcpu.set_reg(Reg::FPCR, 1 << 24).unwrap();
+        vcpu.set_reg(Reg::FPSR, 1).unwrap();
+        vcpu.set_sys_reg(SysReg::TPIDR_EL0, 0x1234_5678).unwrap();
+        assert_eq!(vcpu.reg(Reg::FPCR).unwrap(), 1 << 24);
+        assert_eq!(vcpu.reg(Reg::FPSR).unwrap(), 1);
+        assert_eq!(vcpu.sys_reg(SysReg::TPIDR_EL0).unwrap(), 0x1234_5678);
+    }
+
+    /// The guest sees the Q register that the host set, and the host sees
+    /// the one that the guest set.
+    #[test]
+    fn guest_and_host_see_the_same_simd_registers() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let permissions = Permissions::READ | Permissions::EXECUTE;
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, permissions).unwrap();
+        memory.write(IPA, simd_registers()).unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        // CPACR_EL1.FPEN = 0b11: FP and SIMD do not trap at EL1.
+        vcpu.set_sys_reg(SysReg::CPACR_EL1, 0b11 << 20).unwrap();
+        vcpu.set_simd_fp_reg(5, 0xaaaa_bbbb_cccc_dddd_1111_2222_3333_4444)
+            .unwrap();
+        vcpu.set_reg(Reg::x(2), 0x5555_6666_7777_8888).unwrap();
+        vcpu.set_reg(Reg::x(3), 0x9999_0000_eeee_ffff).unwrap();
+        let exit = run_at_ipa(&mut vcpu);
+        assert!(matches!(exit, Exit::Exception { .. }), "{exit:?}");
+        assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), 0x1111_2222_3333_4444);
+        assert_eq!(vcpu.reg(Reg::x(1)).unwrap(), 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(
+            vcpu.simd_fp_reg(6).unwrap(),
+            0x9999_0000_eeee_ffff_5555_6666_7777_8888
+        );
     }
 
     #[test]
