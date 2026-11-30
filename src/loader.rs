@@ -14,6 +14,7 @@ use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, STACK_REGION};
 use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
 use crate::nro::Nro;
+use crate::version::HORIZON_VERSION;
 
 /// Memory that the loader maps: `size` bytes at `va`. The first bytes are
 /// `bytes`, and the rest are zero.
@@ -65,6 +66,7 @@ const KEY_END_OF_LIST: u32 = 0;
 const KEY_MAIN_THREAD_HANDLE: u32 = 1;
 const KEY_OVERRIDE_HEAP: u32 = 3;
 const KEY_APPLET_TYPE: u32 = 7;
+const KEY_HOS_VERSION: u32 = 16;
 const FLAG_IS_MANDATORY: u32 = 1 << 0;
 const APPLET_TYPE_APPLICATION: u64 = 0;
 
@@ -169,6 +171,13 @@ fn loader_page_bytes(base: u64) -> Vec<u8> {
             KEY_OVERRIDE_HEAP,
             FLAG_IS_MANDATORY,
             [HEAP_REGION.start, HEAP_SIZE],
+        ),
+        // The Horizon version, in the libnx MAKEHOSVERSION form. Value[1] is
+        // 0: the implementation is not Atmosphere.
+        (
+            KEY_HOS_VERSION,
+            0,
+            [HORIZON_VERSION.libnx_value().into(), 0],
         ),
         (
             KEY_END_OF_LIST,
@@ -283,6 +292,8 @@ mod tests {
                 (7, 0, [0, 0]),
                 // OverrideHeap.
                 (3, is_mandatory, [HEAP_REGION.start, HEAP_SIZE]),
+                // HosVersion: 20.0.0.
+                (16, 0, [0x14_0000, 0]),
                 // EndOfList: the loader information text.
                 (0, 0, [info, 4]),
             ]
