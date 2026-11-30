@@ -41,16 +41,6 @@ mod needs_vm {
     const ISB: u32 = 0xd503_3fdf; // isb
     const B_SELF: u32 = 0x1400_0000; // b .
 
-    /// The guest program of milestone 1.
-    const COUNTING_LOOP: [u32; 6] = [
-        0xd280_0020, // movz x0, #1
-        0xd400_0022, // hvc #1      ; the host records x0
-        0x8b00_0000, // add x0, x0, x0
-        0xf104_001f, // cmp x0, #256
-        0x54ff_ffa1, // b.ne        ; back to the hvc #1
-        0xd400_0002, // hvc #0      ; the host stops
-    ];
-
     fn read_write_execute() -> Permissions {
         Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
     }
@@ -332,20 +322,13 @@ mod needs_vm {
         }
     }
 
-    /// Records X0 at each `hvc #1` and stops at `hvc #0`.
-    #[derive(Default)]
-    struct Recorder {
-        values: Vec<u64>,
-    }
+    /// Stops at `hvc #0`. Other host calls are not implemented.
+    struct StopAtHvc0Only;
 
-    impl HostCallHandler for Recorder {
-        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+    impl HostCallHandler for StopAtHvc0Only {
+        fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
             match immediate {
                 0 => Ok(Control::Stop),
-                1 => {
-                    self.values.push(vcpu.reg(Reg::x(0))?);
-                    Ok(Control::Continue)
-                }
                 _ => Err(Error::UnimplementedHostCall { immediate }),
             }
         }
@@ -363,22 +346,11 @@ mod needs_vm {
     }
 
     #[test]
-    fn counting_loop_records_powers_of_two() {
-        let _lock = one_vm();
-        let vm = Vm::new().unwrap();
-        let (_memory, mut vcpu) = boot(&vm, &COUNTING_LOOP);
-        let mut recorder = Recorder::default();
-        run_until_stop(&mut vcpu, &mut recorder).unwrap();
-        assert_eq!(recorder.values, [1, 2, 4, 8, 16, 32, 64, 128]);
-        assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), 256);
-    }
-
-    #[test]
     fn unknown_host_call_is_an_error() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
         let (_memory, mut vcpu) = boot(&vm, &[HVC_5]);
-        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        let error = run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap_err();
         assert_eq!(error, Error::UnimplementedHostCall { immediate: 5 });
     }
 
@@ -386,11 +358,11 @@ mod needs_vm {
     fn other_exception_is_an_error_with_class_syndrome_and_pc() {
         let _lock = one_vm();
         let vm = Vm::new().unwrap();
-        let (_memory, mut vcpu) = boot(&vm, &COUNTING_LOOP);
+        let (_memory, mut vcpu) = boot(&vm, &[HVC_0]);
         // Nothing is mapped here, so the instruction fetch faults.
         let unmapped = IPA + PAGE_SIZE as u64;
         vcpu.set_reg(Reg::PC, unmapped).unwrap();
-        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        let error = run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap_err();
         let Error::Exception {
             class,
             syndrome,
@@ -419,7 +391,7 @@ mod needs_vm {
             B_SELF,
         ];
         let (_memory, mut vcpu) = boot(&vm, &program);
-        let error = run_until_stop(&mut vcpu, &mut Recorder::default()).unwrap_err();
+        let error = run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap_err();
         let Error::UnexpectedExit {
             exit: Exit::VtimerActivated,
             pc,

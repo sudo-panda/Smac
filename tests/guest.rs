@@ -91,3 +91,50 @@ fn guest_programs_start_on_a_4_kib_boundary() {
         assert_eq!(program.as_ptr() as usize % 4096, 0);
     }
 }
+
+mod needs_vm {
+    use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+
+    use super::common::{CPSR_EL1H, LOAD_IPA, run_guest};
+    use super::counting_loop;
+
+    /// Records X0 at each `hvc #1`, at most 8 times.
+    #[derive(Default)]
+    struct Recorder {
+        values: Vec<u64>,
+    }
+
+    impl HostCallHandler for Recorder {
+        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            match immediate {
+                1 => {
+                    // The counting loop makes 8 calls. A broken loop fails
+                    // here instead of running for ever.
+                    assert!(
+                        self.values.len() < 8,
+                        "more than 8 calls: {:?}",
+                        self.values
+                    );
+                    self.values.push(vcpu.reg(Reg::x(0))?);
+                    Ok(Control::Continue)
+                }
+                _ => Err(Error::UnimplementedHostCall { immediate }),
+            }
+        }
+    }
+
+    #[test]
+    fn counting_loop_records_powers_of_two() {
+        let mut recorder = Recorder::default();
+        let registers = run_guest(counting_loop(), &mut recorder).unwrap();
+        assert_eq!(recorder.values, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(registers.x[0], 256);
+        // The hvc #0 is the last instruction, and PC is the address after it.
+        assert_eq!(registers.pc, LOAD_IPA + counting_loop().len() as u64);
+        assert_eq!(
+            registers.cpsr & 0xf,
+            CPSR_EL1H & 0xf,
+            "the guest is not in EL1h"
+        );
+    }
+}

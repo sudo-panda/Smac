@@ -6,6 +6,73 @@
 
 #![allow(dead_code, unused_macros, unused_imports)]
 
+use std::sync::{Mutex, MutexGuard};
+
+use smac::hv::{
+    Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
+    run_until_stop,
+};
+
+/// The IPA where `run_guest` loads a program.
+pub const LOAD_IPA: u64 = 0x4000_0000;
+
+/// EL1h with D, A, I and F masked: the state that `run_guest` starts in.
+pub const CPSR_EL1H: u64 = 0x3c5;
+
+/// Hypervisor.framework allows one VM for each process, and the tests of a
+/// binary run in one process. A test holds this lock while it has a VM.
+static ONE_VM: Mutex<()> = Mutex::new(());
+
+pub fn one_vm() -> MutexGuard<'static, ()> {
+    ONE_VM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The registers of a guest when it stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registers {
+    pub x: [u64; 31],
+    pub pc: u64,
+    pub cpsr: u64,
+}
+
+/// Stops at `hvc #0` and gives every other host call to the inner handler.
+struct StopAtHvc0<'h, H>(&'h mut H);
+
+impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
+    fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+        match immediate {
+            0 => Ok(Control::Stop),
+            _ => self.0.host_call(vcpu, immediate),
+        }
+    }
+}
+
+/// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
+/// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
+/// `handler`. Returns the registers at the `hvc #0`. Takes the `one_vm` lock.
+pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
+    let _lock = one_vm();
+    let vm = Vm::new()?;
+    let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
+    let mut memory = GuestMemory::new(&vm, LOAD_IPA, PAGE_SIZE, permissions)?;
+    memory.write(LOAD_IPA, program)?;
+    let mut vcpu = Vcpu::new(&vm)?;
+    vcpu.set_reg(Reg::PC, LOAD_IPA)?;
+    vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
+    run_until_stop(&mut vcpu, &mut StopAtHvc0(handler))?;
+    let mut x = [0; 31];
+    for (n, value) in (0..).zip(x.iter_mut()) {
+        *value = vcpu.reg(Reg::x(n))?;
+    }
+    Ok(Registers {
+        x,
+        pc: vcpu.reg(Reg::PC)?,
+        cpsr: vcpu.reg(Reg::CPSR)?,
+    })
+}
+
 /// Defines `fn $name() -> &'static [u8]`, which returns the machine code of
 /// a guest program.
 ///
