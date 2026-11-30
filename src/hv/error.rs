@@ -17,6 +17,11 @@ pub enum Error {
     /// The process already has a VM. Hypervisor.framework allows one VM for
     /// each process.
     VmExists,
+    /// A guest memory mapping needs an IPA and a size that are multiples of
+    /// the page size, a size that is not zero, and an end below 2^64.
+    BadMapping { ipa: u64, size: usize },
+    /// A guest memory access is outside the mapping.
+    OutOfRange { ipa: u64, len: usize },
 }
 
 /// Converts the return code of a Hypervisor.framework call.
@@ -68,6 +73,16 @@ impl fmt::Display for Error {
                 }
             }
             Error::VmExists => write!(f, "this process already has a VM"),
+            Error::BadMapping { ipa, size } => write!(
+                f,
+                "cannot map guest memory at IPA {ipa:#x} with size {size:#x}: the IPA and \
+                 the size must be multiples of 16 KiB, the size must not be zero, and the \
+                 end must be below 2^64"
+            ),
+            Error::OutOfRange { ipa, len } => write!(
+                f,
+                "guest memory access at IPA {ipa:#x} with length {len:#x} is outside the mapping"
+            ),
         }
     }
 }
@@ -112,6 +127,27 @@ mod tests {
     #[test]
     fn message_for_a_second_vm() {
         assert_eq!(Error::VmExists.to_string(), "this process already has a VM");
+    }
+
+    #[test]
+    fn messages_for_guest_memory() {
+        let mapping = Error::BadMapping {
+            ipa: 0x4000_1000,
+            size: 0x4000,
+        };
+        assert_eq!(
+            mapping.to_string(),
+            "cannot map guest memory at IPA 0x40001000 with size 0x4000: the IPA and the size \
+             must be multiples of 16 KiB, the size must not be zero, and the end must be below 2^64"
+        );
+        let range = Error::OutOfRange {
+            ipa: 0x4000_3fff,
+            len: 2,
+        };
+        assert_eq!(
+            range.to_string(),
+            "guest memory access at IPA 0x40003fff with length 0x2 is outside the mapping"
+        );
     }
 
     #[test]

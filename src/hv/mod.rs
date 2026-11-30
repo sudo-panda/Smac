@@ -5,10 +5,12 @@
 //! Safe wrappers for Apple Hypervisor.framework on Apple silicon.
 
 mod error;
+mod memory;
 mod sys;
 mod vcpu;
 mod vm;
 
 pub use error::Error;
+pub use memory::{GuestMemory, PAGE_SIZE, Permissions};
 pub use vcpu::{Exit, Reg, Vcpu};
 pub use vm::Vm;

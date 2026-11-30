@@ -10,7 +10,8 @@
 mod needs_vm {
     use std::sync::{Mutex, MutexGuard};
 
-    use smac::hv::{Error, Exit, Reg, Vcpu, Vm};
+    use smac::hv::{Error, Exit, GuestMemory, PAGE_SIZE, Permissions, Reg, Vcpu, Vm};
+    use smac::syndrome::EC_HVC64;
 
     const IPA: u64 = 0x4000_0000;
 
@@ -24,9 +25,44 @@ mod needs_vm {
     /// HV_ILLEGAL_GUEST_STATE in arm64/hv/hv_kern_types.h.
     const HV_ILLEGAL_GUEST_STATE: u32 = 0xfae9_4004;
 
+    // Guest instructions. Each word was checked with clang -c and otool -tv.
+    const MOVZ_X0_1: u32 = 0xd280_0020; // movz x0, #1
+    const MOVZ_X0_2: u32 = 0xd280_0040; // movz x0, #2
+    const STR_X0_X1: u32 = 0xf900_0020; // str x0, [x1]
+    const LDR_X2_X1_8: u32 = 0xf940_0422; // ldr x2, [x1, #8]
+    const HVC_0: u32 = 0xd400_0002; // hvc #0
+    const HVC_1: u32 = 0xd400_0022; // hvc #1
+
+    fn read_write_execute() -> Permissions {
+        Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
+    }
+
     /// Hypervisor.framework allows one VM for each process, and the tests in
     /// this file run in one process. A test holds this lock while it has a VM.
     static ONE_VM: Mutex<()> = Mutex::new(());
+
+    fn bytes(program: &[u32]) -> Vec<u8> {
+        program.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// Runs the vCPU from IPA in EL1h until the next exit.
+    fn run_at_ipa(vcpu: &mut Vcpu<'_>) -> Exit {
+        vcpu.set_reg(Reg::PC, IPA).unwrap();
+        vcpu.set_reg(Reg::CPSR, CPSR_EL1H).unwrap();
+        vcpu.run().unwrap()
+    }
+
+    /// The exception class and the IPA of an exception exit.
+    fn exception(exit: Exit) -> (u8, u64) {
+        match exit {
+            Exit::Exception {
+                syndrome,
+                physical_address,
+                ..
+            } => (syndrome.exception_class(), physical_address),
+            _ => panic!("unexpected exit: {exit:?}"),
+        }
+    }
 
     fn one_vm() -> MutexGuard<'static, ()> {
         ONE_VM
@@ -130,5 +166,151 @@ mod needs_vm {
             matches!(error, Error::Hv { call: "hv_vcpu_run", code } if code as u32 == HV_ILLEGAL_GUEST_STATE),
             "unexpected result: {error}"
         );
+    }
+
+    #[test]
+    fn guest_memory_reads_back_writes() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!((memory.ipa(), memory.size()), (IPA, PAGE_SIZE));
+        memory.write(IPA + 0x10, &[1, 2, 3, 4]).unwrap();
+        let mut bytes = [0xff; 6];
+        memory.read(IPA + 0xf, &mut bytes).unwrap();
+        // New memory is zero.
+        assert_eq!(bytes, [0, 1, 2, 3, 4, 0]);
+    }
+
+    #[test]
+    fn guest_memory_access_outside_the_mapping_is_an_error() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, Permissions::READ).unwrap();
+        let end = IPA + PAGE_SIZE as u64;
+        assert_eq!(
+            memory.write(end - 1, &[0, 0]),
+            Err(Error::OutOfRange {
+                ipa: end - 1,
+                len: 2
+            })
+        );
+        assert_eq!(
+            memory.read(IPA - 4, &mut [0; 4]),
+            Err(Error::OutOfRange {
+                ipa: IPA - 4,
+                len: 4
+            })
+        );
+    }
+
+    #[test]
+    fn unaligned_mapping_is_an_error() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let error = GuestMemory::new(&vm, IPA + 0x1000, PAGE_SIZE, Permissions::READ).unwrap_err();
+        assert_eq!(
+            error,
+            Error::BadMapping {
+                ipa: IPA + 0x1000,
+                size: PAGE_SIZE
+            }
+        );
+    }
+
+    #[test]
+    fn overlapping_mapping_is_a_hypervisor_error() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let _first = GuestMemory::new(&vm, IPA, 2 * PAGE_SIZE, Permissions::READ).unwrap();
+        let second = GuestMemory::new(&vm, IPA + PAGE_SIZE as u64, PAGE_SIZE, Permissions::READ);
+        let error = second.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Hv {
+                    call: "hv_vm_map",
+                    ..
+                }
+            ),
+            "unexpected result: {error}"
+        );
+    }
+
+    #[test]
+    fn dropped_memory_can_be_mapped_again() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        drop(GuestMemory::new(&vm, IPA, 2 * PAGE_SIZE, Permissions::READ).unwrap());
+        // These maps fail unless the drop unmapped both pages.
+        let second_page = IPA + PAGE_SIZE as u64;
+        let _first = GuestMemory::new(&vm, IPA, PAGE_SIZE, Permissions::READ).unwrap();
+        let _second = GuestMemory::new(&vm, second_page, PAGE_SIZE, Permissions::READ).unwrap();
+    }
+
+    #[test]
+    fn guest_runs_code_from_guest_memory() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let permissions = Permissions::READ | Permissions::EXECUTE;
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, permissions).unwrap();
+        memory.write(IPA, &bytes(&[HVC_1])).unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        let exit = run_at_ipa(&mut vcpu);
+        let Exit::Exception { syndrome, .. } = exit else {
+            panic!("unexpected exit: {exit:?}");
+        };
+        assert_eq!(syndrome.exception_class(), EC_HVC64);
+        assert_eq!(syndrome.hvc_immediate(), Some(1));
+        // After an HVC exit, PC already points to the next instruction.
+        assert_eq!(vcpu.reg(Reg::PC).unwrap(), IPA + 4);
+    }
+
+    #[test]
+    fn guest_store_needs_write_permission() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let program = bytes(&[STR_X0_X1, LDR_X2_X1_8, HVC_0]);
+        let data = IPA + 0x100;
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        vcpu.set_reg(Reg::x(0), 0x1122_3344_5566_7788).unwrap();
+        vcpu.set_reg(Reg::x(1), data).unwrap();
+
+        // Without write permission, the store is a data abort (EC 0x24).
+        let permissions = Permissions::READ | Permissions::EXECUTE;
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, permissions).unwrap();
+        memory.write(IPA, &program).unwrap();
+        assert_eq!(exception(run_at_ipa(&mut vcpu)), (0x24, data));
+        drop(memory);
+
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, read_write_execute()).unwrap();
+        memory.write(IPA, &program).unwrap();
+        memory
+            .write(data + 8, &0xa5a5_0000_0000_5a5a_u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(exception(run_at_ipa(&mut vcpu)).0, EC_HVC64);
+        let mut stored = [0; 8];
+        memory.read(data, &mut stored).unwrap();
+        assert_eq!(u64::from_le_bytes(stored), 0x1122_3344_5566_7788);
+        assert_eq!(vcpu.reg(Reg::x(2)).unwrap(), 0xa5a5_0000_0000_5a5a);
+    }
+
+    #[test]
+    fn guest_runs_code_that_the_host_rewrote() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut memory = GuestMemory::new(&vm, IPA, PAGE_SIZE, read_write_execute()).unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        // Without an instruction cache invalidation, almost every rewrite
+        // runs the old code.
+        for run in 0..16 {
+            let (program, expected) = if run % 2 == 0 {
+                ([MOVZ_X0_1, HVC_0], 1)
+            } else {
+                ([MOVZ_X0_2, HVC_0], 2)
+            };
+            memory.write(IPA, &bytes(&program)).unwrap();
+            assert_eq!(exception(run_at_ipa(&mut vcpu)).0, EC_HVC64);
+            assert_eq!(vcpu.reg(Reg::x(0)).unwrap(), expected, "run {run}");
+        }
     }
 }

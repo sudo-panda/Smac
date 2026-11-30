@@ -5,8 +5,10 @@
 //! Raw bindings for the Hypervisor.framework functions that Smac uses.
 //!
 //! The declarations, types and values come from the macOS SDK headers
-//! `Hypervisor.framework/Headers/hv_vm.h`, `hv_vm_types.h`, `hv_vcpu.h`,
-//! `hv_vcpu_types.h` and `usr/include/arm64/hv/hv_kern_types.h`. The
+//! `Hypervisor.framework/Headers/hv_vm.h`, `hv_vm_types.h`,
+//! `hv_vm_allocate.h`, `hv_vcpu.h`, `hv_vcpu_types.h` and
+//! `usr/include/arm64/hv/hv_kern_types.h`, and for `sys_icache_invalidate`
+//! from `usr/include/libkern/OSCacheControl.h`. The
 //! `OS_ENUM` types in these headers are integers of the named storage type,
 //! and their values count up from 0.
 
@@ -23,6 +25,18 @@ pub type hv_vm_config_t = *mut c_void;
 
 /// `hv_ipa_t`, a guest physical address.
 pub type hv_ipa_t = u64;
+
+/// `hv_memory_flags_t`, the permissions of a guest memory mapping.
+pub type hv_memory_flags_t = u64;
+
+pub const HV_MEMORY_READ: hv_memory_flags_t = 1 << 0;
+pub const HV_MEMORY_WRITE: hv_memory_flags_t = 1 << 1;
+pub const HV_MEMORY_EXEC: hv_memory_flags_t = 1 << 2;
+
+/// `hv_allocate_flags_t`.
+pub type hv_allocate_flags_t = u64;
+
+pub const HV_ALLOCATE_DEFAULT: hv_allocate_flags_t = 0;
 
 /// `hv_vcpu_t`, the ID of a vCPU.
 pub type hv_vcpu_t = u64;
@@ -85,6 +99,19 @@ pub const HV_UNSUPPORTED: hv_return_t = 0xfae9_400f_u32 as i32;
 unsafe extern "C" {
     pub fn hv_vm_create(config: hv_vm_config_t) -> hv_return_t;
     pub fn hv_vm_destroy() -> hv_return_t;
+    pub fn hv_vm_allocate(
+        uvap: *mut *mut c_void,
+        size: usize,
+        flags: hv_allocate_flags_t,
+    ) -> hv_return_t;
+    pub fn hv_vm_deallocate(uva: *mut c_void, size: usize) -> hv_return_t;
+    pub fn hv_vm_map(
+        addr: *mut c_void,
+        ipa: hv_ipa_t,
+        size: usize,
+        flags: hv_memory_flags_t,
+    ) -> hv_return_t;
+    pub fn hv_vm_unmap(ipa: hv_ipa_t, size: usize) -> hv_return_t;
     pub fn hv_vcpu_create(
         vcpu: *mut hv_vcpu_t,
         exit: *mut *mut hv_vcpu_exit_t,
@@ -94,4 +121,9 @@ unsafe extern "C" {
     pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
     pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: *mut u64) -> hv_return_t;
     pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: u64) -> hv_return_t;
+}
+
+// libSystem exports this function, so it needs no #[link].
+unsafe extern "C" {
+    pub fn sys_icache_invalidate(start: *mut c_void, len: usize);
 }
