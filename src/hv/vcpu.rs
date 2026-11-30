@@ -48,11 +48,14 @@ impl SysReg {
     pub const SCTLR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SCTLR_EL1);
     pub const TTBR0_EL1: SysReg = SysReg(sys::HV_SYS_REG_TTBR0_EL1);
     pub const TCR_EL1: SysReg = SysReg(sys::HV_SYS_REG_TCR_EL1);
+    pub const SPSR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SPSR_EL1);
     pub const ELR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ELR_EL1);
+    pub const SP_EL0: SysReg = SysReg(sys::HV_SYS_REG_SP_EL0);
     pub const ESR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ESR_EL1);
     pub const FAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_FAR_EL1);
     pub const MAIR_EL1: SysReg = SysReg(sys::HV_SYS_REG_MAIR_EL1);
     pub const VBAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_VBAR_EL1);
+    pub const TPIDRRO_EL0: SysReg = SysReg(sys::HV_SYS_REG_TPIDRRO_EL0);
 }
 
 impl fmt::Debug for SysReg {
@@ -61,11 +64,14 @@ impl fmt::Debug for SysReg {
             sys::HV_SYS_REG_SCTLR_EL1 => "SCTLR_EL1",
             sys::HV_SYS_REG_TTBR0_EL1 => "TTBR0_EL1",
             sys::HV_SYS_REG_TCR_EL1 => "TCR_EL1",
+            sys::HV_SYS_REG_SPSR_EL1 => "SPSR_EL1",
             sys::HV_SYS_REG_ELR_EL1 => "ELR_EL1",
+            sys::HV_SYS_REG_SP_EL0 => "SP_EL0",
             sys::HV_SYS_REG_ESR_EL1 => "ESR_EL1",
             sys::HV_SYS_REG_FAR_EL1 => "FAR_EL1",
             sys::HV_SYS_REG_MAIR_EL1 => "MAIR_EL1",
             sys::HV_SYS_REG_VBAR_EL1 => "VBAR_EL1",
+            sys::HV_SYS_REG_TPIDRRO_EL0 => "TPIDRRO_EL0",
             other => return write!(f, "SysReg({other:#06x})"),
         };
         f.write_str(name)

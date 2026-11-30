@@ -140,6 +140,16 @@ pub const REMAPPED_IPA: u64 = 0x4900_0000;
 /// The IPA of the stage 1 tables. The guest can only read this memory.
 pub const TABLES_IPA: u64 = 0x4003_0000;
 
+/// X0 and X1 when an EL0 program starts.
+pub const EL0_X0: u64 = 0x0123_4567_89ab_cdef;
+pub const EL0_X1: u64 = u64::MAX;
+
+/// SP_EL0 when an EL0 program starts: the end of the data pages.
+pub const EL0_SP: u64 = DATA_VA + 0x2000;
+
+/// TPIDRRO_EL0 when an EL0 program starts.
+pub const EL0_TPIDRRO: u64 = DATA_VA + 0x200;
+
 /// Like `run_guest`, but with the stage 1 MMU on from the first instruction.
 pub fn run_guest_with_mmu(
     program: &[u8],
@@ -151,7 +161,8 @@ pub fn run_guest_with_mmu(
 /// Like `run_guest_with_mmu`, but the program runs at EL0: the code page
 /// is an EL0 read and execute page, and the data pages are EL0 read and
 /// write pages. The vCPU starts at EL1 at `BOOT_VA`, and the boot stub
-/// enters EL0 at `CODE_VA`. An EL0 program cannot make host calls (HVC at
+/// enters EL0 at `CODE_VA` with X0 `EL0_X0`, X1 `EL0_X1`, SP `EL0_SP` and
+/// TPIDRRO_EL0 `EL0_TPIDRRO`. An EL0 program cannot make host calls (HVC at
 /// EL0 is undefined), so the run ends when the handler returns
 /// `Control::Stop` or with an error.
 pub fn run_el0_guest(
@@ -263,8 +274,12 @@ fn boot<'vm>(vm: &'vm Vm, program: &[u8], mode: Mode) -> Result<Guest<'vm>, Erro
     vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
     if mode == Mode::El0 {
         vcpu.set_reg(Reg::PC, BOOT_VA)?;
-        vcpu.set_reg(Reg::x(0), CODE_VA)?;
-        vcpu.set_reg(Reg::x(1), boot::SPSR_EL0T)?;
+        vcpu.set_sys_reg(SysReg::ELR_EL1, CODE_VA)?;
+        vcpu.set_sys_reg(SysReg::SPSR_EL1, boot::SPSR_EL0T)?;
+        vcpu.set_reg(Reg::x(0), EL0_X0)?;
+        vcpu.set_reg(Reg::x(1), EL0_X1)?;
+        vcpu.set_sys_reg(SysReg::SP_EL0, EL0_SP)?;
+        vcpu.set_sys_reg(SysReg::TPIDRRO_EL0, EL0_TPIDRRO)?;
     } else {
         vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     }
