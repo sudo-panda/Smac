@@ -22,6 +22,8 @@ pub mod nro;
 
 pub mod lz4;
 
+pub mod nso;
+
 pub mod layout;
 
 pub mod loader;
