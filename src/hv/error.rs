@@ -55,6 +55,9 @@ pub enum Error {
     InvalidUserWrite { va: u64, len: u64 },
     /// A call that Smac does not support, with the reason.
     Unsupported(String),
+    /// A part of a call that Smac does not implement yet, for example an
+    /// info type of svcGetInfo.
+    Unimplemented(String),
     /// The stage 1 page tables cannot map process memory.
     Map(MapError),
     /// The program returned to the loader with a Result code that is not
@@ -179,6 +182,7 @@ impl fmt::Display for Error {
                 write!(f, "EL0 cannot write {len:#x} bytes at VA {va:#x}")
             }
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::Unimplemented(what) => write!(f, "unimplemented {what}"),
             Error::Map(error) => write!(f, "cannot map process memory: {error}"),
             // Module bits [8:0] and description bits [21:9]: R_MODULE and
             // R_DESCRIPTION in libnx nx/include/switch/result.h.

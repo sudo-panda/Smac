@@ -220,6 +220,39 @@ guest_program!(
     "    svc  #0x03",
 );
 
+// svcGetInfo (0x29): W1 is the info type, W2 the handle, X3 the
+// sub-type. 0xffff8001 is the current process.
+guest_program!(
+    get_info,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    mov  x1, #4              // HeapRegionAddress",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #15             // StackRegionSize",
+    "    mov  x2, x9",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #2              // AliasRegionAddress, with sub-type 1",
+    "    mov  x2, x9",
+    "    mov  x3, #1",
+    "    svc  #0x29",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    get_unimplemented_info,
+    "    mov  x1, #6              // TotalMemorySize",
+    "    movz x2, #0xffff, lsl #16",
+    "    movk x2, #0x8001",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -490,6 +523,27 @@ mod needs_vm {
         assert_eq!(
             run.result.unwrap_err().to_string(),
             "unsupported: svcSetMemoryAttribute with Uncached in the mask 0x8"
+        );
+    }
+
+    #[test]
+    fn get_info_gives_the_regions_of_the_process() {
+        let run = run_nro(&nro(super::get_info())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess and the heap region start, the stack region size,
+        // then InvalidCombination for a sub-type that is not 0.
+        assert_eq!(
+            registers.x[19..23],
+            [0, HEAP_REGION.start, STACK_REGION.size, 0xe801]
+        );
+    }
+
+    #[test]
+    fn get_info_names_an_unimplemented_info_type() {
+        let run = run_nro(&nro(super::get_unimplemented_info())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented svcGetInfo info type 6"
         );
     }
 

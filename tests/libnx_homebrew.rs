@@ -24,43 +24,56 @@ mod needs_devkitpro {
 
     mod needs_vm {
         use smac::hv::Error;
-        use smac::layout::CODE_START;
+        use smac::layout::{CODE_START, STACK_REGION};
+        use smac::loader::STACK_SIZE;
         use smac::nro::Nro;
 
         use super::super::common::{homebrew, run_nro};
 
         /// The HLE loop: hello runs until the first SVC that the kernel
-        /// does not implement.
+        /// does not implement. The SVC numbers are from libnx svc.s, and
+        /// the order from libnx v4.12.0:
         ///
-        /// libnx starts the NRO: crt0, then __nx_dynamic clears the BSS and
-        /// applies the relocations. Then __nx_dynamic makes the relro area
-        /// at the start of the data segment read-only with
-        /// svcSetMemoryPermission (svc 0x2 in libnx svc.s, Perm_R = 1), and
-        /// locks its permission with svcSetMemoryAttribute (svc 0x3,
-        /// MemAttr_IsPermissionLocked = 0x10 as the mask and the value).
-        /// Then virtmemSetup asks svcGetInfo (svc 0x29) for
-        /// InfoType_AliasRegionAddress (2) of CUR_PROCESS_HANDLE
-        /// (0xffff8001).
+        /// 1. crt0, then __nx_dynamic: it clears the BSS, applies the
+        ///    relocations, makes the relro area at the start of the data
+        ///    segment read-only with svcSetMemoryPermission (0x02,
+        ///    Perm_R = 1), and locks its permission with
+        ///    svcSetMemoryAttribute (0x03, MemAttr_IsPermissionLocked =
+        ///    0x10).
+        /// 2. virtmemSetup asks svcGetInfo (0x29) for the regions of
+        ///    CUR_PROCESS_HANDLE (0xffff8001): the alias region (2, 3) and
+        ///    its extra size (28), the heap region (4, 5), the ASLR region
+        ///    (12, 13) and the stack region (14, 15).
+        /// 3. __libnx_init_thread asks svcQueryMemory (0x06) for the
+        ///    memory of the stack.
+        /// 4. __appInit calls smInitialize, which connects to the "sm:"
+        ///    port with svcConnectToNamedPort (0x1f).
         #[test]
         fn hello_runs_until_the_first_unimplemented_svc() {
             let bytes = homebrew::nro("hello");
             let nro = Nro::parse(&bytes).unwrap();
             let run = run_nro(&bytes).unwrap();
             let error = run.result.unwrap_err();
-            assert_eq!(error, Error::UnimplementedSvc { number: 0x29 });
-            assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+            assert_eq!(error, Error::UnimplementedSvc { number: 0x1f });
             let numbers: Vec<u16> = run.svc_history.iter().map(|call| call.number).collect();
-            assert_eq!(numbers, [0x02, 0x03, 0x29]);
+            let mut expected = vec![0x02, 0x03];
+            expected.extend([0x29; 9]);
+            expected.extend([0x06, 0x1f]);
+            assert_eq!(numbers, expected);
+            let history = &run.svc_history;
             let relro = CODE_START + nro.data.offset;
-            let [permission, attribute, info] = &run.svc_history[..] else {
-                unreachable!();
-            };
-            assert_eq!(info.args[1..4], [2, 0xffff_8001, 0]);
-            let size = permission.args[1];
+            let size = history[0].args[1];
             assert!(size != 0 && size <= nro.data.size && size.is_multiple_of(0x1000));
-            assert_eq!(permission.args[..3], [relro, size, 1]);
-            // svcSetMemoryPermission returned ResultSuccess in X0.
-            assert_eq!(attribute.args[..4], [relro, size, 0x10, 0x10]);
+            assert_eq!(history[0].args[..3], [relro, size, 1]);
+            assert_eq!(history[1].args[..4], [relro, size, 0x10, 0x10]);
+            let info_types: Vec<u64> = history[2..11].iter().map(|call| call.args[1]).collect();
+            assert_eq!(info_types, [2, 3, 28, 4, 5, 12, 13, 14, 15]);
+            for call in &history[2..11] {
+                assert_eq!(call.args[2..4], [0xffff_8001, 0]);
+            }
+            // svcQueryMemory for an address on the stack.
+            let stack = STACK_REGION.start..STACK_REGION.start + STACK_SIZE;
+            assert!(stack.contains(&history[11].args[2]));
         }
     }
 }

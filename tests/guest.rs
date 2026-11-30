@@ -172,7 +172,8 @@ guest_program!(
 
 guest_program!(el0_breakpoint, "brk #5");
 
-guest_program!(el0_unknown_svc, "svc #0x29");
+// Horizon has no SVC 0: the Switchbrew SVC table starts at 0x01.
+guest_program!(el0_unknown_svc, "svc #0x00");
 
 guest_program!(el0_wide_svc, "svc #0x1234");
 
@@ -186,7 +187,7 @@ guest_program!(
     "    movz x5, #0x15",
     "    movz x6, #0x16",
     "    movz x7, #0x17",
-    "    svc  #0x29",
+    "    svc  #0x00",
 );
 
 // An SVC at EL1 goes to the vector for the current EL, not to the handler.
@@ -756,8 +757,8 @@ mod needs_vm {
     #[test]
     fn unknown_svc_is_an_error_with_its_number() {
         let error = run_el0_guest(el0_unknown_svc(), &mut NoHostCalls).unwrap_err();
-        assert_eq!(error, Error::UnimplementedSvc { number: 0x29 });
-        assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+        assert_eq!(error, Error::UnimplementedSvc { number: 0x00 });
+        assert_eq!(error.to_string(), "unimplemented SVC 0x00");
     }
 
     #[test]
@@ -824,9 +825,9 @@ mod needs_vm {
     fn kernel_reports_an_unknown_svc() {
         let process = run_el0_process(el0_unknown_svc()).unwrap();
         let error = process.result.unwrap_err();
-        assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+        assert_eq!(error.to_string(), "unimplemented SVC 0x00");
         let numbers: Vec<u16> = process.svc_history.iter().map(|call| call.number).collect();
-        assert_eq!(numbers, [0x29]);
+        assert_eq!(numbers, [0x00]);
     }
 
     #[test]
@@ -836,7 +837,7 @@ mod needs_vm {
         assert_eq!(
             process.svc_history,
             [SvcCall {
-                number: 0x29,
+                number: 0x00,
                 args: [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]
             }]
         );

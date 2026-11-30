@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+use crate::layout::{ADDRESS_SPACE, ALIAS_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::SVC_RETURN_TO_LOADER;
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
@@ -35,6 +36,19 @@ pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// not describe it; Ryujinx (Syscall.cs, QueryMemory) and Hydra
 /// (kernel.cpp, Kernel::queryMemory) give 0.
 const PAGE_INFO: u64 = 0;
+
+/// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
+/// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
+/// info.
+pub const SVC_GET_INFO: u16 = 0x29;
+
+/// The pseudo-handle for the current process: CUR_PROCESS_HANDLE in libnx
+/// nx/include/switch/kernel/svc.h.
+pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
+
+/// InvalidCombination (module 1, description 116): Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs.
+const RESULT_INVALID_COMBINATION: u32 = 0xe801;
 
 /// svcOutputDebugString (`svc 0x27` in libnx svc.s). X0 is the address of
 /// the text and X1 its size in bytes. W0 returns a Result code.
@@ -195,6 +209,32 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    fn get_info(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let info_type = vcpu.reg(Reg::x(1))? as u32;
+        let handle = vcpu.reg(Reg::x(2))? as u32;
+        let sub_type = vcpu.reg(Reg::x(3))?;
+        let Some(info) = process_info(info_type) else {
+            return Err(Error::Unimplemented(format!(
+                "svcGetInfo info type {info_type}"
+            )));
+        };
+        // The checks of Ryujinx (Syscall.cs, GetInfo): the sub-type, then
+        // the handle.
+        if sub_type != 0 {
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_COMBINATION.into())?;
+            return Ok(Control::Continue);
+        }
+        if handle != CURRENT_PROCESS_HANDLE {
+            return Err(Error::Unsupported(format!(
+                "svcGetInfo info type {info_type} for handle {handle:#x}: the kernel has no \
+                 handle table"
+            )));
+        }
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        vcpu.set_reg(Reg::x(1), info)?;
+        Ok(Control::Continue)
+    }
+
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
@@ -203,6 +243,28 @@ impl<M: UserMemory> Kernel<M> {
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         Ok(Control::Continue)
     }
+}
+
+/// The svcGetInfo info of the current process for `info_type`, or `None`
+/// if the kernel does not implement the type. The types are those of the
+/// Switchbrew SVC page (InfoType), and the values those of Ryujinx
+/// (Syscall.cs, GetInfo): the ASLR region is the whole address space.
+fn process_info(info_type: u32) -> Option<u64> {
+    Some(match info_type {
+        2 => ALIAS_REGION.start,
+        3 => ALIAS_REGION.size,
+        4 => HEAP_REGION.start,
+        5 => HEAP_REGION.size,
+        12 => ADDRESS_SPACE.start,
+        13 => ADDRESS_SPACE.size,
+        14 => STACK_REGION.start,
+        15 => STACK_REGION.size,
+        // AliasRegionExtraSize ([18.0.0+]): Smac creates processes without
+        // CreateProcess flag bit 13 (EnableAliasRegionExtraSize), so it is
+        // 0, as in Ryujinx (KPageTableBase.cs, InitializeForProcess).
+        28 => 0,
+        _ => return None,
+    })
 }
 
 /// Adds `item` at the back of `queue`, and removes the front item if the
@@ -269,6 +331,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
+            SVC_GET_INFO => self.get_info(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
         }
     }
@@ -379,6 +442,31 @@ mod tests {
             .map(|n| n.to_string())
             .collect();
         assert_eq!(kernel.debug_output(), &expected);
+    }
+
+    #[test]
+    fn process_info_gives_the_regions_of_the_layout() {
+        // InfoType values from the Switchbrew SVC page.
+        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28]
+            .into_iter()
+            .map(|info_type| process_info(info_type).unwrap())
+            .collect();
+        assert_eq!(
+            info,
+            [
+                ALIAS_REGION.start,
+                ALIAS_REGION.size,
+                HEAP_REGION.start,
+                HEAP_REGION.size,
+                ADDRESS_SPACE.start,
+                ADDRESS_SPACE.size,
+                STACK_REGION.start,
+                STACK_REGION.size,
+                0,
+            ]
+        );
+        // TotalMemorySize is not implemented.
+        assert_eq!(process_info(6), None);
     }
 
     #[test]
