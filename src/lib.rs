@@ -30,3 +30,9 @@ pub mod process;
 pub mod memory_map;
 
 pub mod ipc;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod service;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod sm;

@@ -58,6 +58,8 @@ pub enum Error {
     /// A part of a call that Smac does not implement yet, for example an
     /// info type of svcGetInfo.
     Unimplemented(String),
+    /// A service does not implement this command.
+    UnimplementedCommand { service: &'static str, command: u32 },
     /// The stage 1 page tables cannot map process memory.
     Map(MapError),
     /// The program returned to the loader with a Result code that is not
@@ -183,6 +185,9 @@ impl fmt::Display for Error {
             }
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::Unimplemented(what) => write!(f, "unimplemented {what}"),
+            Error::UnimplementedCommand { service, command } => {
+                write!(f, "unimplemented {service} command {command}")
+            }
             Error::Map(error) => write!(f, "cannot map process memory: {error}"),
             // Module bits [8:0] and description bits [21:9]: R_MODULE and
             // R_DESCRIPTION in libnx nx/include/switch/result.h.

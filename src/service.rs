@@ -1,0 +1,173 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The HLE service framework.
+//!
+//! A service is a Rust type with a name and a table of command handlers.
+//! A session is an open connection to a service: the kernel gives each new
+//! session its own value of the service type. A command that is not in the
+//! table is an error that names the service and the command ID.
+
+use std::collections::BTreeMap;
+
+use crate::hv::Error;
+use crate::ipc::{Reply, Request};
+
+/// A command of a service of type `S`.
+pub struct Command<S> {
+    pub id: u32,
+    pub name: &'static str,
+    pub handler: fn(&mut S, &mut dyn Context, &Request) -> Result<Reply, Error>,
+}
+
+/// An HLE service.
+pub trait Service: Sized + 'static {
+    /// The name that sm: knows the service by, for example "set:sys".
+    const NAME: &'static str;
+    /// The commands that the service implements.
+    const COMMANDS: &'static [Command<Self>];
+}
+
+/// An open session to a service, as the kernel uses it.
+pub trait Session {
+    fn service_name(&self) -> &'static str;
+
+    /// The name of command `id`, if the service implements it.
+    fn command_name(&self, id: u32) -> Option<&'static str>;
+
+    /// Handles a request. A command that the service does not implement is
+    /// `Error::UnimplementedCommand`.
+    fn invoke(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error>;
+}
+
+impl<S: Service> Session for S {
+    fn service_name(&self) -> &'static str {
+        S::NAME
+    }
+
+    fn command_name(&self, id: u32) -> Option<&'static str> {
+        S::COMMANDS
+            .iter()
+            .find(|command| command.id == id)
+            .map(|command| command.name)
+    }
+
+    fn invoke(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let command = S::COMMANDS
+            .iter()
+            .find(|command| command.id == request.command)
+            .ok_or(Error::UnimplementedCommand {
+                service: S::NAME,
+                command: request.command,
+            })?;
+        (command.handler)(self, context, request)
+    }
+}
+
+/// What a service can ask the kernel to do.
+pub trait Context {
+    /// Opens a new session to the registered service `name`, and gives its
+    /// handle, or `None` if no service has the name.
+    fn open_service(&mut self, name: &str) -> Option<u32>;
+}
+
+/// The services that sessions can open, by name.
+#[derive(Default)]
+pub struct Registry {
+    services: BTreeMap<&'static str, fn() -> Box<dyn Session>>,
+}
+
+impl Registry {
+    /// Adds the service `S`. Each new session gets `S::default()`.
+    pub fn register<S: Service + Default>(&mut self) {
+        self.services
+            .insert(S::NAME, || Box::new(S::default()) as Box<dyn Session>);
+    }
+
+    /// A new session to the service `name`, or `None` if no service has
+    /// the name.
+    pub fn open(&self, name: &str) -> Option<Box<dyn Session>> {
+        self.services.get(name).map(|new| new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service that counts its calls.
+    #[derive(Default)]
+    struct Counter {
+        calls: u32,
+    }
+
+    impl Counter {
+        fn count(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+            self.calls += 1;
+            Ok(Reply {
+                data: self.calls.to_le_bytes().to_vec(),
+                ..Reply::default()
+            })
+        }
+    }
+
+    impl Service for Counter {
+        const NAME: &'static str = "count";
+        const COMMANDS: &'static [Command<Self>] = &[Command {
+            id: 7,
+            name: "Count",
+            handler: Counter::count,
+        }];
+    }
+
+    struct NoServices;
+
+    impl Context for NoServices {
+        fn open_service(&mut self, _: &str) -> Option<u32> {
+            None
+        }
+    }
+
+    fn request(command: u32) -> Request {
+        Request {
+            message_type: 4,
+            pid: None,
+            copy_handles: vec![],
+            move_handles: vec![],
+            buffers: [0; 5],
+            command,
+            data: vec![],
+        }
+    }
+
+    #[test]
+    fn invoke_calls_the_handler_of_the_command() {
+        let mut registry = Registry::default();
+        registry.register::<Counter>();
+        let mut session = registry.open("count").unwrap();
+        assert_eq!(session.service_name(), "count");
+        assert_eq!(session.command_name(7), Some("Count"));
+        session.invoke(&mut NoServices, &request(7)).unwrap();
+        let reply = session.invoke(&mut NoServices, &request(7)).unwrap();
+        assert_eq!(reply.data, 2_u32.to_le_bytes());
+        // Each session has its own service value.
+        let mut other = registry.open("count").unwrap();
+        let reply = other.invoke(&mut NoServices, &request(7)).unwrap();
+        assert_eq!(reply.data, 1_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn unimplemented_command_names_the_service_and_the_command() {
+        let mut session = Counter::default();
+        let error = session.invoke(&mut NoServices, &request(8)).unwrap_err();
+        assert_eq!(error.to_string(), "unimplemented count command 8");
+        assert_eq!(session.command_name(8), None);
+    }
+
+    #[test]
+    fn open_of_an_unknown_name_is_none() {
+        let registry = Registry::default();
+        assert!(registry.open("count").is_none());
+    }
+}
