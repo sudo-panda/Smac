@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+/// Exception class of an SVC instruction in AArch64 state.
+pub const EC_SVC64: u8 = 0x15;
 /// Exception class of an HVC instruction in AArch64 state.
 pub const EC_HVC64: u8 = 0x16;
 /// Exception class of an instruction abort from a lower exception level.
@@ -70,6 +72,12 @@ impl Syndrome {
     /// `None` if the exception class is not [`EC_HVC64`].
     pub fn hvc_immediate(self) -> Option<u16> {
         (self.exception_class() == EC_HVC64).then_some((self.0 & 0xffff) as u16)
+    }
+
+    /// The 16-bit immediate of an SVC instruction (ISS bits [15:0]), or
+    /// `None` if the exception class is not [`EC_SVC64`].
+    pub fn svc_immediate(self) -> Option<u16> {
+        (self.exception_class() == EC_SVC64).then_some((self.0 & 0xffff) as u16)
     }
 
     /// True for an instruction abort or a data abort.
@@ -139,6 +147,19 @@ mod tests {
         assert_eq!(syndrome.exception_class(), EC_HVC64);
         assert_eq!(syndrome.hvc_immediate(), Some(1));
         assert_eq!(Syndrome(0x5a00_ffff).hvc_immediate(), Some(0xffff));
+    }
+
+    #[test]
+    fn decodes_svc_class_and_immediate() {
+        // EC 0x15, IL 1, immediate 0x27.
+        let syndrome = Syndrome(0x5600_0027);
+        assert_eq!(syndrome.exception_class(), EC_SVC64);
+        assert_eq!(syndrome.svc_immediate(), Some(0x27));
+        assert_eq!(syndrome.hvc_immediate(), None);
+        assert_eq!(Syndrome(0x5a00_0027).svc_immediate(), None);
+        // All 16 bits of the immediate.
+        assert_eq!(Syndrome(0x5600_ffff).svc_immediate(), Some(0xffff));
+        assert_eq!(Syndrome(0x5600_1234).svc_immediate(), Some(0x1234));
     }
 
     #[test]
