@@ -70,6 +70,19 @@ guest_program!(
     "    svc  #0x07",
 );
 
+guest_program!(
+    cache_maintenance,
+    "    mrs  x19, ctr_el0",
+    "    mrs  x20, dczid_el0",
+    "    movz x9, #0x20, lsl #32 // the start of the heap",
+    "    dc   zva, x9",
+    "    dc   cvac, x9",
+    "    dc   civac, x9",
+    "    dc   cvau, x9",
+    "    ic   ivau, x9",
+    "    svc  #0x07",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -235,6 +248,16 @@ mod needs_vm {
     fn el0_can_use_simd() {
         let run = run_nro(&nro(simd())).unwrap();
         assert_eq!(run.result.unwrap().x[19], 1);
+    }
+
+    #[test]
+    fn el0_can_read_ctr_el0_and_maintain_caches() {
+        let run = run_nro(&nro(super::cache_maintenance())).unwrap();
+        let registers = run.result.unwrap();
+        // CTR_EL0 has the cache line sizes, so it is not zero.
+        assert_ne!(registers.x[19], 0);
+        // DCZID_EL0.DZP (bit 4) is clear: EL0 can run DC ZVA.
+        assert_eq!(registers.x[20] & 1 << 4, 0);
     }
 
     #[test]
