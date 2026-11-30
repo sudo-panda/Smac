@@ -22,10 +22,12 @@ use crate::ipc::{
     parse_request, reply_message,
 };
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
-use crate::loader::{MAIN_THREAD_PRIORITY, SVC_RETURN_TO_LOADER};
+use crate::loader::{
+    MAIN_THREAD_PRIORITY, MAIN_THREAD_TLS, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+};
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
-use crate::scheduler::{Scheduler, State, ThreadId};
+use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Context, Registry, Service, Session};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
@@ -73,6 +75,26 @@ const INFO_TYPE_RANDOM_ENTROPY: u32 = 11;
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 const RESULT_INVALID_COMBINATION: u32 = 0xe801;
 
+/// svcCreateThread (`svc 0x8` in libnx svc.s). X1 is the entry, X2 the
+/// argument, X3 the stack top, W4 the priority and W5 the processor ID
+/// (Switchbrew SVC page). W0 returns a Result code, and W1 the handle.
+pub const SVC_CREATE_THREAD: u16 = 0x08;
+
+/// svcStartThread (`svc 0x9` in libnx svc.s). W0 is the thread handle. W0
+/// returns a Result code.
+pub const SVC_START_THREAD: u16 = 0x09;
+
+/// svcExitThread (`svc 0xa` in libnx svc.s). No arguments, and no return.
+pub const SVC_EXIT_THREAD: u16 = 0x0a;
+
+/// The pseudo-handle for the current thread: CUR_THREAD_HANDLE in libnx
+/// nx/include/switch/kernel/svc.h.
+pub const CURRENT_THREAD_HANDLE: u32 = 0xffff_8000;
+
+/// The processor ID of svcCreateThread for the default core of the process
+/// (Switchbrew SVC page, CreateThread).
+const DEFAULT_PROCESSOR: i32 = -2;
+
 /// svcSleepThread (`svc 0xb` in libnx svc.s). X0 is the time in
 /// nanoseconds, or a yield type: 0, -1 or -2 (Switchbrew SVC page). It
 /// has no output.
@@ -98,6 +120,16 @@ pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
 pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
 pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
 pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
+
+/// Kernel Result codes (module 1) from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: ThreadTerminating (59, the
+/// 0x7601 "Thread termination requested" of the Switchbrew SVC page),
+/// InvalidPriority (112),
+/// InvalidCpuCore (113) and InvalidState (125).
+pub const RESULT_THREAD_TERMINATING: u32 = 59 << 9 | 1;
+pub const RESULT_INVALID_PRIORITY: u32 = 112 << 9 | 1;
+pub const RESULT_INVALID_CPU_CORE: u32 = 113 << 9 | 1;
+pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
@@ -243,6 +275,9 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
+        SVC_CREATE_THREAD => "CreateThread",
+        SVC_START_THREAD => "StartThread",
+        SVC_EXIT_THREAD => "ExitThread",
         SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
@@ -280,12 +315,20 @@ pub const MAIN_THREAD: ThreadId = ThreadId(1);
 /// The core of the main thread.
 const MAIN_THREAD_CORE: usize = 0;
 
+/// The default core of the process: the core of the main thread.
+const DEFAULT_CORE: usize = MAIN_THREAD_CORE;
+
 /// The kernel data of a thread.
 struct Thread {
     /// The context of the thread while no core runs it.
     context: Option<ThreadContext>,
     /// When a sleeping thread wakes.
     deadline: Option<Instant>,
+    /// The address of the thread-local region.
+    tls: u64,
+    /// The number of handles that name the thread. The kernel frees a
+    /// thread without handles that exited or never started.
+    handles: u32,
 }
 
 /// What a core does after an SVC.
@@ -305,6 +348,8 @@ pub struct Kernel<M> {
     memory: M,
     scheduler: Scheduler,
     threads: BTreeMap<ThreadId, Thread>,
+    /// The ID of the next thread.
+    next_thread: u64,
     /// How the run ended: set once, by the first core that ends it.
     outcome: Option<Result<(), Error>>,
     /// The context of the thread that ended the process.
@@ -334,11 +379,14 @@ impl<M: UserMemory> Kernel<M> {
         let main_thread = Thread {
             context: None,
             deadline: None,
+            tls: MAIN_THREAD_TLS,
+            handles: 1,
         };
         Kernel {
             memory,
             scheduler,
             threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
+            next_thread: MAIN_THREAD.0 + 1,
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
@@ -387,8 +435,8 @@ impl<M: UserMemory> Kernel<M> {
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
     }
 
-    /// True after the process ended: with svcExitProcess, or with a
-    /// return to the loader.
+    /// True after the process ended: with svcExitProcess, with a return to
+    /// the loader, or when its last started thread exited.
     pub fn exited(&self) -> bool {
         self.exited
     }
@@ -492,6 +540,111 @@ impl<M: UserMemory> Kernel<M> {
         let id = self.switch_out(vcpu, core, state)?;
         self.threads.get_mut(&id).unwrap().deadline = deadline;
         Ok(Next::Switch)
+    }
+
+    /// Creates a thread that is not started. The process allows every core
+    /// and priority: an NRO has no NPDM that limits them. The checks and
+    /// their order are those of Ryujinx (Syscall.cs, CreateThread): the
+    /// core, then the priority.
+    fn create_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let entry = vcpu.reg(Reg::x(1))?;
+        let argument = vcpu.reg(Reg::x(2))?;
+        let stack_top = vcpu.reg(Reg::x(3))?;
+        let priority = vcpu.reg(Reg::x(4))? as u32;
+        let core = match vcpu.reg(Reg::x(5))? as u32 as i32 {
+            DEFAULT_PROCESSOR => DEFAULT_CORE,
+            core => core as u32 as usize,
+        };
+        if core >= CORE_COUNT {
+            return reply(vcpu, RESULT_INVALID_CPU_CORE);
+        }
+        if priority > u32::from(LOWEST_PRIORITY) {
+            return reply(vcpu, RESULT_INVALID_PRIORITY);
+        }
+        let tls = self.free_tls()?;
+        let id = ThreadId(self.next_thread);
+        let Some(handle) = self.handles.add(Object::Thread(id)) else {
+            return reply(vcpu, RESULT_HANDLE_TABLE_FULL);
+        };
+        self.next_thread += 1;
+        // A new thread gets a zeroed thread-local region (Ryujinx
+        // KThread.Initialize).
+        self.memory.write(tls, &[0; TLS_SIZE as usize])?;
+        let thread = Thread {
+            context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
+            deadline: None,
+            tls,
+            handles: 1,
+        };
+        self.threads.insert(id, thread);
+        self.scheduler.add(id, priority as u8, core);
+        vcpu.set_reg(Reg::x(1), handle.into())?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
+    /// A thread-local region that no thread has. The first region is
+    /// reserved.
+    fn free_tls(&self) -> Result<u64, Error> {
+        let count = THREAD_LOCAL_AREA.size / TLS_SIZE;
+        (1..count)
+            .map(|slot| THREAD_LOCAL_AREA.start + slot * TLS_SIZE)
+            .find(|&tls| self.threads.values().all(|thread| thread.tls != tls))
+            .ok_or_else(|| Error::Unsupported(format!("more than {} threads", count - 1)))
+    }
+
+    /// Makes a created thread runnable. As in Ryujinx (KThread.Start), an
+    /// exited thread gives ThreadTerminating, and a thread that runs or
+    /// waits gives InvalidState.
+    fn start_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let result = match self.scheduler.state(id) {
+            Some(State::Created) => {
+                self.make_runnable(id);
+                RESULT_SUCCESS
+            }
+            Some(State::Exited) => RESULT_THREAD_TERMINATING,
+            _ => RESULT_INVALID_STATE,
+        };
+        reply(vcpu, result)
+    }
+
+    /// The thread of `handle` for an SVC from `core`. The pseudo-handle
+    /// `CURRENT_THREAD_HANDLE` names the thread that calls, as in Ryujinx
+    /// (KHandleTable.GetKThread).
+    fn thread_of(&self, handle: u32, core: usize) -> Option<ThreadId> {
+        if handle == CURRENT_THREAD_HANDLE {
+            return self.scheduler.running(core);
+        }
+        self.handles.thread(handle)
+    }
+
+    /// The thread exits. The process ends when no started thread is alive,
+    /// as in yuzu: KThread::Run counts a started thread
+    /// (KProcess::IncrementRunningThreadCount), and KThread::Exit ends the
+    /// process at the last one (KProcess::DecrementRunningThreadCount).
+    fn exit_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let id = self.switch_out(vcpu, core, State::Exited)?;
+        let thread = self.threads.get_mut(&id).unwrap();
+        let context = thread.context.take();
+        if thread.handles == 0 {
+            self.free_thread(id);
+        }
+        if !self.scheduler.has_live_threads() {
+            self.exited = true;
+            self.exit_context = context;
+            return Ok(Next::Stop);
+        }
+        Ok(Next::Switch)
+    }
+
+    /// Frees a thread without handles that exited or never started, and its
+    /// thread-local region.
+    fn free_thread(&mut self, id: ThreadId) {
+        self.threads.remove(&id);
+        self.scheduler.remove(id);
     }
 
     /// Saves the context of the thread that `core` runs, and gives the
@@ -632,6 +785,9 @@ impl<M: UserMemory> Kernel<M> {
             SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
+            SVC_CREATE_THREAD => self.create_thread(vcpu)?,
+            SVC_START_THREAD => self.start_thread(vcpu, core)?,
+            SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
@@ -649,10 +805,22 @@ impl<M: UserMemory> Kernel<M> {
 
     fn close_handle(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
-        let result = if self.handles.close(handle) {
-            RESULT_SUCCESS
-        } else {
-            RESULT_INVALID_HANDLE
+        let result = match self.handles.close(handle) {
+            None => RESULT_INVALID_HANDLE,
+            Some(Object::Thread(id)) => {
+                let thread = self.threads.get_mut(&id).unwrap();
+                thread.handles -= 1;
+                // Not started, or exited.
+                let alive = !matches!(
+                    self.scheduler.state(id),
+                    Some(State::Created | State::Exited)
+                );
+                if thread.handles == 0 && !alive {
+                    self.free_thread(id);
+                }
+                RESULT_SUCCESS
+            }
+            Some(Object::Session(_)) => RESULT_SUCCESS,
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -881,6 +1049,12 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
 fn debug_text(memory: &impl UserMemory, address: u64, size: u64) -> Result<String, Error> {
     let bytes = read_user_bytes(memory, address, size.min(DEBUG_TEXT_LIMIT))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Writes `result` to W0, and the thread continues.
+fn reply(vcpu: &mut Vcpu<'_>, result: u32) -> Result<Control, Error> {
+    vcpu.set_reg(Reg::x(0), result.into())?;
+    Ok(Control::Continue)
 }
 
 /// Reads `size` bytes at the guest virtual address `address`, in pieces of

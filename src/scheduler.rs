@@ -136,6 +136,27 @@ impl Scheduler {
         id
     }
 
+    /// Removes a thread that exited or never started.
+    pub fn remove(&mut self, id: ThreadId) {
+        let thread = self.threads.remove(&id).expect("a thread of the process");
+        assert!(
+            matches!(thread.state, State::Created | State::Exited),
+            "{id:?} is {:?}",
+            thread.state
+        );
+    }
+
+    /// True if a started thread did not exit: it is runnable, running or
+    /// waiting.
+    pub fn has_live_threads(&self) -> bool {
+        self.threads.values().any(|thread| {
+            matches!(
+                thread.state,
+                State::Runnable | State::Running | State::Waiting
+            )
+        })
+    }
+
     /// The runnable thread of `core` with the highest priority, then the
     /// longest in the queue.
     fn best(&self, core: usize) -> Option<ThreadId> {
@@ -224,6 +245,24 @@ mod tests {
         scheduler.stop_running(0, State::Exited);
         assert_eq!(scheduler.state(ThreadId(1)), Some(State::Exited));
         assert_eq!(scheduler.take_next(0), None);
+    }
+
+    #[test]
+    fn a_removed_thread_is_gone() {
+        let mut scheduler = started(&[(1, 44, 0), (2, 44, 0)]);
+        scheduler.add(ThreadId(3), /* priority= */ 44, /* core= */ 0);
+        scheduler.take_next(0);
+        assert!(scheduler.has_live_threads());
+        scheduler.stop_running(0, State::Exited);
+        scheduler.remove(ThreadId(1));
+        assert_eq!(scheduler.state(ThreadId(1)), None);
+        assert!(scheduler.has_live_threads());
+        scheduler.take_next(0);
+        scheduler.stop_running(0, State::Exited);
+        // Thread 3 never started.
+        assert!(!scheduler.has_live_threads());
+        scheduler.remove(ThreadId(3));
+        assert_eq!(scheduler.state(ThreadId(3)), None);
     }
 
     #[test]

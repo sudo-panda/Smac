@@ -61,9 +61,18 @@ impl HandleTable {
         self.objects.get_mut(&handle)
     }
 
-    /// Removes `handle`. False if the table does not have it.
-    pub fn close(&mut self, handle: u32) -> bool {
-        self.objects.remove(&handle).is_some()
+    /// The thread of `handle`, if `handle` names a thread.
+    pub fn thread(&self, handle: u32) -> Option<ThreadId> {
+        match self.objects.get(&handle) {
+            Some(&Object::Thread(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Removes `handle`, and gives its object. `None` if the table does not
+    /// have it.
+    pub fn close(&mut self, handle: u32) -> Option<Object> {
+        self.objects.remove(&handle)
     }
 }
 
@@ -80,6 +89,9 @@ mod tests {
             Some(Object::Thread(ThreadId(1)))
         ));
         assert!(table.get_mut(0).is_none());
+        assert_eq!(table.thread(1), Some(ThreadId(1)));
+        let session = table.add(Object::Session(None)).unwrap();
+        assert_eq!(table.thread(session), None);
     }
 
     #[test]
@@ -95,8 +107,8 @@ mod tests {
     fn close_removes_a_handle_once() {
         let mut table = HandleTable::new(ThreadId(1));
         let handle = table.add(Object::Session(None)).unwrap();
-        assert!(table.close(handle));
-        assert!(!table.close(handle));
+        assert!(table.close(handle).is_some());
+        assert!(table.close(handle).is_none());
         assert!(table.get_mut(handle).is_none());
         // A closed handle is not given again.
         assert_eq!(table.add(Object::Session(None)), Some(handle + 1));
@@ -110,7 +122,7 @@ mod tests {
             table.add(Object::Session(None)).unwrap();
         }
         assert_eq!(table.add(Object::Session(None)), None);
-        assert!(table.close(2));
+        assert!(table.close(2).is_some());
         assert_eq!(table.add(Object::Session(None)), Some(1025));
     }
 }

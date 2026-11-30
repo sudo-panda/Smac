@@ -198,7 +198,7 @@ pub struct Run {
     pub result: Result<Registers, Error>,
     /// The texts from svcOutputDebugString.
     pub debug_output: Vec<String>,
-    /// True after svcExitProcess.
+    /// True after the process ended (`Kernel::exited`).
     pub exited: bool,
     /// The SVCs that the kernel received, oldest first.
     pub svc_history: Vec<SvcCall>,

@@ -550,6 +550,255 @@ guest_program!(
 
 guest_program!(loop_forever, "1:  b    1b");
 
+// svcCreateThread (0x8): X1 entry, X2 argument, X3 stack top, W4 priority,
+// W5 processor ID; W1 returns the handle. svcStartThread (0x9): W0 handle.
+// svcExitThread (0xa). The new thread runs on core 1. It writes its X0, its
+// TPIDRRO_EL0 and its stack pointer to the heap after a flag, sets the flag,
+// and exits after the main thread sets a second flag. The main thread
+// starts it twice, waits for the first flag and sets the second one.
+guest_program!(
+    create_and_start_a_thread,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12 // stack top: heap + 0x10000",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x20, x0",
+    "    mov  x21, x1",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "    mov  x22, x0",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "    mov  x23, x0",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    ldp  x24, x25, [x19, #8]",
+    "    ldr  x26, [x19, #24]",
+    "    mov  x9, #1",
+    "    str  x9, [x19, #32]",
+    "    svc  #0x07",
+    "2:  str  x0, [x0, #8]",
+    "    mrs  x9, tpidrro_el0",
+    "    str  x9, [x0, #16]",
+    "    mov  x9, sp",
+    "    str  x9, [x0, #24]",
+    "    mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    add  x10, x0, #32",
+    "3:  ldar x9, [x10]",
+    "    cbz  x9, 3b",
+    "    svc  #0x0a",
+    "    brk  #0",
+);
+
+// svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
+// default core -2; svcStartThread with a handle that is not in the table,
+// and with the main thread, which runs.
+guest_program!(
+    thread_errors,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, x19",
+    "    mov  w4, #0x40",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #6",
+    "    svc  #0x08",
+    "    mov  x21, x0",
+    "    adr  x1, 1f",
+    "    mov  w5, #-3",
+    "    svc  #0x08",
+    "    mov  x22, x0",
+    "    adr  x1, 1f",
+    "    mov  w5, #-2",
+    "    svc  #0x08",
+    "    mov  x23, x0",
+    "    mov  x24, x1",
+    "    mov  w0, #0x99",
+    "    svc  #0x09",
+    "    mov  x25, x0",
+    "    mov  w0, #1              // the main thread",
+    "    svc  #0x09",
+    "    mov  x26, x0",
+    "    svc  #0x07",
+    "1:  svc  #0x0a",
+);
+
+// Thread A writes into its thread-local region and exits. The main thread
+// closes its handle, then creates thread B, which reads the same place in
+// its region. Both threads run on core 0 with a lower priority than the
+// main thread, so each one runs while the main thread sleeps for 1 ms, and
+// ends before the main thread runs again.
+guest_program!(
+    reuse_a_thread_local_region,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x1",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16   // 1000000 ns: 1 ms",
+    "    svc  #0x0b",
+    "    mov  w0, w20",
+    "    svc  #0x16",
+    "    mov  x21, x0",
+    "    adr  x1, 3f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16",
+    "    svc  #0x0b",
+    "    ldp  x22, x23, [x19]",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    mov  x10, #0x55",
+    "    str  x10, [x9, #0x100]",
+    "    svc  #0x0a",
+    "3:  mrs  x9, tpidrro_el0",
+    "    ldr  x10, [x9, #0x100]",
+    "    stp  x9, x10, [x0]",
+    "    svc  #0x0a",
+);
+
+// The main thread creates a thread, does not start it, and exits with
+// svcExitThread.
+guest_program!(
+    exit_the_last_thread,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, x19",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x19, #7",
+    "    svc  #0x0a",
+    "    brk  #0",
+    "1:  svc  #0x0a",
+);
+
+// Thread A (core 0, priority 0x3f) exits while the main thread sleeps for
+// 1 ms. Then svcStartThread on A, and on the pseudo-handle of the current
+// thread.
+guest_program!(
+    start_an_exited_thread_and_the_current_thread,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x1",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x0b",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    mov  x21, x0",
+    "    mov  w0, #0x8000",
+    "    movk w0, #0xffff, lsl #16 // the current thread",
+    "    svc  #0x09",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+    "1:  svc  #0x0a",
+);
+
+// A thread created with processor ID -2 and priority 0x3f sets a flag. It
+// cannot run on core 0 while the main thread spins there, and it runs
+// while the main thread sleeps.
+guest_program!(
+    create_a_thread_on_the_default_core,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #-2",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    movz x9, #0x100, lsl #16 // 0x1000000 times: some ms",
+    "1:  subs x9, x9, #1",
+    "    b.ne 1b",
+    "    ldr  x20, [x19]",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x0b",
+    "    ldr  x21, [x19]",
+    "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    str  x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// svcCreateThread until it fails.
+guest_program!(
+    create_threads_until_an_error,
+    "    movz x19, #0x20, lsl #32",
+    "1:  adr  x1, 2f",
+    "    mov  x2, #0",
+    "    mov  x3, x19",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    cbz  w0, 1b",
+    "    svc  #0x07",
+    "2:  svc  #0x0a",
+);
+
+// Thread A is created and its handle closed, without a start. Thread B
+// (core 1) then writes its TPIDRRO_EL0 to the heap and sets a flag.
+guest_program!(
+    close_a_thread_that_did_not_start,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x16",
+    "    mov  x20, x0",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    ldr  x21, [x19, #8]",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    str  x9, [x0, #8]",
+    "    mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -1094,6 +1343,86 @@ mod needs_vm {
             Some(FaultStatus::Permission { level: 3 })
         );
         assert_eq!(address, HEAP_REGION.start);
+    }
+
+    /// A new thread starts with its argument, a new thread-local region
+    /// and its stack, and runs on its core while the main thread runs.
+    #[test]
+    fn a_thread_starts_on_another_core() {
+        let run = run_nro(&nro(super::create_and_start_a_thread())).unwrap();
+        let x = run.result.unwrap().x;
+        let heap = HEAP_REGION.start;
+        let second_tls = KERNEL_MAP_REGION.start + 2 * 0x200;
+        assert_eq!(x[20..24], [0, 2, 0, 0xfa01]);
+        assert_eq!(x[24..27], [heap, second_tls, heap + 0x10000]);
+    }
+
+    /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
+    /// 0xe001, InvalidCpuCore 0xe201, InvalidHandle 0xe401 and
+    /// InvalidState 0xfa01. Processor ID -2 is the default core.
+    #[test]
+    fn thread_svcs_check_their_arguments() {
+        let run = run_nro(&nro(super::thread_errors())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..27], [0xe001, 0xe201, 0xe201, 0, 2, 0xe401, 0xfa01]);
+    }
+
+    /// svcCloseHandle frees an exited thread and its thread-local region,
+    /// and the next thread gets the region zeroed.
+    #[test]
+    fn a_new_thread_gets_a_free_zeroed_thread_local_region() {
+        let run = run_nro(&nro(super::reuse_a_thread_local_region())).unwrap();
+        let x = run.result.unwrap().x;
+        let second_tls = KERNEL_MAP_REGION.start + 2 * 0x200;
+        assert_eq!(x[21..24], [0, second_tls, 0]);
+    }
+
+    /// The process ends when its last started thread exits. A thread
+    /// that did not start does not keep it alive (yuzu counts the started
+    /// threads).
+    #[test]
+    fn the_process_ends_with_its_last_started_thread() {
+        let run = run_nro(&nro(super::exit_the_last_thread())).unwrap();
+        assert!(run.exited);
+        assert_eq!(run.result.unwrap().x[19], 7);
+    }
+
+    /// svcStartThread gives ThreadTerminating (0x7601) for an exited
+    /// thread, and InvalidState (0xfa01) for the current thread, which
+    /// the pseudo-handle 0xffff8000 names.
+    #[test]
+    fn start_thread_on_an_exited_thread_and_on_the_current_thread() {
+        let program = super::start_an_exited_thread_and_the_current_thread();
+        let x = run_nro(&nro(program)).unwrap().result.unwrap().x;
+        assert_eq!(x[21..23], [0x7601, 0xfa01]);
+    }
+
+    /// Processor ID -2 is core 0, the core of the main thread.
+    #[test]
+    fn the_default_core_is_the_core_of_the_main_thread() {
+        let run = run_nro(&nro(super::create_a_thread_on_the_default_core())).unwrap();
+        assert_eq!(run.result.unwrap().x[20..22], [0, 1]);
+    }
+
+    /// The main thread has the first thread-local region after the
+    /// reserved one, and 254 more threads get the others.
+    #[test]
+    fn more_than_255_threads_are_unsupported() {
+        let run = run_nro(&nro(super::create_threads_until_an_error())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: more than 255 threads"
+        );
+    }
+
+    /// svcCloseHandle frees a thread that did not start, and the next
+    /// thread gets its thread-local region.
+    #[test]
+    fn closing_a_thread_that_did_not_start_frees_it() {
+        let run = run_nro(&nro(super::close_a_thread_that_did_not_start())).unwrap();
+        let x = run.result.unwrap().x;
+        let second_tls = KERNEL_MAP_REGION.start + 2 * 0x200;
+        assert_eq!(x[20..22], [0, second_tls]);
     }
 
     /// The cores stop a thread that runs past the time limit.
