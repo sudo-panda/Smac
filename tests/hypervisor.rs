@@ -10,6 +10,7 @@
 mod common;
 
 mod needs_vm {
+    use smac::context::ThreadContext;
     use smac::hv::{
         Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg,
         Vcpu, Vm, run_until_stop,
@@ -349,6 +350,34 @@ mod needs_vm {
             vcpu.simd_fp_reg(6).unwrap(),
             0x9999_0000_eeee_ffff_5555_6666_7777_8888
         );
+    }
+
+    /// Each field of a thread context goes to its own register: a saved
+    /// context is the loaded one.
+    #[test]
+    fn thread_context_save_gives_what_load_wrote() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        let mut context = ThreadContext::new(
+            /* entry= */ 0x1000_0000,
+            /* argument= */ 1,
+            /* stack_top= */ 0x2000_0000,
+            /* tls= */ 0x3000_0000,
+        );
+        for (n, x) in (0..).zip(context.x.iter_mut()) {
+            *x = 0x100 + n;
+        }
+        for (n, q) in (0..).zip(context.q.iter_mut()) {
+            *q = u128::MAX - n;
+        }
+        context.tpidr_el0 = 0x4000_0000;
+        // EL0t with the N flag; FPCR with FZ; FPSR with IOC.
+        context.pstate = 1 << 31;
+        context.fpcr = 1 << 24;
+        context.fpsr = 1;
+        context.load(&mut vcpu).unwrap();
+        assert_eq!(ThreadContext::save(&vcpu).unwrap(), context);
     }
 
     #[test]
