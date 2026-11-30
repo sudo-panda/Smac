@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::Read;
 use std::time::Duration;
 
 use crate::clock::{COUNTER_FREQUENCY, Clock};
@@ -56,6 +57,9 @@ pub const SVC_GET_INFO: u16 = 0x29;
 /// The pseudo-handle for the current process: CUR_PROCESS_HANDLE in libnx
 /// nx/include/switch/kernel/svc.h.
 pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
+
+/// The svcGetInfo info type RandomEntropy (Switchbrew SVC page).
+const INFO_TYPE_RANDOM_ENTROPY: u32 = 11;
 
 /// InvalidCombination (module 1, description 116): Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
@@ -252,6 +256,9 @@ pub struct Kernel<M> {
     trace: Trace,
     trace_sink: Box<dyn FnMut(&str)>,
     clock: Clock,
+    /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
+    /// the first request.
+    entropy: Option<[u64; 4]>,
 }
 
 impl<M: UserMemory> Kernel<M> {
@@ -266,6 +273,7 @@ impl<M: UserMemory> Kernel<M> {
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
             clock: Clock::new(),
+            entropy: None,
         }
     }
 
@@ -345,6 +353,9 @@ impl<M: UserMemory> Kernel<M> {
         let info_type = vcpu.reg(Reg::x(1))? as u32;
         let handle = vcpu.reg(Reg::x(2))? as u32;
         let sub_type = vcpu.reg(Reg::x(3))?;
+        if info_type == INFO_TYPE_RANDOM_ENTROPY {
+            return self.random_entropy(vcpu, handle, sub_type);
+        }
         let Some(info) = process_info(info_type) else {
             return Err(Error::Unimplemented(format!(
                 "svcGetInfo info type {info_type}"
@@ -490,6 +501,35 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    /// svcGetInfo RandomEntropy (11, Switchbrew SVC page): a handle of 0
+    /// and a sub-type from 0 to 3, with the checks of Ryujinx (Syscall.cs,
+    /// GetInfo). Horizon gives each process random entropy to seed its
+    /// random number generators, so the kernel reads 32 random bytes from
+    /// the host at the first request, and gives the same values after.
+    fn random_entropy(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        handle: u32,
+        sub_type: u64,
+    ) -> Result<Control, Error> {
+        let (result, value) = if handle != 0 {
+            (RESULT_INVALID_HANDLE, None)
+        } else if sub_type > 3 {
+            (RESULT_INVALID_COMBINATION, None)
+        } else {
+            let entropy = match self.entropy {
+                Some(entropy) => entropy,
+                None => *self.entropy.insert(host_random()?),
+            };
+            (RESULT_SUCCESS, Some(entropy[sub_type as usize]))
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        if let Some(value) = value {
+            vcpu.set_reg(Reg::x(1), value)?;
+        }
+        Ok(Control::Continue)
+    }
+
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
@@ -514,6 +554,17 @@ fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> 
             service.service_name()
         ))),
     }
+}
+
+/// Four random u64 values from the host's /dev/urandom.
+fn host_random() -> Result<[u64; 4], Error> {
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| Error::Unsupported(format!("cannot read /dev/urandom: {error}")))?;
+    Ok(std::array::from_fn(|i| {
+        u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
+    }))
 }
 
 /// The kernel as services see it.

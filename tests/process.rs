@@ -293,6 +293,35 @@ guest_program!(
     "1:  .asciz \"sm:\"",
 );
 
+// svcGetInfo RandomEntropy (11) with handle 0: sub-types 0 and 3, then
+// sub-type 0 again, then handle 1 and sub-type 4.
+guest_program!(
+    get_random_entropy,
+    "    mov  x1, #11",
+    "    mov  x2, #0",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x19, x1",
+    "    mov  x1, #11",
+    "    mov  x3, #3",
+    "    svc  #0x29",
+    "    mov  x20, x1",
+    "    mov  x1, #11",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #11",
+    "    mov  x2, #1",
+    "    svc  #0x29",
+    "    mov  x22, x0",
+    "    mov  x1, #11",
+    "    mov  x2, #0",
+    "    mov  x3, #4",
+    "    svc  #0x29",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
 guest_program!(
     get_unimplemented_info,
     "    mov  x1, #6              // TotalMemorySize",
@@ -767,6 +796,22 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_info_of_a_session())).unwrap();
         let registers = run.result.unwrap();
         assert_eq!(registers.x[19..21], [0xe401, 0xe401]);
+    }
+
+    /// The same entropy for each request; InvalidHandle for another handle
+    /// and InvalidCombination for sub-type 4 (Ryujinx).
+    #[test]
+    fn get_info_gives_random_entropy() {
+        let run = run_nro(&nro(super::get_random_entropy())).unwrap();
+        let registers = run.result.unwrap();
+        let [first, fourth, again, handle, sub_type] = registers.x[19..24] else {
+            unreachable!();
+        };
+        assert_eq!(first, again);
+        // Random values: 0 or two equal values are very unlikely.
+        assert_ne!(first, 0);
+        assert_ne!(first, fourth);
+        assert_eq!([handle, sub_type], [0xe401, 0xe801]);
     }
 
     #[test]
