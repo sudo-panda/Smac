@@ -118,6 +118,67 @@ guest_program!(
     "    svc  #0x06",
 );
 
+// svcSetMemoryPermission (0x02): X0 is the address, X1 the size, W2 the
+// permission (Perm_R = 1).
+guest_program!(
+    make_data_read_only,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    str  x19, [x19]          // the TLB now has the page as writable",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x20, x0             // the Result",
+    "    ldr  x21, [x19]          // EL0 can still read the page",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  x22, [sp, #8]       // the size of the read-only range",
+    "    ldr  w23, [sp, #0x18]    // its permission",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    write_after_read_only,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    str  x19, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    str  x19, [x19]          // a permission fault",
+);
+
+guest_program!(
+    set_permission_errors,
+    "    movz x9, #0x800, lsl #16 // CODE_START: the text",
+    "    mov  x0, x9",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x19, x0             // Code cannot change its permission",
+    "    movk x9, #0x3000         // NRO_DATA_VA",
+    "    mov  x0, x9",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #5",
+    "    svc  #0x02",
+    "    mov  x20, x0             // r-x is not allowed",
+    "    add  x0, x9, #1",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x21, x0             // unaligned address",
+    "    mov  x0, x9",
+    "    mov  x1, #0",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x22, x0             // zero size",
+    "    svc  #0x07",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -338,6 +399,39 @@ mod needs_vm {
                 len: 0x28
             }
         );
+    }
+
+    #[test]
+    fn set_memory_permission_makes_data_read_only() {
+        let run = run_nro(&nro(super::make_data_read_only())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, the data that EL0 wrote, then the memory info of
+        // the read-only page: one page with permission r-- (1).
+        assert_eq!(registers.x[20..24], [0, NRO_DATA_VA, 0x1000, 1]);
+    }
+
+    /// The first write puts the page in the TLB as writable. The second
+    /// write faults, so the TLB entry is gone.
+    #[test]
+    fn el0_cannot_write_after_set_memory_permission() {
+        let (entry, syndrome, address) =
+            exception(run_nro(&nro(super::write_after_read_only())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!(address, NRO_DATA_VA);
+    }
+
+    #[test]
+    fn set_memory_permission_gives_the_switchbrew_error_results() {
+        let run = run_nro(&nro(super::set_permission_errors())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidCurrentMemory, InvalidNewMemoryPermission,
+        // InvalidAddress and InvalidSize, from the Switchbrew SVC page.
+        assert_eq!(registers.x[19..23], [0xd401, 0xd801, 0xcc01, 0xca01]);
     }
 
     #[test]

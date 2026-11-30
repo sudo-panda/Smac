@@ -13,6 +13,20 @@ use std::collections::BTreeMap;
 use crate::layout::Region;
 use crate::mmu::{Access, GRANULE};
 
+/// Horizon kernel Result codes that the memory SVCs give, from the
+/// Switchbrew SVC page.
+pub const RESULT_INVALID_SIZE: u32 = 0xca01;
+pub const RESULT_INVALID_ADDRESS: u32 = 0xcc01;
+pub const RESULT_INVALID_CURRENT_MEMORY: u32 = 0xd401;
+pub const RESULT_INVALID_NEW_MEMORY_PERMISSION: u32 = 0xd801;
+
+/// MemoryAttribute bits.
+pub const ATTRIBUTE_LOCKED: u32 = 1 << 0;
+pub const ATTRIBUTE_UNCACHED: u32 = 1 << 3;
+
+/// MemoryState bit 8: svcSetMemoryPermission can change the permission.
+const FLAG_CAN_REPROTECT: u32 = 1 << 8;
+
 /// A memory state: the memory type in bits [7:0], and flags that tell
 /// what the kernel allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +71,18 @@ impl Permission {
             | Access::ReadWrite
             | Access::ReadExecute
             | Access::ReadWriteExecute => Permission::NONE,
+        }
+    }
+
+    /// The page access that gives EL0 this permission, or `None` if no
+    /// access does. EL0 has no access to an EL1-only page.
+    pub fn user_access(self) -> Option<Access> {
+        match self {
+            Permission::NONE => Some(Access::ReadOnly),
+            Permission::READ => Some(Access::UserReadOnly),
+            Permission::READ_WRITE => Some(Access::UserReadWrite),
+            Permission::READ_EXECUTE => Some(Access::UserReadExecute),
+            _ => None,
         }
     }
 }
@@ -176,6 +202,65 @@ impl MemoryMap {
             info.size += previous.size;
         }
         Some(info)
+    }
+
+    /// svcSetMemoryPermission: gives `size` bytes at `address` the
+    /// permission `permission`, or gives the Result code of the error.
+    /// The checks and their Result codes are those of the Switchbrew SVC
+    /// page, in its order.
+    pub fn set_permission(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<(), u32> {
+        if !address.is_multiple_of(GRANULE) {
+            return Err(RESULT_INVALID_ADDRESS);
+        }
+        if !size.is_multiple_of(GRANULE) || size == 0 {
+            return Err(RESULT_INVALID_SIZE);
+        }
+        let end = address
+            .checked_add(size)
+            .filter(|&end| address >= self.address_space.start && end <= self.address_space.end())
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        if ![Permission::NONE, Permission::READ, Permission::READ_WRITE].contains(&permission) {
+            return Err(RESULT_INVALID_NEW_MEMORY_PERMISSION);
+        }
+        let allowed = self
+            .ranges()
+            .iter()
+            .filter(|range| range.address < end && address < range.address + range.size)
+            .all(|range| {
+                range.state.0 & FLAG_CAN_REPROTECT != 0
+                    && range.attribute & (ATTRIBUTE_LOCKED | ATTRIBUTE_UNCACHED) == 0
+            });
+        if !allowed {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.split_at(address);
+        self.split_at(end);
+        for (_, block) in self.blocks.range_mut(address..end) {
+            block.permission = permission;
+        }
+        Ok(())
+    }
+
+    /// Splits the block that holds `address` in two at `address`, if
+    /// `address` is inside it.
+    fn split_at(&mut self, address: u64) {
+        let Some((&start, block)) = self.blocks.range_mut(..address).next_back() else {
+            return;
+        };
+        if start + block.size <= address {
+            return;
+        }
+        let second = Block {
+            size: start + block.size - address,
+            ..*block
+        };
+        block.size = address - start;
+        self.blocks.insert(address, second);
     }
 
     /// The blocks and the free gaps between them, in address order, from
@@ -329,6 +414,73 @@ mod tests {
         );
         assert_eq!(Permission::of_access(Access::UserReadWrite), Permission(3));
         assert_eq!(Permission::of_access(Access::UserReadOnly), Permission(1));
+    }
+
+    #[test]
+    fn set_permission_changes_part_of_a_block() {
+        let mut map = map();
+        map.set_permission(0x1000_4000, 0x1000, Permission::READ)
+            .unwrap();
+        let ranges: Vec<_> = [0x1000_3000, 0x1000_4000, 0x1000_5000]
+            .into_iter()
+            .map(|address| {
+                let info = map.query(address).unwrap();
+                (info.address, info.size, info.permission)
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0x1000_3000, 0x1000, Permission::READ_WRITE),
+                (0x1000_4000, 0x1000, Permission::READ),
+                (0x1000_5000, 0x1000, Permission::READ_WRITE),
+            ]
+        );
+        // Back to read and write: the three parts look the same again.
+        map.set_permission(0x1000_4000, 0x1000, Permission::READ_WRITE)
+            .unwrap();
+        let info = map.query(0x1000_4000).unwrap();
+        assert_eq!((info.address, info.size), (0x1000_3000, 0x3000));
+    }
+
+    #[test]
+    fn set_permission_errors_have_the_switchbrew_result_codes() {
+        let mut map = map();
+        let rw = Permission::READ_WRITE;
+        // Unaligned address, then unaligned and zero size.
+        assert_eq!(map.set_permission(0x1000_3001, 0x1000, rw), Err(0xcc01));
+        assert_eq!(map.set_permission(0x1000_3000, 0x800, rw), Err(0xca01));
+        assert_eq!(map.set_permission(0x1000_3000, 0, rw), Err(0xca01));
+        // Outside the address space, and a range that wraps.
+        assert_eq!(map.set_permission(0x0fff_f000, 0x2000, rw), Err(0xd401));
+        assert_eq!(
+            map.set_permission(0x1000_3000, u64::MAX - 0xfff, rw),
+            Err(0xd401)
+        );
+        // Execute and write-only are not allowed.
+        assert_eq!(
+            map.set_permission(0x1000_3000, 0x1000, Permission(5)),
+            Err(0xd801)
+        );
+        assert_eq!(
+            map.set_permission(0x1000_3000, 0x1000, Permission(2)),
+            Err(0xd801)
+        );
+        // Code has no FlagCanReprotect, and free memory has no flags.
+        assert_eq!(map.set_permission(0x1000_0000, 0x1000, rw), Err(0xd401));
+        assert_eq!(map.set_permission(0x1000_5000, 0x2000, rw), Err(0xd401));
+        // Nothing changed.
+        let info = map.query(0x1000_3000).unwrap();
+        assert_eq!((info.size, info.permission), (0x3000, rw));
+    }
+
+    #[test]
+    fn user_access_gives_the_page_access_of_a_permission() {
+        assert_eq!(Permission::NONE.user_access(), Some(Access::ReadOnly));
+        assert_eq!(Permission::READ.user_access(), Some(Access::UserReadOnly));
+        assert_eq!(Permission(3).user_access(), Some(Access::UserReadWrite));
+        assert_eq!(Permission(5).user_access(), Some(Access::UserReadExecute));
+        assert_eq!(Permission(7).user_access(), None);
     }
 
     #[test]

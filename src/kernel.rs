@@ -12,10 +12,15 @@ use std::collections::VecDeque;
 
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
 use crate::loader::SVC_RETURN_TO_LOADER;
-use crate::memory_map::MemoryInfo;
+use crate::memory_map::{MemoryInfo, Permission};
+use crate::process::TLB_FLUSH_RETURN;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcSetMemoryPermission (`svc 0x2` in libnx svc.s). X0 is the address,
+/// X1 the size and W2 the new permission. W0 returns a Result code.
+pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
@@ -32,7 +37,7 @@ const PAGE_INFO: u64 = 0;
 pub const SVC_OUTPUT_DEBUG_STRING: u16 = 0x27;
 
 /// The Horizon Result code for success.
-const RESULT_SUCCESS: u64 = 0;
+pub const RESULT_SUCCESS: u32 = 0;
 
 /// The kernel reads guest buffers in pieces of this size, so that the size
 /// that the guest gives cannot make the host allocate more memory than the
@@ -71,6 +76,10 @@ pub trait UserMemory {
     /// The memory info for `va` in the memory map of the process, or
     /// `None` if `va` is outside the address space.
     fn query(&self, va: u64) -> Option<MemoryInfo>;
+
+    /// svcSetMemoryPermission for `size` bytes at `va`: changes the
+    /// memory map and the page tables, and gives the Result code.
+    fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -84,6 +93,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn query(&self, va: u64) -> Option<MemoryInfo> {
         (**self).query(va)
+    }
+
+    fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
+        (**self).set_permission(va, size, permission)
     }
 }
 
@@ -132,6 +145,19 @@ impl<M: UserMemory> Kernel<M> {
         self.exited
     }
 
+    fn set_memory_permission(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let permission = Permission(vcpu.reg(Reg::x(2))? as u32);
+        let result = self.memory.set_permission(address, size, permission)?;
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     fn query_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let info_address = vcpu.reg(Reg::x(0))?;
         let address = vcpu.reg(Reg::x(2))?;
@@ -141,7 +167,7 @@ impl<M: UserMemory> Kernel<M> {
             ))
         })?;
         self.memory.write(info_address, &info.bytes())?;
-        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         vcpu.set_reg(Reg::x(1), PAGE_INFO)?;
         Ok(Control::Continue)
     }
@@ -151,7 +177,7 @@ impl<M: UserMemory> Kernel<M> {
         let size = vcpu.reg(Reg::x(1))?;
         let text = debug_text(&self.memory, address, size)?;
         self.record_debug_text(text);
-        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         Ok(Control::Continue)
     }
 }
@@ -216,6 +242,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
                     result => Err(Error::ProgramFailed { result }),
                 }
             }
+            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
@@ -276,6 +303,10 @@ mod tests {
 
         fn query(&self, _va: u64) -> Option<MemoryInfo> {
             None
+        }
+
+        fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
         }
     }
 

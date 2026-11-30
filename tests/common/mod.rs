@@ -200,12 +200,13 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
         ram,
         _vectors,
         tables,
-        _table_memory,
+        table_memory,
         mut vcpu,
     } = boot(&vm, program, Mode::El0)?;
     // The harness memory has no memory states, so the map is empty.
     let map = MemoryMap::new(ADDRESS_SPACE);
-    let mut kernel = Kernel::new(ProcessMemory::new(tables.unwrap(), vec![ram], map));
+    let memory = ProcessMemory::new(tables.unwrap(), table_memory.unwrap(), vec![ram], map);
+    let mut kernel = Kernel::new(memory);
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
@@ -315,7 +316,7 @@ struct Guest<'vm> {
     ram: GuestMemory<'vm>,
     _vectors: GuestMemory<'vm>,
     tables: Option<PageTables>,
-    _table_memory: Option<GuestMemory<'vm>>,
+    table_memory: Option<GuestMemory<'vm>>,
     vcpu: Vcpu<'vm>,
 }
 
@@ -361,7 +362,7 @@ fn boot<'vm>(vm: &'vm Vm, program: &[u8], mode: Mode) -> Result<Guest<'vm>, Erro
         ram: memory,
         _vectors: vector_memory,
         tables,
-        _table_memory: table_memory,
+        table_memory,
         vcpu,
     })
 }
