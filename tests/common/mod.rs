@@ -206,7 +206,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
-        debug_output: kernel.debug_output().to_vec(),
+        debug_output: kernel.debug_output().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
     })
@@ -282,7 +282,7 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
-        debug_output: kernel.debug_output().to_vec(),
+        debug_output: kernel.debug_output().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
     })
