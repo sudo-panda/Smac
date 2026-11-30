@@ -27,6 +27,14 @@ jobs:
             --depth 1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout --quiet FETCH_HEAD
 
+      # The pre-commit hook compares the index with HEAD. On an orphan branch
+      # HEAD has no commit, so the hook checks every file in the tree.
+      - name: Clean rule
+        run: |
+          git checkout --quiet --orphan clean-rule-check
+          .githooks/pre-commit
+          git checkout --quiet --detach "$GITHUB_SHA"
+
       - name: Install the Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
 
