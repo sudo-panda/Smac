@@ -97,7 +97,7 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
         field(header0, 20, 4),
         field(header0, 24, 4),
         field(header0, 28, 4),
-        field(header1, 10, 4),
+        receive_list_count(field(header1, 10, 4)),
     ];
     let raw_words = field(header1, 0, 10);
     let has_special = header1 >> 31 != 0;
@@ -118,11 +118,9 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
             offset += 8;
             request.pid = Some(pid);
         }
+        // At most 15 copy and 15 move handles: the handles end before 0x100.
         let copies = field(special, 1, 4);
         let moves = field(special, 5, 4);
-        if offset + 4 * (copies + moves) > MESSAGE_SIZE {
-            return Err(MessageError::TooLong);
-        }
         for _ in 0..copies {
             request.copy_handles.push(word(offset));
             offset += 4;
@@ -149,6 +147,18 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
             Ok(request)
         }
         other => Err(MessageError::UnsupportedType(other)),
+    }
+}
+
+/// The number of receive list (C) descriptors for the ReceiveListCount
+/// field of Header1, from the Switchbrew HIPC page: 0 disables the list, 1
+/// is a buffer in the message after the raw data, 2 is one descriptor, and
+/// a larger value N is N - 2 descriptors.
+fn receive_list_count(field: usize) -> usize {
+    match field {
+        0 | 1 => 0,
+        2 => 1,
+        n => n - 2,
     }
 }
 
@@ -291,11 +301,11 @@ mod tests {
     #[test]
     fn counts_the_buffer_descriptors() {
         let mut message = request(5, false, &[], &[]);
-        // One X, two A, one B and one C descriptor. The raw data moves
-        // after the descriptors.
+        // One X, two A and one B descriptor, and receive list mode 3: one C
+        // descriptor. The raw data moves after the X, A and B descriptors.
         let header0 = 4 | 1 << 16 | 2 << 20 | 1 << 24;
         let raw_words = 8;
-        let header1 = raw_words | 1 << 10;
+        let header1 = raw_words | 3 << 10;
         message.fill(0);
         message[0..4].copy_from_slice(&(header0 as u32).to_le_bytes());
         message[4..8].copy_from_slice(&(header1 as u32).to_le_bytes());
@@ -306,6 +316,98 @@ mod tests {
         let request = parse_request(&message, 0x51).unwrap();
         assert_eq!(request.buffers, [1, 2, 1, 0, 1]);
         assert_eq!(request.command, 5);
+    }
+
+    /// Writes HeaderData, a special header with `copies` copy handles
+    /// (0x100 + i) and `moves` move handles (0x200 + i), and a CMIF header
+    /// with command 9 after `descriptors` bytes of descriptors.
+    fn message_with(
+        header0: u32,
+        copies: u32,
+        moves: u32,
+        descriptors: usize,
+    ) -> [u8; MESSAGE_SIZE] {
+        let mut message = [0; MESSAGE_SIZE];
+        let mut put = |offset: usize, value: u32| {
+            message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let has_special = copies + moves != 0;
+        let mut offset = 8;
+        if has_special {
+            put(offset, copies << 1 | moves << 5);
+            offset += 4;
+            for i in 0..copies {
+                put(offset, 0x100 + i);
+                offset += 4;
+            }
+            for i in 0..moves {
+                put(offset, 0x200 + i);
+                offset += 4;
+            }
+        }
+        offset += descriptors;
+        let cmif = offset.next_multiple_of(16);
+        let raw_words = ((cmif + 16 - offset) / 4) as u32;
+        put(0, header0);
+        put(4, raw_words | u32::from(has_special) << 31);
+        put(cmif, u32::from_le_bytes(*b"SFCI"));
+        put(cmif + 8, 9);
+        message
+    }
+
+    #[test]
+    fn parses_copy_handles_before_move_handles() {
+        let request = parse_request(&message_with(4, 9, 2, 0), 0x51).unwrap();
+        let copies: Vec<u32> = (0x100..0x109).collect();
+        assert_eq!(request.copy_handles, copies);
+        assert_eq!(request.move_handles, [0x200, 0x201]);
+        assert_eq!(request.command, 9);
+    }
+
+    #[test]
+    fn a_pointer_descriptor_has_8_bytes_and_an_exchange_descriptor_12() {
+        // One X descriptor: the raw data starts at 16.
+        let request = parse_request(&message_with(4 | 1 << 16, 0, 0, 8), 0x51).unwrap();
+        assert_eq!((request.buffers, request.command), ([1, 0, 0, 0, 0], 9));
+        // One W descriptor: the raw data starts at 20, the CMIF header at 32.
+        let request = parse_request(&message_with(4 | 1 << 28, 0, 0, 12), 0x51).unwrap();
+        assert_eq!((request.buffers, request.command), ([0, 0, 0, 1, 0], 9));
+    }
+
+    #[test]
+    fn receive_list_count_follows_the_switchbrew_rule() {
+        let counts: Vec<usize> = [0, 1, 2, 3, 15]
+            .into_iter()
+            .map(receive_list_count)
+            .collect();
+        assert_eq!(counts, [0, 0, 1, 1, 13]);
+    }
+
+    #[test]
+    fn a_message_can_end_at_0x100() {
+        let mut message = request(1, false, &[], &[]);
+        // 0x3e raw words from offset 8: the message ends at 0x100.
+        message[4..6].copy_from_slice(&0x3e_u16.to_le_bytes());
+        assert!(parse_request(&message, 0).is_ok());
+        message[4..6].copy_from_slice(&0x3f_u16.to_le_bytes());
+        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+    }
+
+    #[test]
+    fn reply_has_copy_handles_before_move_handles() {
+        let reply = Reply {
+            result: 0,
+            data: vec![],
+            copy_handles: vec![0x11, 0x12],
+            move_handles: vec![0x21],
+        };
+        let message = reply_message(&reply).unwrap();
+        let word =
+            |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
+        // Two copy handles (bits 1-4) and one move handle (bits 5-8).
+        assert_eq!(word(8), 2 << 1 | 1 << 5);
+        assert_eq!([word(12), word(16), word(20)], [0x11, 0x12, 0x21]);
+        assert_eq!(&message[32..36], b"SFCO");
     }
 
     #[test]
