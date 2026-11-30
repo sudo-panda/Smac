@@ -52,6 +52,18 @@ pub const HV_REG_X0: hv_reg_t = 0;
 pub const HV_REG_PC: hv_reg_t = 31;
 pub const HV_REG_CPSR: hv_reg_t = 34;
 
+/// `hv_sys_reg_t`. Each value is the MRS and MSR encoding of the register.
+pub type hv_sys_reg_t = u16;
+
+pub const HV_SYS_REG_SCTLR_EL1: hv_sys_reg_t = 0xc080;
+pub const HV_SYS_REG_TTBR0_EL1: hv_sys_reg_t = 0xc100;
+pub const HV_SYS_REG_TCR_EL1: hv_sys_reg_t = 0xc102;
+pub const HV_SYS_REG_ELR_EL1: hv_sys_reg_t = 0xc201;
+pub const HV_SYS_REG_ESR_EL1: hv_sys_reg_t = 0xc290;
+pub const HV_SYS_REG_FAR_EL1: hv_sys_reg_t = 0xc300;
+pub const HV_SYS_REG_MAIR_EL1: hv_sys_reg_t = 0xc510;
+pub const HV_SYS_REG_VBAR_EL1: hv_sys_reg_t = 0xc600;
+
 /// `hv_exit_reason_t`.
 pub type hv_exit_reason_t = u32;
 
@@ -121,6 +133,8 @@ unsafe extern "C" {
     pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
     pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: *mut u64) -> hv_return_t;
     pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: u64) -> hv_return_t;
+    pub fn hv_vcpu_get_sys_reg(vcpu: hv_vcpu_t, reg: hv_sys_reg_t, value: *mut u64) -> hv_return_t;
+    pub fn hv_vcpu_set_sys_reg(vcpu: hv_vcpu_t, reg: hv_sys_reg_t, value: u64) -> hv_return_t;
 }
 
 // libSystem exports this function, so it needs no #[link].

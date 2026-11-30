@@ -39,6 +39,39 @@ impl fmt::Debug for Reg {
     }
 }
 
+/// A system register of a vCPU that `Vcpu::sys_reg` and
+/// `Vcpu::set_sys_reg` can access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SysReg(sys::hv_sys_reg_t);
+
+impl SysReg {
+    pub const SCTLR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SCTLR_EL1);
+    pub const TTBR0_EL1: SysReg = SysReg(sys::HV_SYS_REG_TTBR0_EL1);
+    pub const TCR_EL1: SysReg = SysReg(sys::HV_SYS_REG_TCR_EL1);
+    pub const ELR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ELR_EL1);
+    pub const ESR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ESR_EL1);
+    pub const FAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_FAR_EL1);
+    pub const MAIR_EL1: SysReg = SysReg(sys::HV_SYS_REG_MAIR_EL1);
+    pub const VBAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_VBAR_EL1);
+}
+
+impl fmt::Debug for SysReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0 {
+            sys::HV_SYS_REG_SCTLR_EL1 => "SCTLR_EL1",
+            sys::HV_SYS_REG_TTBR0_EL1 => "TTBR0_EL1",
+            sys::HV_SYS_REG_TCR_EL1 => "TCR_EL1",
+            sys::HV_SYS_REG_ELR_EL1 => "ELR_EL1",
+            sys::HV_SYS_REG_ESR_EL1 => "ESR_EL1",
+            sys::HV_SYS_REG_FAR_EL1 => "FAR_EL1",
+            sys::HV_SYS_REG_MAIR_EL1 => "MAIR_EL1",
+            sys::HV_SYS_REG_VBAR_EL1 => "VBAR_EL1",
+            other => return write!(f, "SysReg({other:#06x})"),
+        };
+        f.write_str(name)
+    }
+}
+
 /// The reason why `Vcpu::run` returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -136,6 +169,23 @@ impl<'vm> Vcpu<'vm> {
         check("hv_vcpu_set_reg", code)
     }
 
+    /// Reads a system register.
+    pub fn sys_reg(&self, reg: SysReg) -> Result<u64, Error> {
+        let mut value = 0;
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        // `value` is valid for writes.
+        let code = unsafe { sys::hv_vcpu_get_sys_reg(self.id, reg.0, &mut value) };
+        check("hv_vcpu_get_sys_reg", code)?;
+        Ok(value)
+    }
+
+    /// Writes a system register.
+    pub fn set_sys_reg(&mut self, reg: SysReg, value: u64) -> Result<(), Error> {
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        let code = unsafe { sys::hv_vcpu_set_sys_reg(self.id, reg.0, value) };
+        check("hv_vcpu_set_sys_reg", code)
+    }
+
     /// Runs the guest until the next exit to the host.
     pub fn run(&mut self) -> Result<Exit, Error> {
         // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
@@ -198,6 +248,13 @@ mod tests {
         assert_eq!(format!("{:?}", Reg::x(30)), "X30");
         assert_eq!(format!("{:?}", Reg::PC), "PC");
         assert_eq!(format!("{:?}", Reg::CPSR), "CPSR");
+    }
+
+    #[test]
+    fn system_register_names() {
+        assert_eq!(format!("{:?}", SysReg::SCTLR_EL1), "SCTLR_EL1");
+        assert_eq!(format!("{:?}", SysReg::VBAR_EL1), "VBAR_EL1");
+        assert_eq!(format!("{:?}", SysReg(0xc684)), "SysReg(0xc684)");
     }
 
     #[test]
