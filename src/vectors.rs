@@ -6,10 +6,11 @@
 //!
 //! The table has 16 entries, 0x80 bytes apart, and VBAR_EL1 holds its
 //! address. VBAR_EL1 bits [10:0] are RES0, so the table is 2 KiB aligned.
-//! Entry `n` runs `hvc #(HVC_BASE + n)` and then branches back to the hvc.
-//! `hv::run_until_stop` sees the hvc and reports the exception from
-//! ESR_EL1, FAR_EL1 and ELR_EL1. If something runs the vCPU again, the
-//! entry gives the same exit again.
+//! Entry `n` runs `hvc #(HVC_BASE + n)`. `hv::run_until_stop` sees the hvc
+//! and reads ESR_EL1, FAR_EL1 and ELR_EL1. The entry for a synchronous
+//! exception from EL0 in AArch64 then runs `eret`: after the host handles
+//! an SVC, the vCPU runs again and returns to EL0. The other entries branch
+//! back to the hvc, so a vCPU that runs again gives the same exit again.
 //!
 //! Source: Arm Architecture Reference Manual for A-profile (DDI 0487 M.d),
 //! D1.4.1.6 Exception vectors (rule RYXCL) for the vector offsets, and C6.2
@@ -28,8 +29,15 @@ pub const ENTRY_SIZE: u64 = 0x80;
 /// The size of the table in bytes.
 pub const TABLE_SIZE: usize = 0x800;
 
+/// The entry for a synchronous exception from EL0 in AArch64 (offset
+/// 0x400).
+pub const LOWER_EL_AARCH64_SYNCHRONOUS: u16 = 8;
+
 /// `b . - 4`: B with imm26 = -1.
 const BRANCH_TO_PREVIOUS: u32 = 0x17ff_ffff;
+
+/// `eret`.
+const ERET: u32 = 0xd69f_03e0;
 
 /// `hvc #immediate`: 0xd400_0002 with imm16 in bits [20:5].
 fn hvc(immediate: u16) -> u32 {
@@ -41,8 +49,13 @@ pub fn table() -> [u8; TABLE_SIZE] {
     let mut table = [0; TABLE_SIZE];
     for entry in 0..ENTRY_COUNT {
         let offset = usize::from(entry) * ENTRY_SIZE as usize;
+        let next = if entry == LOWER_EL_AARCH64_SYNCHRONOUS {
+            ERET
+        } else {
+            BRANCH_TO_PREVIOUS
+        };
         table[offset..offset + 4].copy_from_slice(&hvc(HVC_BASE + entry).to_le_bytes());
-        table[offset + 4..offset + 8].copy_from_slice(&BRANCH_TO_PREVIOUS.to_le_bytes());
+        table[offset + 4..offset + 8].copy_from_slice(&next.to_le_bytes());
     }
     table
 }
@@ -83,7 +96,8 @@ mod tests {
             .chunks(4)
             .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
             .collect();
-        // From clang -c and otool -tv: hvc #0xff00 to #0xff0f, and b . - 4.
+        // From clang -c and otool -tv: hvc #0xff00 to #0xff0f, b . - 4 and
+        // eret.
         let hvcs = [
             0xd41f_e002,
             0xd41f_e022,
@@ -105,7 +119,8 @@ mod tests {
         for (entry, hvc) in hvcs.into_iter().enumerate() {
             let entry_words = &words[entry * 32..(entry + 1) * 32];
             assert_eq!(entry_words[0], hvc, "entry {entry}");
-            assert_eq!(entry_words[1], 0x17ff_ffff, "entry {entry}");
+            let next = if entry == 8 { 0xd69f_03e0 } else { 0x17ff_ffff };
+            assert_eq!(entry_words[1], next, "entry {entry}");
             assert!(entry_words[2..].iter().all(|&word| word == 0));
         }
     }

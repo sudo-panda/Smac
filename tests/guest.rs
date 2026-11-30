@@ -172,6 +172,21 @@ guest_program!(
 
 guest_program!(el0_breakpoint, "brk #5");
 
+guest_program!(el0_unknown_svc, "svc #0x29");
+
+guest_program!(el0_wide_svc, "svc #0x1234");
+
+// An SVC at EL1 goes to the vector for the current EL, not to the handler.
+guest_program!(el1_svc, "svc #0x27", "hvc #0");
+
+guest_program!(
+    el0_svcs,
+    "    movz x0, #1",
+    "    svc  #1        // the host multiplies x0 by 10",
+    "    add  x0, x0, #1",
+    "    svc  #2        // the host stops",
+);
+
 guest_program!(
     el0_store_to_el1_page,
     "    movz x1, #0x4002, lsl #16  // the vector table page",
@@ -264,10 +279,10 @@ mod needs_vm {
     };
     use super::{
         add_through_host, adrp_and_adr, breakpoint, counting_loop, el0_breakpoint,
-        el0_store_to_el1_page, el1_registers, load_from_unmapped_ipa, mmu_jump_to_data,
-        mmu_load_from_unmapped_va, mmu_reads_and_writes, mmu_store_to_code,
-        mmu_store_to_remapped_va, mmu_store_without_memory, store_to_unmapped_ipa, sum_of_table,
-        unaligned_load, wait_10_seconds,
+        el0_store_to_el1_page, el0_svcs, el0_unknown_svc, el0_wide_svc, el1_registers, el1_svc,
+        load_from_unmapped_ipa, mmu_jump_to_data, mmu_load_from_unmapped_va, mmu_reads_and_writes,
+        mmu_store_to_code, mmu_store_to_remapped_va, mmu_store_without_memory,
+        store_to_unmapped_ipa, sum_of_table, unaligned_load, wait_10_seconds,
     };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
@@ -588,5 +603,62 @@ mod needs_vm {
         );
         assert!(syndrome.is_write());
         assert_eq!((address, pc), (VECTORS_IPA, CODE_VA + 4));
+    }
+
+    /// Multiplies X0 by 10 at `svc #1` and stops at `svc #2`.
+    #[derive(Default)]
+    struct SvcRecorder {
+        numbers: Vec<u16>,
+    }
+
+    impl HostCallHandler for SvcRecorder {
+        fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            Err(Error::UnimplementedHostCall { immediate })
+        }
+
+        fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+            assert!(self.numbers.len() < 2, "more than 2 SVCs");
+            self.numbers.push(number);
+            match number {
+                1 => {
+                    let x0 = vcpu.reg(Reg::x(0))?;
+                    vcpu.set_reg(Reg::x(0), x0 * 10)?;
+                    Ok(Control::Continue)
+                }
+                2 => Ok(Control::Stop),
+                _ => Err(Error::UnimplementedSvc { number }),
+            }
+        }
+    }
+
+    #[test]
+    fn svc_from_el0_goes_to_the_handler_and_returns() {
+        let mut recorder = SvcRecorder::default();
+        let registers = run_el0_guest(el0_svcs(), &mut recorder).unwrap();
+        assert_eq!(recorder.numbers, [1, 2]);
+        // 1 * 10 from the host, then + 1 at EL0 after the return.
+        assert_eq!(registers.x[0], 11);
+    }
+
+    #[test]
+    fn unknown_svc_is_an_error_with_its_number() {
+        let error = run_el0_guest(el0_unknown_svc(), &mut NoHostCalls).unwrap_err();
+        assert_eq!(error, Error::UnimplementedSvc { number: 0x29 });
+        assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+    }
+
+    #[test]
+    fn svc_number_has_all_16_bits() {
+        let error = run_el0_guest(el0_wide_svc(), &mut NoHostCalls).unwrap_err();
+        assert_eq!(error, Error::UnimplementedSvc { number: 0x1234 });
+    }
+
+    #[test]
+    fn svc_at_el1_is_a_guest_exception() {
+        let (entry, syndrome, _, pc) = guest_exception_with_mmu(el1_svc());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        assert_eq!(syndrome.svc_immediate(), Some(0x27));
+        // ELR_EL1 points after the svc.
+        assert_eq!(pc, CODE_VA + 4);
     }
 }

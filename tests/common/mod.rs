@@ -96,7 +96,8 @@ impl HostCallHandler for NoHostCalls {
     }
 }
 
-/// Stops at `hvc #0` and gives every other host call to the inner handler.
+/// Stops at `hvc #0` and gives every other host call and every supervisor
+/// call to the inner handler.
 struct StopAtHvc0<'h, H>(&'h mut H);
 
 impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
@@ -105,6 +106,10 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
             0 => Ok(Control::Stop),
             _ => self.0.host_call(vcpu, immediate),
         }
+    }
+
+    fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+        self.0.supervisor_call(vcpu, number)
     }
 }
 
