@@ -15,7 +15,7 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
-use smac::kernel::{Kernel, UserMemory};
+use smac::kernel::{Kernel, SvcCall, UserMemory};
 use smac::mmu::{self, Access, PageTables};
 use smac::{boot, vectors};
 
@@ -179,6 +179,8 @@ pub struct Process {
     pub debug_output: Vec<String>,
     /// True after svcExitProcess.
     pub exited: bool,
+    /// The SVCs that the kernel received, oldest first.
+    pub svc_history: Vec<SvcCall>,
 }
 
 /// Like `run_el0_guest`, with the HLE kernel (`smac::kernel`) as the
@@ -197,6 +199,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Process, Error> {
         result,
         debug_output: kernel.debug_output().to_vec(),
         exited: kernel.exited(),
+        svc_history: kernel.svc_history().iter().copied().collect(),
     })
 }
 

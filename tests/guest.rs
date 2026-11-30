@@ -176,6 +176,19 @@ guest_program!(el0_unknown_svc, "svc #0x29");
 
 guest_program!(el0_wide_svc, "svc #0x1234");
 
+guest_program!(
+    el0_svc_arguments,
+    "    movz x0, #0x10",
+    "    movz x1, #0x11",
+    "    movz x2, #0x12",
+    "    movz x3, #0x13",
+    "    movz x4, #0x14",
+    "    movz x5, #0x15",
+    "    movz x6, #0x16",
+    "    movz x7, #0x17",
+    "    svc  #0x29",
+);
+
 // An SVC at EL1 goes to the vector for the current EL, not to the handler.
 guest_program!(el1_svc, "svc #0x27", "hvc #0");
 
@@ -357,6 +370,7 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 
 mod needs_vm {
     use smac::hv::{Control, Error, Exit, HostCallHandler, Reg, Vcpu};
+    use smac::kernel::SvcCall;
     use smac::syndrome::{
         EC_DATA_ABORT_LOWER, EC_DATA_ABORT_SAME, EC_INSTRUCTION_ABORT_SAME, FaultStatus, Syndrome,
     };
@@ -769,6 +783,20 @@ mod needs_vm {
         assert!(process.exited);
         // svcOutputDebugString returned ResultSuccess.
         assert_eq!(registers.x[2], 0);
+        let text = CODE_VA + 0x14;
+        assert_eq!(
+            process.svc_history,
+            [
+                SvcCall {
+                    number: 0x27,
+                    args: [text, 14, 0, 0, 0, 0, 0, 0]
+                },
+                SvcCall {
+                    number: 0x07,
+                    args: [0, 14, 0, 0, 0, 0, 0, 0]
+                },
+            ]
+        );
     }
 
     #[test]
@@ -797,6 +825,21 @@ mod needs_vm {
         let process = run_el0_process(el0_unknown_svc()).unwrap();
         let error = process.result.unwrap_err();
         assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+        let numbers: Vec<u16> = process.svc_history.iter().map(|call| call.number).collect();
+        assert_eq!(numbers, [0x29]);
+    }
+
+    #[test]
+    fn kernel_records_the_svc_arguments() {
+        let process = run_el0_process(super::el0_svc_arguments()).unwrap();
+        process.result.unwrap_err();
+        assert_eq!(
+            process.svc_history,
+            [SvcCall {
+                number: 0x29,
+                args: [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]
+            }]
+        );
     }
 
     #[test]

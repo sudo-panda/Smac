@@ -8,6 +8,8 @@
 //! The SVC numbers and calling conventions come from the libnx source:
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
+use std::collections::VecDeque;
+
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
@@ -25,6 +27,17 @@ const RESULT_SUCCESS: u64 = 0;
 /// guest can read.
 const READ_CHUNK: usize = 4096;
 
+/// The number of SVCs that `Kernel::svc_history` keeps.
+pub const SVC_HISTORY: usize = 64;
+
+/// An SVC as the kernel received it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvcCall {
+    pub number: u16,
+    /// X0 to X7 at the SVC.
+    pub args: [u64; 8],
+}
+
 /// Guest memory as EL0 sees it.
 pub trait UserMemory {
     /// Copies the bytes at the guest virtual address `va` into `bytes`.
@@ -37,6 +50,7 @@ pub struct Kernel<M> {
     memory: M,
     debug_output: Vec<String>,
     exited: bool,
+    svc_history: VecDeque<SvcCall>,
 }
 
 impl<M: UserMemory> Kernel<M> {
@@ -45,7 +59,21 @@ impl<M: UserMemory> Kernel<M> {
             memory,
             debug_output: Vec::new(),
             exited: false,
+            svc_history: VecDeque::new(),
         }
+    }
+
+    /// The last `SVC_HISTORY` SVCs, oldest first. It includes an SVC that
+    /// failed.
+    pub fn svc_history(&self) -> &VecDeque<SvcCall> {
+        &self.svc_history
+    }
+
+    fn record(&mut self, call: SvcCall) {
+        if self.svc_history.len() == SVC_HISTORY {
+            self.svc_history.pop_front();
+        }
+        self.svc_history.push_back(call);
     }
 
     /// The texts from svcOutputDebugString, in order. Bytes that are not
@@ -96,6 +124,11 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     }
 
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+        let mut args = [0; 8];
+        for (n, arg) in (0..).zip(args.iter_mut()) {
+            *arg = vcpu.reg(Reg::x(n))?;
+        }
+        self.record(SvcCall { number, args });
         match number {
             SVC_EXIT_PROCESS => {
                 self.exited = true;
@@ -154,6 +187,25 @@ mod tests {
 
     fn pattern(size: usize) -> Vec<u8> {
         (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn svc_history_keeps_the_last_svcs() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        for number in 0..SVC_HISTORY as u16 + 6 {
+            kernel.record(SvcCall {
+                number,
+                args: [number.into(); 8],
+            });
+        }
+        let numbers: Vec<u16> = kernel
+            .svc_history()
+            .iter()
+            .map(|call| call.number)
+            .collect();
+        let expected: Vec<u16> = (6..SVC_HISTORY as u16 + 6).collect();
+        assert_eq!(numbers, expected);
+        assert_eq!(kernel.svc_history()[0].args, [6; 8]);
     }
 
     #[test]
