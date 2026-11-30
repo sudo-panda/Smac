@@ -439,6 +439,19 @@ guest_program!(
     "1:  .asciz \"elevenchars\"",
 );
 
+// EL0 reads of the counter registers trap to EL1, and the kernel answers.
+guest_program!(
+    read_the_counter,
+    "    mrs  x19, cntfrq_el0",
+    "    mrs  x20, cntpct_el0",
+    "    mrs  x21, cntvct_el0",
+    "    mrs  xzr, cntpct_el0",
+    "    mrs  x22, cntpct_el0",
+    "    svc  #0x07",
+);
+
+guest_program!(read_a_timer_control_register, "    mrs  x0, cntp_ctl_el0");
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -886,6 +899,33 @@ mod needs_vm {
         assert_eq!(
             run.result.unwrap_err().to_string(),
             "unimplemented named port elevenchars"
+        );
+    }
+
+    /// CNTFRQ_EL0 is 31.25 MHz, and the counters grow from the start of
+    /// the process.
+    #[test]
+    fn el0_reads_the_counter() {
+        let run = run_nro(&nro(super::read_the_counter())).unwrap();
+        let registers = run.result.unwrap();
+        let [frequency, physical, virtual_count, later] = registers.x[19..23] else {
+            unreachable!();
+        };
+        assert_eq!(frequency, 31_250_000);
+        // The kernel sets up the process for longer than one tick (32 ns)
+        // before the program starts.
+        assert!(physical > 0);
+        assert!(physical <= virtual_count && virtual_count <= later);
+        // Less than a minute since the process started.
+        assert!(later < 60 * 31_250_000, "{later}");
+    }
+
+    #[test]
+    fn other_timer_registers_are_unimplemented() {
+        let run = run_nro(&nro(super::read_a_timer_control_register())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented EL0 read of system register S3_3_C14_C2_1"
         );
     }
 

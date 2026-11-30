@@ -172,6 +172,8 @@ guest_program!(
 
 guest_program!(el0_breakpoint, "brk #5");
 
+guest_program!(el0_counter_read, "mrs x0, cntpct_el0");
+
 // Horizon has no SVC 0: the Switchbrew SVC table starts at 0x01.
 guest_program!(el0_unknown_svc, "svc #0x00");
 
@@ -694,6 +696,17 @@ mod needs_vm {
         assert_eq!(entry, EL0_SYNCHRONOUS);
         assert_eq!(syndrome.exception_class(), 0x3c);
         assert_eq!(syndrome.0 & 0xffff, 5);
+        assert_eq!(pc, CODE_VA);
+    }
+
+    /// A trapped MRS goes to the handler, and the default handler does not
+    /// handle it.
+    #[test]
+    fn el0_counter_read_without_a_handler_is_a_guest_exception() {
+        let (entry, syndrome, _, pc) =
+            exception_from(run_el0_guest(super::el0_counter_read(), &mut NoHostCalls));
+        assert_eq!(entry, EL0_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), 0x18);
         assert_eq!(pc, CODE_VA);
     }
 

@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{Error, Exit, Reg, SysReg, Vcpu};
-use crate::syndrome::Syndrome;
+use crate::syndrome::{Syndrome, SystemRegisterAccess};
 use crate::vectors;
 
 /// What the run loop does after a host call or a supervisor call.
@@ -29,12 +29,27 @@ pub trait HostCallHandler {
         let _ = vcpu;
         Err(Error::UnimplementedSvc { number })
     }
+
+    /// Handles an MSR or MRS from EL0 that trapped to EL1 (EC 0x18).
+    /// ELR_EL1 points to the instruction, so a handler that emulates it
+    /// moves ELR_EL1 past it. `None` means that the handler does not
+    /// handle the access: the run ends with a guest exception, as this
+    /// default does.
+    fn system_register_trap(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        access: SystemRegisterAccess,
+    ) -> Result<Option<Control>, Error> {
+        let _ = (vcpu, access);
+        Ok(None)
+    }
 }
 
 /// Runs the vCPU until a host call or a supervisor call returns
 /// [`Control::Stop`]. Each HVC exit goes to `handler`, except an HVC from
-/// the vector table (see `crate::vectors`). From there, an SVC from EL0 goes
-/// to `handler`, and any other exception is an [`Error::GuestException`].
+/// the vector table (see `crate::vectors`). From there, an SVC or a trapped
+/// MSR or MRS from EL0 goes to `handler`, and any other exception is an
+/// [`Error::GuestException`].
 /// Any other exit is an error.
 pub fn run_until_stop(
     vcpu: &mut Vcpu<'_>,
@@ -51,13 +66,21 @@ pub fn run_until_stop(
                     if let Some(entry) = vectors::entry(immediate) {
                         let syndrome = vcpu.sys_reg(SysReg::ESR_EL1)?;
                         let svc = Syndrome(syndrome).svc_immediate();
-                        if let (vectors::LOWER_EL_AARCH64_SYNCHRONOUS, Some(number)) = (entry, svc)
-                        {
+                        let access = Syndrome(syndrome).system_register_access();
+                        if entry == vectors::LOWER_EL_AARCH64_SYNCHRONOUS {
                             // The vector entry continues with eret.
-                            if handler.supervisor_call(vcpu, number)? == Control::Stop {
-                                return Ok(());
+                            let control = if let Some(number) = svc {
+                                Some(handler.supervisor_call(vcpu, number)?)
+                            } else if let Some(access) = access {
+                                handler.system_register_trap(vcpu, access)?
+                            } else {
+                                None
+                            };
+                            match control {
+                                Some(Control::Stop) => return Ok(()),
+                                Some(Control::Continue) => continue,
+                                None => {}
                             }
-                            continue;
                         }
                         return Err(Error::GuestException {
                             entry,

@@ -28,6 +28,7 @@ use smac::mmu::{self, Access, PageTables};
 use smac::nro::Nro;
 use smac::process::{Process, ProcessMemory};
 use smac::service::{Command, Context, Service};
+use smac::syndrome::SystemRegisterAccess;
 use smac::{boot, vectors};
 
 /// The IPA where `run_guest` loads a program.
@@ -125,6 +126,14 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
 
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
         self.0.supervisor_call(vcpu, number)
+    }
+
+    fn system_register_trap(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        access: SystemRegisterAccess,
+    ) -> Result<Option<Control>, Error> {
+        self.0.system_register_trap(vcpu, access)
     }
 }
 

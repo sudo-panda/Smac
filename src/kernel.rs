@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 
+use crate::clock::{COUNTER_FREQUENCY, Clock};
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::{
@@ -23,6 +24,7 @@ use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
 use crate::service::{Context, Registry, Service, Session};
 use crate::sm::Sm;
+use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
@@ -242,6 +244,7 @@ pub struct Kernel<M> {
     svc_history: VecDeque<SvcCall>,
     trace: Trace,
     trace_sink: Box<dyn FnMut(&str)>,
+    clock: Clock,
 }
 
 impl<M: UserMemory> Kernel<M> {
@@ -255,6 +258,7 @@ impl<M: UserMemory> Kernel<M> {
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
+            clock: Clock::new(),
         }
     }
 
@@ -611,6 +615,36 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
         }
+    }
+
+    /// The counter registers: CNTFRQ_EL0 gives `COUNTER_FREQUENCY`, and
+    /// CNTPCT_EL0 and CNTVCT_EL0 give the clock of the process. Other
+    /// accesses are unimplemented.
+    fn system_register_trap(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        access: SystemRegisterAccess,
+    ) -> Result<Option<Control>, Error> {
+        let value = match access.register {
+            _ if !access.read => None,
+            SystemRegister::CNTFRQ_EL0 => Some(COUNTER_FREQUENCY),
+            SystemRegister::CNTPCT_EL0 | SystemRegister::CNTVCT_EL0 => Some(self.clock.ticks()),
+            _ => None,
+        };
+        let Some(value) = value else {
+            let direction = if access.read { "read" } else { "write" };
+            return Err(Error::Unimplemented(format!(
+                "EL0 {direction} of system register {}",
+                access.register
+            )));
+        };
+        // Rt 31 is XZR: the value goes nowhere.
+        if access.rt != 31 {
+            vcpu.set_reg(Reg::x(access.rt), value)?;
+        }
+        let next = vcpu.sys_reg(SysReg::ELR_EL1)? + 4;
+        vcpu.set_sys_reg(SysReg::ELR_EL1, next)?;
+        Ok(Some(Control::Continue))
     }
 }
 
