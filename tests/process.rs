@@ -253,6 +253,24 @@ guest_program!(
 );
 
 guest_program!(
+    get_info_of_a_session,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x2, x1              // the sm: session handle",
+    "    mov  x1, #4              // HeapRegionAddress",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x1, #4",
+    "    mov  x2, #1              // the main thread handle",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x20, x0",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
     get_unimplemented_info,
     "    mov  x1, #6              // TotalMemorySize",
     "    movz x2, #0xffff, lsl #16",
@@ -622,6 +640,15 @@ mod needs_vm {
             registers.x[19..23],
             [0, HEAP_REGION.start, STACK_REGION.size, 0xe801]
         );
+    }
+
+    /// A session and a thread are not processes: InvalidHandle (0xe401,
+    /// Ryujinx KernelResult.cs).
+    #[test]
+    fn get_info_of_a_handle_that_is_not_a_process_is_invalid_handle() {
+        let run = run_nro(&nro(super::get_info_of_a_session())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0xe401, 0xe401]);
     }
 
     #[test]

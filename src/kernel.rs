@@ -345,11 +345,12 @@ impl<M: UserMemory> Kernel<M> {
             vcpu.set_reg(Reg::x(0), RESULT_INVALID_COMBINATION.into())?;
             return Ok(Control::Continue);
         }
+        // The handle table has no process objects, so the current process
+        // pseudo-handle is the only process handle. Ryujinx gives
+        // InvalidHandle for a handle that is not a process.
         if handle != CURRENT_PROCESS_HANDLE {
-            return Err(Error::Unsupported(format!(
-                "svcGetInfo info type {info_type} for handle {handle:#x}: the kernel has no \
-                 handle table"
-            )));
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
+            return Ok(Control::Continue);
         }
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         vcpu.set_reg(Reg::x(1), info)?;
