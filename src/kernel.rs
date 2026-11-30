@@ -8,7 +8,10 @@
 //! The SVC numbers and calling conventions come from the libnx source:
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
+use std::collections::VecDeque;
+
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+use crate::loader::SVC_RETURN_TO_LOADER;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
@@ -25,6 +28,25 @@ const RESULT_SUCCESS: u64 = 0;
 /// guest can read.
 const READ_CHUNK: usize = 4096;
 
+/// The kernel keeps the first `DEBUG_TEXT_LIMIT` bytes of each
+/// svcOutputDebugString text and does not read the rest, so that a large
+/// size cannot make the host hold much memory.
+pub const DEBUG_TEXT_LIMIT: u64 = 64 * 1024;
+
+/// The number of texts that `Kernel::debug_output` keeps.
+pub const DEBUG_OUTPUT_HISTORY: usize = 64;
+
+/// The number of SVCs that `Kernel::svc_history` keeps.
+pub const SVC_HISTORY: usize = 64;
+
+/// An SVC as the kernel received it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvcCall {
+    pub number: u16,
+    /// X0 to X7 at the SVC.
+    pub args: [u64; 8],
+}
+
 /// Guest memory as EL0 sees it.
 pub trait UserMemory {
     /// Copies the bytes at the guest virtual address `va` into `bytes`.
@@ -32,29 +54,53 @@ pub trait UserMemory {
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error>;
 }
 
+impl<T: UserMemory + ?Sized> UserMemory for &T {
+    fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        (**self).read(va, bytes)
+    }
+}
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
-    debug_output: Vec<String>,
+    debug_output: VecDeque<String>,
     exited: bool,
+    svc_history: VecDeque<SvcCall>,
 }
 
 impl<M: UserMemory> Kernel<M> {
     pub fn new(memory: M) -> Kernel<M> {
         Kernel {
             memory,
-            debug_output: Vec::new(),
+            debug_output: VecDeque::new(),
             exited: false,
+            svc_history: VecDeque::new(),
         }
     }
 
-    /// The texts from svcOutputDebugString, in order. Bytes that are not
-    /// UTF-8 become U+FFFD.
-    pub fn debug_output(&self) -> &[String] {
+    /// The last `SVC_HISTORY` SVCs, oldest first. It includes an SVC that
+    /// failed.
+    pub fn svc_history(&self) -> &VecDeque<SvcCall> {
+        &self.svc_history
+    }
+
+    fn record(&mut self, call: SvcCall) {
+        push_bounded(&mut self.svc_history, call, SVC_HISTORY);
+    }
+
+    /// The last `DEBUG_OUTPUT_HISTORY` texts from svcOutputDebugString,
+    /// oldest first. Each has at most the first `DEBUG_TEXT_LIMIT` bytes
+    /// of the text, and bytes that are not UTF-8 become U+FFFD.
+    pub fn debug_output(&self) -> &VecDeque<String> {
         &self.debug_output
     }
 
-    /// True after svcExitProcess.
+    fn record_debug_text(&mut self, text: String) {
+        push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
+    }
+
+    /// True after the process ended: with svcExitProcess, or with a
+    /// return to the loader.
     pub fn exited(&self) -> bool {
         self.exited
     }
@@ -62,12 +108,27 @@ impl<M: UserMemory> Kernel<M> {
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
-        let bytes = read_user_bytes(&self.memory, address, size)?;
-        self.debug_output
-            .push(String::from_utf8_lossy(&bytes).into_owned());
+        let text = debug_text(&self.memory, address, size)?;
+        self.record_debug_text(text);
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
         Ok(Control::Continue)
     }
+}
+
+/// Adds `item` at the back of `queue`, and removes the front item if the
+/// queue then has more than `limit` items.
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
+    if queue.len() == limit {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+/// The first `DEBUG_TEXT_LIMIT` bytes of the svcOutputDebugString text of
+/// `size` bytes at `address`.
+fn debug_text(memory: &impl UserMemory, address: u64, size: u64) -> Result<String, Error> {
+    let bytes = read_user_bytes(memory, address, size.min(DEBUG_TEXT_LIMIT))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reads `size` bytes at the guest virtual address `address`, in pieces of
@@ -96,10 +157,23 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     }
 
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+        let mut args = [0; 8];
+        for (n, arg) in (0..).zip(args.iter_mut()) {
+            *arg = vcpu.reg(Reg::x(n))?;
+        }
+        self.record(SvcCall { number, args });
         match number {
             SVC_EXIT_PROCESS => {
                 self.exited = true;
                 Ok(Control::Stop)
+            }
+            SVC_RETURN_TO_LOADER => {
+                self.exited = true;
+                // The homebrew ABI: W0 is a Result code. Zero is success.
+                match vcpu.reg(Reg::x(0))? as u32 {
+                    0 => Ok(Control::Stop),
+                    result => Err(Error::ProgramFailed { result }),
+                }
             }
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
@@ -154,6 +228,45 @@ mod tests {
 
     fn pattern(size: usize) -> Vec<u8> {
         (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn svc_history_keeps_the_last_svcs() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        for number in 0..SVC_HISTORY as u16 + 6 {
+            kernel.record(SvcCall {
+                number,
+                args: [number.into(); 8],
+            });
+        }
+        let numbers: Vec<u16> = kernel
+            .svc_history()
+            .iter()
+            .map(|call| call.number)
+            .collect();
+        let expected: Vec<u16> = (6..SVC_HISTORY as u16 + 6).collect();
+        assert_eq!(numbers, expected);
+        assert_eq!(kernel.svc_history()[0].args, [6; 8]);
+    }
+
+    #[test]
+    fn debug_text_keeps_the_first_bytes_and_reads_no_more() {
+        let memory = FakeMemory::new(0x1000, 0x10_0000);
+        let text = debug_text(&memory, 0x1000, u64::MAX).unwrap();
+        assert_eq!(text, String::from_utf8_lossy(&pattern(64 * 1024)));
+        assert_eq!(memory.reads.borrow().len(), 16);
+    }
+
+    #[test]
+    fn debug_output_keeps_the_last_texts() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        for n in 0..DEBUG_OUTPUT_HISTORY + 6 {
+            kernel.record_debug_text(n.to_string());
+        }
+        let expected: Vec<String> = (6..DEBUG_OUTPUT_HISTORY + 6)
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(kernel.debug_output(), &expected);
     }
 
     #[test]

@@ -102,12 +102,22 @@ const IPS: u64 = match IPA_BITS {
 /// instruction cache (I) on, and alignment checks off. Bits 11, 20, 22, 23,
 /// 28 and 29 are RES1 in Armv8.0; later features name them (EOS, TSCXT,
 /// EIS, SPAN, nTLSMD, LSMAOE), and 1 keeps the Armv8.0 behavior.
-pub const SCTLR_EL1: u64 = SCTLR_RES1_ARMV8_0 | SCTLR_M | SCTLR_C | SCTLR_I;
+///
+/// EL0 can read CTR_EL0 (UCT), and run DC ZVA (DZE) and the cache
+/// maintenance instructions DC CVAU, DC CVAC, DC CIVAC and IC IVAU (UCI).
+/// libnx uses them at EL0 in nx/source/arm/cache.s (armDCacheFlush,
+/// armDCacheClean, armICacheInvalidate and armDCacheZero). Hydra and
+/// Ryujinx, which emulate the Horizon value, set these bits too.
+pub const SCTLR_EL1: u64 =
+    SCTLR_RES1_ARMV8_0 | SCTLR_M | SCTLR_C | SCTLR_I | SCTLR_DZE | SCTLR_UCT | SCTLR_UCI;
 
 const SCTLR_RES1_ARMV8_0: u64 = 0x30d0_0800;
 const SCTLR_M: u64 = 1 << 0;
 const SCTLR_C: u64 = 1 << 2;
 const SCTLR_I: u64 = 1 << 12;
+const SCTLR_DZE: u64 = 1 << 14;
+const SCTLR_UCT: u64 = 1 << 15;
+const SCTLR_UCI: u64 = 1 << 26;
 
 /// What the guest can do with a page. EL1 can always read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,7 +667,7 @@ mod tests {
         assert_eq!((TCR_EL1 >> 30) & 0b11, 0b10, "TG1");
         assert_eq!((TCR_EL1 >> 32) & 0b111, 0b001, "IPS");
         assert_eq!(TCR_EL1, 0x1_8080_3519);
-        assert_eq!(SCTLR_EL1, 0x30d0_1805);
+        assert_eq!(SCTLR_EL1, 0x34d0_d805);
         assert_eq!(SCTLR_EL1 & 0b10, 0, "A");
     }
 

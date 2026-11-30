@@ -21,6 +21,11 @@ impl Permissions {
     pub const READ: Permissions = Permissions(sys::HV_MEMORY_READ);
     pub const WRITE: Permissions = Permissions(sys::HV_MEMORY_WRITE);
     pub const EXECUTE: Permissions = Permissions(sys::HV_MEMORY_EXEC);
+
+    /// True if `self` has all the permissions of `other`.
+    pub fn contains(self, other: Permissions) -> bool {
+        self.0 & other.0 == other.0
+    }
 }
 
 impl BitOr for Permissions {
@@ -68,9 +73,14 @@ impl<'vm> GuestMemory<'vm> {
             return Err(Error::BadMapping { ipa, size });
         }
         let host = allocate(size)?;
-        // The instruction cache can hold old lines for these host pages.
-        // SAFETY: host is an allocation of `size` bytes.
-        unsafe { invalidate_instruction_cache(host.as_ptr(), size) };
+        if permissions.contains(Permissions::EXECUTE) {
+            // The instruction cache can hold old lines for these host pages.
+            // The invalidation touches each page, so the host then holds
+            // all of them. Memory that the guest cannot execute skips it, and
+            // the host gets each page only when it is first used.
+            // SAFETY: host is an allocation of `size` bytes.
+            unsafe { invalidate_instruction_cache(host.as_ptr(), size) };
+        }
         // SAFETY: host is a page-aligned allocation of `size` bytes. It stays
         // allocated until Drop has unmapped it.
         let code = unsafe { sys::hv_vm_map(host.as_ptr().cast(), ipa, size, permissions.0) };
@@ -227,6 +237,15 @@ unsafe fn invalidate_instruction_cache(start: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_contain_their_parts() {
+        let read_write = Permissions::READ | Permissions::WRITE;
+        assert!(read_write.contains(Permissions::WRITE));
+        assert!(read_write.contains(read_write));
+        assert!(!read_write.contains(Permissions::EXECUTE));
+        assert!(!Permissions::READ.contains(read_write));
+    }
 
     #[test]
     fn mapping_needs_page_multiples() {

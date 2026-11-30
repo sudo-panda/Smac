@@ -16,7 +16,7 @@ mod needs_vm {
     };
     use smac::syndrome::EC_HVC64;
 
-    use super::common::{guest_program, one_vm};
+    use super::common::{guest_program, one_vm, resident_bytes};
 
     const IPA: u64 = 0x4000_0000;
 
@@ -233,6 +233,19 @@ mod needs_vm {
                 len: 4
             })
         );
+    }
+
+    #[test]
+    fn memory_that_the_guest_cannot_execute_takes_host_pages_only_when_used() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let size = 256 << 20;
+        let before = resident_bytes();
+        let read_write = Permissions::READ | Permissions::WRITE;
+        let mut memory = GuestMemory::new(&vm, IPA, size, read_write).unwrap();
+        memory.write(IPA + size as u64 - 4, &[1, 2, 3, 4]).unwrap();
+        let more = resident_bytes().saturating_sub(before);
+        assert!(more < 64 << 20, "{} MiB more resident memory", more >> 20);
     }
 
     #[test]

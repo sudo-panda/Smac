@@ -176,6 +176,19 @@ guest_program!(el0_unknown_svc, "svc #0x29");
 
 guest_program!(el0_wide_svc, "svc #0x1234");
 
+guest_program!(
+    el0_svc_arguments,
+    "    movz x0, #0x10",
+    "    movz x1, #0x11",
+    "    movz x2, #0x12",
+    "    movz x3, #0x13",
+    "    movz x4, #0x14",
+    "    movz x5, #0x15",
+    "    movz x6, #0x16",
+    "    movz x7, #0x17",
+    "    svc  #0x29",
+);
+
 // An SVC at EL1 goes to the vector for the current EL, not to the handler.
 guest_program!(el1_svc, "svc #0x27", "hvc #0");
 
@@ -268,6 +281,15 @@ guest_program!(
 );
 
 guest_program!(
+    el0_entry_state,
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x21, sp",
+    "    mrs  x22, tpidrro_el0",
+    "    svc  #2        // the host stops",
+);
+
+guest_program!(
     el0_store_to_el1_page,
     "    movz x1, #0x4002, lsl #16  // the vector table page",
     "    str  x0, [x1]",
@@ -348,18 +370,19 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 
 mod needs_vm {
     use smac::hv::{Control, Error, Exit, HostCallHandler, Reg, Vcpu};
+    use smac::kernel::SvcCall;
     use smac::syndrome::{
         EC_DATA_ABORT_LOWER, EC_DATA_ABORT_SAME, EC_INSTRUCTION_ABORT_SAME, FaultStatus, Syndrome,
     };
 
     use super::common::{
-        CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, KERNEL_DATA_VA, LOAD_IPA, NO_MEMORY_VA, NoHostCalls,
-        REMAPPED_IPA, REMAPPED_VA, Registers, UNMAPPED_VA, VECTORS_IPA, run_el0_guest,
-        run_el0_process, run_guest, run_guest_with_mmu,
+        CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, EL0_SP, EL0_TPIDRRO, EL0_X0, EL0_X1, KERNEL_DATA_VA,
+        LOAD_IPA, NO_MEMORY_VA, NoHostCalls, REMAPPED_IPA, REMAPPED_VA, Registers, UNMAPPED_VA,
+        VECTORS_IPA, run_el0_guest, run_el0_process, run_guest, run_guest_with_mmu,
     };
     use super::{
-        add_through_host, adrp_and_adr, breakpoint, counting_loop, el0_breakpoint, el0_hello,
-        el0_huge_size, el0_invalid_utf8, el0_long_text, el0_store_to_el1_page, el0_svcs,
+        add_through_host, adrp_and_adr, breakpoint, counting_loop, el0_breakpoint, el0_entry_state,
+        el0_hello, el0_huge_size, el0_invalid_utf8, el0_long_text, el0_store_to_el1_page, el0_svcs,
         el0_text_across_pages, el0_text_in_el1_page, el0_text_into_unmapped_page, el0_unknown_svc,
         el0_wide_svc, el1_registers, el1_svc, load_from_unmapped_ipa, mmu_jump_to_data,
         mmu_load_from_unmapped_va, mmu_reads_and_writes, mmu_store_to_code,
@@ -723,6 +746,14 @@ mod needs_vm {
     }
 
     #[test]
+    fn el0_starts_with_the_registers_that_the_host_set() {
+        let mut recorder = SvcRecorder::default();
+        let registers = run_el0_guest(el0_entry_state(), &mut recorder).unwrap();
+        assert_eq!(recorder.numbers, [2]);
+        assert_eq!(registers.x[19..23], [EL0_X0, EL0_X1, EL0_SP, EL0_TPIDRRO]);
+    }
+
+    #[test]
     fn unknown_svc_is_an_error_with_its_number() {
         let error = run_el0_guest(el0_unknown_svc(), &mut NoHostCalls).unwrap_err();
         assert_eq!(error, Error::UnimplementedSvc { number: 0x29 });
@@ -752,6 +783,20 @@ mod needs_vm {
         assert!(process.exited);
         // svcOutputDebugString returned ResultSuccess.
         assert_eq!(registers.x[2], 0);
+        let text = CODE_VA + 0x14;
+        assert_eq!(
+            process.svc_history,
+            [
+                SvcCall {
+                    number: 0x27,
+                    args: [text, 14, 0, 0, 0, 0, 0, 0]
+                },
+                SvcCall {
+                    number: 0x07,
+                    args: [0, 14, 0, 0, 0, 0, 0, 0]
+                },
+            ]
+        );
     }
 
     #[test]
@@ -780,6 +825,21 @@ mod needs_vm {
         let process = run_el0_process(el0_unknown_svc()).unwrap();
         let error = process.result.unwrap_err();
         assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+        let numbers: Vec<u16> = process.svc_history.iter().map(|call| call.number).collect();
+        assert_eq!(numbers, [0x29]);
+    }
+
+    #[test]
+    fn kernel_records_the_svc_arguments() {
+        let process = run_el0_process(super::el0_svc_arguments()).unwrap();
+        process.result.unwrap_err();
+        assert_eq!(
+            process.svc_history,
+            [SvcCall {
+                number: 0x29,
+                args: [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]
+            }]
+        );
     }
 
     #[test]
