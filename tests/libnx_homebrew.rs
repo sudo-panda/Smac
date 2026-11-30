@@ -22,34 +22,93 @@ mod needs_devkitpro {
         assert_ne!(nro.data.size, 0);
     }
 
+    #[test]
+    fn service_builds_into_an_nro_that_smac_parses() {
+        Nro::parse(&homebrew::nro("service")).unwrap();
+    }
+
     mod needs_vm {
         use smac::hv::Error;
-        use smac::layout::CODE_START;
+        use smac::layout::{CODE_START, STACK_REGION};
+        use smac::loader::STACK_SIZE;
         use smac::nro::Nro;
 
         use super::super::common::{homebrew, run_nro};
 
-        /// libnx starts the NRO (crt0, then __nx_dynamic: it clears the
-        /// BSS and applies the relocations). Then __nx_dynamic calls
-        /// svcSetMemoryPermission (svc 0x2 in libnx svc.s) with Perm_R (1)
-        /// to make the relro area at the start of the data segment
-        /// read-only. The kernel does not implement it yet.
+        /// The HLE loop: hello runs until the first SVC that the kernel
+        /// does not implement. The SVC numbers are from libnx svc.s, and
+        /// the order from libnx v4.12.0:
+        ///
+        /// 1. crt0, then __nx_dynamic: it clears the BSS, applies the
+        ///    relocations, makes the relro area at the start of the data
+        ///    segment read-only with svcSetMemoryPermission (0x02,
+        ///    Perm_R = 1), and locks its permission with
+        ///    svcSetMemoryAttribute (0x03, MemAttr_IsPermissionLocked =
+        ///    0x10).
+        /// 2. virtmemSetup asks svcGetInfo (0x29) for the regions of
+        ///    CUR_PROCESS_HANDLE (0xffff8001): the alias region (2, 3) and
+        ///    its extra size (28), the heap region (4, 5), the ASLR region
+        ///    (12, 13) and the stack region (14, 15).
+        /// 3. __libnx_init_thread asks svcQueryMemory (0x06) for the
+        ///    memory of the stack.
+        /// 4. __appInit calls smInitialize, which connects to the "sm:"
+        ///    port with svcConnectToNamedPort (0x1f), and sends requests
+        ///    with svcSendSyncRequest (0x21) on the session handle:
+        ///    QueryPointerBufferSize (in serviceCreate), then
+        ///    RegisterClient.
+        /// 5. libnx knows no Horizon version (hosversionGet() is 0), so
+        ///    __appInit asks sm: for "set:sys" with GetServiceHandle. Smac
+        ///    has no set:sys service yet.
         #[test]
-        fn hello_starts_and_stops_at_the_first_unimplemented_svc() {
+        fn hello_runs_until_the_first_unimplemented_svc() {
             let bytes = homebrew::nro("hello");
             let nro = Nro::parse(&bytes).unwrap();
             let run = run_nro(&bytes).unwrap();
             let error = run.result.unwrap_err();
-            assert_eq!(error, Error::UnimplementedSvc { number: 0x02 });
-            assert_eq!(error.to_string(), "unimplemented SVC 0x02");
-            let [call] = run.svc_history[..] else {
-                panic!("unexpected SVCs: {:x?}", run.svc_history);
-            };
-            assert_eq!(call.number, 0x02);
-            assert_eq!(call.args[0], CODE_START + nro.data.offset);
-            let size = call.args[1];
+            assert_eq!(error, Error::Unimplemented("service set:sys".into()));
+            assert_eq!(error.to_string(), "unimplemented service set:sys");
+            let numbers: Vec<u16> = run.svc_history.iter().map(|call| call.number).collect();
+            let mut expected = vec![0x02, 0x03];
+            expected.extend([0x29; 9]);
+            expected.extend([0x06, 0x1f, 0x21, 0x21, 0x21]);
+            assert_eq!(numbers, expected);
+            let history = &run.svc_history;
+            let relro = CODE_START + nro.data.offset;
+            let size = history[0].args[1];
             assert!(size != 0 && size <= nro.data.size && size.is_multiple_of(0x1000));
-            assert_eq!(call.args[2], 1);
+            assert_eq!(history[0].args[..3], [relro, size, 1]);
+            assert_eq!(history[1].args[..4], [relro, size, 0x10, 0x10]);
+            let info_types: Vec<u64> = history[2..11].iter().map(|call| call.args[1]).collect();
+            assert_eq!(info_types, [2, 3, 28, 4, 5, 12, 13, 14, 15]);
+            for call in &history[2..11] {
+                assert_eq!(call.args[2..4], [0xffff_8001, 0]);
+            }
+            // svcQueryMemory for an address on the stack.
+            let stack = STACK_REGION.start..STACK_REGION.start + STACK_SIZE;
+            assert!(stack.contains(&history[11].args[2]));
+            // The requests go to the sm: session: handle 2, the first
+            // handle after the main thread.
+            for call in &history[13..16] {
+                assert_eq!(call.args[0], 2);
+            }
+        }
+
+        /// The milestone 6 test: the program gets a session to the test
+        /// service "smac:t" from sm:, sends command 0, and then command 1,
+        /// which the service does not have.
+        #[test]
+        fn service_gets_a_session_from_sm_and_sends_a_command() {
+            let run = run_nro(&homebrew::nro("service")).unwrap();
+            assert_eq!(run.debug_output, ["command 0: result 0x0, output 42"]);
+            let error = run.result.unwrap_err();
+            assert_eq!(
+                error,
+                Error::UnimplementedCommand {
+                    service: "smac:t",
+                    command: 1
+                }
+            );
+            assert_eq!(error.to_string(), "unimplemented smac:t command 1");
         }
     }
 }

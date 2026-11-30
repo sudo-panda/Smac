@@ -83,6 +83,362 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcQueryMemory (0x06): X0 is the MemoryInfo output, X2 the address.
+guest_program!(
+    query_memory,
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, sp              // the stack",
+    "    svc  #0x06",
+    "    mov  x24, x1             // PageInfo",
+    "    ldp  x19, x20, [sp]      // BaseAddress, Size",
+    "    ldp  w21, w22, [sp, #0x10] // MemoryType, MemoryAttribute",
+    "    ldr  w23, [sp, #0x18]    // MemoryPermission",
+    "    mov  x0, sp",
+    "    movz x2, #0x800, lsl #16 // CODE_START: the text",
+    "    svc  #0x06",
+    "    ldp  x25, x26, [sp]",
+    "    ldr  w27, [sp, #0x10]",
+    "    ldr  w28, [sp, #0x18]",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    query_outside_the_program_region,
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    movz x2, #0x1000",
+    "    svc  #0x06",
+    "    ldp  x19, x20, [sp]",
+    "    ldr  w21, [sp, #0x10]",
+    "    mov  x0, sp",
+    "    movz x2, #0x80, lsl #32  // 1 << 39: the end of the address space",
+    "    svc  #0x06",
+    "    ldp  x22, x23, [sp]",
+    "    ldr  w24, [sp, #0x10]",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    query_into_the_text,
+    "    adr  x0, .",
+    "    mov  x2, sp",
+    "    svc  #0x06",
+);
+
+// svcSetMemoryPermission (0x02): X0 is the address, X1 the size, W2 the
+// permission (Perm_R = 1).
+guest_program!(
+    make_data_read_only,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    str  x19, [x19]          // the TLB now has the page as writable",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x20, x0             // the Result",
+    "    ldr  x21, [x19]          // EL0 can still read the page",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  x22, [sp, #8]       // the size of the read-only range",
+    "    ldr  w23, [sp, #0x18]    // its permission",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    write_after_read_only,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    str  x19, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    str  x19, [x19]          // a permission fault",
+);
+
+guest_program!(
+    read_only_then_read_write_then_none,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    ldr  x9, [x19]           // the TLB now has the page as read-only",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #3",
+    "    svc  #0x02",
+    "    mov  x20, x0",
+    "    str  x19, [x19]          // writable again",
+    "    ldr  x21, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0",
+    "    svc  #0x02",
+    "    ldr  x9, [x19]           // a permission fault: no access",
+);
+
+guest_program!(
+    set_permission_errors,
+    "    movz x9, #0x800, lsl #16 // CODE_START: the text",
+    "    mov  x0, x9",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x19, x0             // Code cannot change its permission",
+    "    movk x9, #0x3000         // NRO_DATA_VA",
+    "    mov  x0, x9",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #5",
+    "    svc  #0x02",
+    "    mov  x20, x0             // r-x is not allowed",
+    "    add  x0, x9, #1",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x21, x0             // unaligned address",
+    "    mov  x0, x9",
+    "    mov  x1, #0",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x22, x0             // zero size",
+    "    svc  #0x07",
+);
+
+// svcSetMemoryAttribute (0x03): X0 is the address, X1 the size, W2 the
+// mask and W3 the value. PermissionLocked is 0x10, Uncached 0x8.
+guest_program!(
+    lock_permission,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x10",
+    "    mov  x3, #0x10",
+    "    svc  #0x03",
+    "    mov  x20, x0             // the Result",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x21, x0             // svcSetMemoryPermission now fails",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w22, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x10",
+    "    mov  x3, #0",
+    "    svc  #0x03",
+    "    mov  x23, x0             // PermissionLocked cannot be cleared",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    make_uncached,
+    "    movz x0, #0x800, lsl #16",
+    "    movk x0, #0x3000         // NRO_DATA_VA",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0x8",
+    "    svc  #0x03",
+);
+
+// svcGetInfo (0x29): W1 is the info type, W2 the handle, X3 the
+// sub-type. 0xffff8001 is the current process.
+guest_program!(
+    get_info,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    mov  x1, #4              // HeapRegionAddress",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #15             // StackRegionSize",
+    "    mov  x2, x9",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #2              // AliasRegionAddress, with sub-type 1",
+    "    mov  x2, x9",
+    "    mov  x3, #1",
+    "    svc  #0x29",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    get_info_of_a_session,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x2, x1              // the sm: session handle",
+    "    mov  x1, #4              // HeapRegionAddress",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x1, #4",
+    "    mov  x2, #1              // the main thread handle",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x20, x0",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    get_unimplemented_info,
+    "    mov  x1, #6              // TotalMemorySize",
+    "    movz x2, #0xffff, lsl #16",
+    "    movk x2, #0x8001",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+);
+
+// svcConnectToNamedPort (0x1f): X1 is the port name; W1 returns the
+// handle. svcCloseHandle (0x16) and svcSendSyncRequest (0x21): W0 is the
+// handle.
+guest_program!(
+    connect_and_close,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x0             // the Result",
+    "    mov  x20, x1             // the handle",
+    "    mov  x0, x20",
+    "    svc  #0x16",
+    "    mov  x21, x0",
+    "    mov  x0, x20",
+    "    svc  #0x16",
+    "    mov  x22, x0             // the handle is gone",
+    "    mov  x0, #1              // the main thread: not a session",
+    "    svc  #0x21",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    close_session,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x1",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #2             // HIPC message type 2: Close",
+    "    str  w10, [x9]",
+    "    str  wzr, [x9, #4]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x20, x0",
+    "    mov  w10, #4             // then a CMIF request: type 4, 8 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // command 0",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x21, x0             // the session stays closed",
+    "    mov  x0, x19",
+    "    svc  #0x16",
+    "    mov  x22, x0             // the handle closes",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    connect_to_an_unknown_port,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "1:  .asciz \"xyz\"",
+);
+
+guest_program!(
+    connect_with_a_long_name,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+    "1:  .ascii \"twelve_chars\"",
+    "    .byte 0",
+);
+
+guest_program!(
+    fill_the_handle_table,
+    "    mov  x20, #0",
+    "1:  adr  x1, 2f",
+    "    svc  #0x1f",
+    "    cbnz w0, 3f",
+    "    add  x20, x20, #1",
+    "    b    1b",
+    "3:  mov  x19, x0",
+    "    svc  #0x07",
+    "2:  .asciz \"sm:\"",
+);
+
+// A CMIF control message to sm:: HIPC type 5, 8 raw words, and the CMIF
+// header at offset 16 with the method ID in W11.
+guest_program!(
+    query_pointer_buffer_size,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x1",
+    "    mov  w11, #3             // QueryPointerBufferSize",
+    "    bl   2f",
+    "    mov  x20, x0             // the Result of svcSendSyncRequest",
+    "    ldr  w21, [x9, #16]      // \"SFCO\"",
+    "    ldr  w22, [x9, #24]      // the CMIF Result",
+    "    ldrh w23, [x9, #32]      // the u16 output",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    mov  w10, #5",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16",
+    "    str  w10, [x9, #16]",
+    "    str  w11, [x9, #24]",
+    "    mov  x0, x19",
+    "    mov  x12, x30",
+    "    svc  #0x21",
+    "    ret  x12",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    unimplemented_control_command,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #5",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // ConvertCurrentObjectToDomain",
+    "    mov  x0, x1",
+    "    svc  #0x21",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    connect_with_an_11_byte_name,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "1:  .asciz \"elevenchars\"",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -149,8 +505,8 @@ fn program_addresses_match_the_layout() {
 mod needs_vm {
     use smac::hv::Error;
     use smac::hv::Vm;
-    use smac::layout::{HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION};
-    use smac::loader::{self, HEAP_SIZE};
+    use smac::layout::{CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, STACK_REGION};
+    use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
     use smac::nro::Nro;
     use smac::process::Process;
     use smac::syndrome::{FaultStatus, Syndrome};
@@ -158,12 +514,13 @@ mod needs_vm {
 
     use super::common::{
         NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
-        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with_trace,
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
         return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
+    use smac::kernel::Trace;
 
     /// The entry, syndrome and address of the guest exception that ends
     /// `run`.
@@ -258,6 +615,278 @@ mod needs_vm {
         assert_ne!(registers.x[19], 0);
         // DCZID_EL0.DZP (bit 4) is clear: EL0 can run DC ZVA.
         assert_eq!(registers.x[20] & 1 << 4, 0);
+    }
+
+    #[test]
+    fn query_memory_gives_the_state_of_the_stack_and_the_text() {
+        let run = run_nro(&nro(super::query_memory())).unwrap();
+        let registers = run.result.unwrap();
+        // MemoryType 0xb (Stack) and 3 (Code), permission 3 (rw-) and 5
+        // (r-x), from the Switchbrew SVC page. The text is the header page
+        // and the program page.
+        assert_eq!(
+            registers.x[19..29],
+            [
+                STACK_REGION.start,
+                STACK_SIZE,
+                0xb,
+                0,
+                3,
+                0,
+                CODE_START,
+                0x2000,
+                3,
+                5
+            ]
+        );
+    }
+
+    /// Below the ASLR region the memory is free, and from 1 << 39 on it is
+    /// Inaccessible (0x10), as in Eden and Ryujinx.
+    #[test]
+    fn query_memory_outside_the_program_region() {
+        let run = run_nro(&nro(super::query_outside_the_program_region())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(
+            registers.x[19..25],
+            [0, CODE_START, 0, 1 << 39, 0u64.wrapping_sub(1 << 39), 0x10]
+        );
+    }
+
+    #[test]
+    fn query_memory_into_memory_that_el0_cannot_write_is_an_error() {
+        let run = run_nro(&nro(super::query_into_the_text())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err(),
+            Error::InvalidUserWrite {
+                va: NRO_PROGRAM_VA,
+                len: 0x28
+            }
+        );
+    }
+
+    #[test]
+    fn set_memory_permission_makes_data_read_only() {
+        let run = run_nro(&nro(super::make_data_read_only())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, the data that EL0 wrote, then the memory info of
+        // the read-only page: one page with permission r-- (1).
+        assert_eq!(registers.x[20..24], [0, NRO_DATA_VA, 0x1000, 1]);
+    }
+
+    /// The first write puts the page in the TLB as writable. The second
+    /// write faults, so the TLB entry is gone.
+    #[test]
+    fn el0_cannot_write_after_set_memory_permission() {
+        let (entry, syndrome, address) =
+            exception(run_nro(&nro(super::write_after_read_only())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!(address, NRO_DATA_VA);
+    }
+
+    #[test]
+    fn set_memory_permission_gives_the_switchbrew_error_results() {
+        let run = run_nro(&nro(super::set_permission_errors())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidCurrentMemory, InvalidNewMemoryPermission,
+        // InvalidAddress and InvalidSize, from the Switchbrew SVC page.
+        assert_eq!(registers.x[19..23], [0xd401, 0xd801, 0xcc01, 0xca01]);
+    }
+
+    #[test]
+    fn set_memory_attribute_locks_the_permission() {
+        let run = run_nro(&nro(super::lock_permission())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, InvalidCurrentMemory, the PermissionLocked
+        // attribute, then InvalidCombination.
+        assert_eq!(registers.x[20..24], [0, 0xd401, 0x10, 0xe801]);
+    }
+
+    #[test]
+    fn set_memory_attribute_with_uncached_is_unsupported() {
+        let run = run_nro(&nro(super::make_uncached())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: svcSetMemoryAttribute with Uncached in the mask 0x8"
+        );
+    }
+
+    #[test]
+    fn get_info_gives_the_regions_of_the_process() {
+        let run = run_nro(&nro(super::get_info())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess and the heap region start, the stack region size,
+        // then InvalidCombination for a sub-type that is not 0.
+        assert_eq!(
+            registers.x[19..23],
+            [0, HEAP_REGION.start, STACK_REGION.size, 0xe801]
+        );
+    }
+
+    /// A session and a thread are not processes: InvalidHandle (0xe401,
+    /// Ryujinx KernelResult.cs).
+    #[test]
+    fn get_info_of_a_handle_that_is_not_a_process_is_invalid_handle() {
+        let run = run_nro(&nro(super::get_info_of_a_session())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0xe401, 0xe401]);
+    }
+
+    #[test]
+    fn get_info_names_an_unimplemented_info_type() {
+        let run = run_nro(&nro(super::get_unimplemented_info())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented svcGetInfo info type 6"
+        );
+    }
+
+    /// Kernel Result codes from Ryujinx KernelResult.cs: InvalidHandle
+    /// 0xe401, MaximumExceeded 0xee01 and PortRemoteClosed 0xf601.
+    #[test]
+    fn connect_to_named_port_gives_a_session_that_close_handle_closes() {
+        let run = run_nro(&nro(super::connect_and_close())).unwrap();
+        let registers = run.result.unwrap();
+        // Handle 2: the first handle after the main thread.
+        assert_eq!(registers.x[19..24], [0, 2, 0, 0xe401, 0xe401]);
+    }
+
+    #[test]
+    fn a_closed_session_gives_port_remote_closed() {
+        let run = run_nro(&nro(super::close_session())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..23], [0xf601, 0xf601, 0]);
+    }
+
+    #[test]
+    fn connect_to_an_unknown_port_names_it() {
+        let run = run_nro(&nro(super::connect_to_an_unknown_port())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented named port xyz"
+        );
+    }
+
+    #[test]
+    fn port_name_longer_than_11_bytes_is_maximum_exceeded() {
+        let run = run_nro(&nro(super::connect_with_a_long_name())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0xee01);
+    }
+
+    #[test]
+    fn kernel_traces_svcs_and_ipc_messages() {
+        let trace = Trace {
+            svc: true,
+            ipc: true,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("svc 0x1f ConnectToNamedPort x0="),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0"
+        );
+        assert_eq!(lines[2], "ipc sm: close");
+        assert!(lines[3].starts_with("svc 0x21 SendSyncRequest x0=0x2"));
+        assert!(lines[4].starts_with("svc 0x16 CloseHandle x0=0x2"));
+        assert!(lines[5].starts_with("svc 0x07 ExitProcess"));
+    }
+
+    #[test]
+    fn kernel_without_trace_writes_no_lines() {
+        let (run, lines) =
+            run_nro_with_trace(&nro(super::close_session()), Trace::default()).unwrap();
+        run.result.unwrap();
+        assert!(lines.is_empty());
+    }
+
+    /// The table holds 1024 objects, and the main thread is one of them.
+    /// Then svcConnectToNamedPort gives HandleTableFull (0xd201, Ryujinx
+    /// KernelResult.cs).
+    #[test]
+    fn connect_to_named_port_with_a_full_handle_table() {
+        let run = run_nro(&nro(super::fill_the_handle_table())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0xd201, 1023]);
+    }
+
+    /// After read-only, the TLB has the page as read-only. Back to read and
+    /// write, a write works. With no access, a read faults.
+    #[test]
+    fn set_memory_permission_back_to_read_write_and_to_none() {
+        let (entry, syndrome, address) =
+            exception(run_nro(&nro(super::read_only_then_read_write_then_none())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(!syndrome.is_write());
+        assert_eq!(address, NRO_DATA_VA);
+    }
+
+    /// The reply: ResultSuccess, "SFCO", CMIF Result 0, and the u16 size,
+    /// 0x8000 for sm: (the default of the service framework).
+    #[test]
+    fn query_pointer_buffer_size_gives_the_size_of_the_service() {
+        let run = run_nro(&nro(super::query_pointer_buffer_size())).unwrap();
+        let registers = run.result.unwrap();
+        let sfco = u32::from_le_bytes(*b"SFCO").into();
+        assert_eq!(registers.x[20..24], [0, sfco, 0, 0x8000]);
+    }
+
+    #[test]
+    fn other_control_commands_are_unimplemented() {
+        let run = run_nro(&nro(super::unimplemented_control_command())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented sm: control command 0"
+        );
+    }
+
+    #[test]
+    fn kernel_traces_only_ipc_messages() {
+        let trace = Trace {
+            svc: false,
+            ipc: true,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines, ["ipc sm: close"]);
+    }
+
+    #[test]
+    fn kernel_traces_only_svcs() {
+        let trace = Trace {
+            svc: true,
+            ipc: false,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines.len(), 5);
+        assert!(
+            lines.iter().all(|line| line.starts_with("svc ")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn port_name_of_11_bytes_is_looked_up() {
+        let run = run_nro(&nro(super::connect_with_an_11_byte_name())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented named port elevenchars"
+        );
     }
 
     #[test]

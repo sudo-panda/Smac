@@ -31,14 +31,24 @@ impl Region {
 
 const GIB: u64 = 1 << 30;
 
-/// The addresses that a program can use: 128 MiB up to 512 GiB.
+/// The address space: the 39-bit addresses, from 0 up to 512 GiB. This is
+/// the range that the memory blocks of Horizon cover (Eden
+/// k_page_table_base.cpp, InitializeForProcess: start 0, end
+/// 1 << as_width).
 pub const ADDRESS_SPACE: Region = Region {
+    start: 0,
+    size: 512 * GIB,
+};
+
+/// The ASLR region, where a program and its mappings go: 128 MiB up to
+/// 512 GiB, the Map39Bit region of Eden.
+pub const ASLR_REGION: Region = Region {
     start: 128 << 20,
     size: 512 * GIB - (128 << 20),
 };
 
 /// Where the loader puts the program.
-pub const CODE_START: u64 = ADDRESS_SPACE.start;
+pub const CODE_START: u64 = ASLR_REGION.start;
 
 pub const ALIAS_REGION: Region = Region {
     start: 64 * GIB,
@@ -74,7 +84,7 @@ mod tests {
         let regions = [ALIAS_REGION, HEAP_REGION, STACK_REGION, KERNEL_MAP_REGION];
         for region in regions {
             assert!(region.start > CODE_START, "{region:x?}");
-            assert!(region.end() <= ADDRESS_SPACE.end(), "{region:x?}");
+            assert!(region.end() <= ASLR_REGION.end(), "{region:x?}");
         }
         for (i, a) in regions.iter().enumerate() {
             for b in &regions[i + 1..] {
@@ -82,6 +92,7 @@ mod tests {
             }
         }
         assert_eq!(ADDRESS_SPACE.end(), 1 << 39);
-        const { assert!(KERNEL_CODE + 0x1000 <= ADDRESS_SPACE.start) };
+        assert_eq!(ASLR_REGION.end(), 1 << 39);
+        const { assert!(KERNEL_CODE + 0x1000 <= ASLR_REGION.start) };
     }
 }

@@ -51,6 +51,15 @@ pub enum Error {
     UnimplementedSvc { number: u16 },
     /// EL0 cannot read `len` bytes at the guest virtual address `va`.
     InvalidUserAddress { va: u64, len: u64 },
+    /// EL0 cannot write `len` bytes at the guest virtual address `va`.
+    InvalidUserWrite { va: u64, len: u64 },
+    /// A call that Smac does not support, with the reason.
+    Unsupported(String),
+    /// A part of a call that Smac does not implement yet, for example an
+    /// info type of svcGetInfo.
+    Unimplemented(String),
+    /// A service does not implement this command.
+    UnimplementedCommand { service: &'static str, command: u32 },
     /// The stage 1 page tables cannot map process memory.
     Map(MapError),
     /// The program returned to the loader with a Result code that is not
@@ -170,6 +179,14 @@ impl fmt::Display for Error {
             Error::UnimplementedSvc { number } => write!(f, "unimplemented SVC {number:#04x}"),
             Error::InvalidUserAddress { va, len } => {
                 write!(f, "EL0 cannot read {len:#x} bytes at VA {va:#x}")
+            }
+            Error::InvalidUserWrite { va, len } => {
+                write!(f, "EL0 cannot write {len:#x} bytes at VA {va:#x}")
+            }
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::Unimplemented(what) => write!(f, "unimplemented {what}"),
+            Error::UnimplementedCommand { service, command } => {
+                write!(f, "unimplemented {service} command {command}")
             }
             Error::Map(error) => write!(f, "cannot map process memory: {error}"),
             // Module bits [8:0] and description bits [21:9]: R_MODULE and

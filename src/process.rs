@@ -5,10 +5,14 @@
 //! A process in the VM: the guest memory of an image, its stage 1 page
 //! tables, and the vCPU of its main thread.
 
+use std::cell::RefCell;
+use std::ops::Range;
+
 use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm};
-use crate::kernel::UserMemory;
-use crate::layout::KERNEL_CODE;
+use crate::kernel::{RESULT_SUCCESS, UserMemory};
+use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
+use crate::memory_map::{ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission};
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::{boot, vectors};
 
@@ -20,6 +24,18 @@ const IPA_START: u64 = 0x4000_0000;
 /// The offset of the boot stub in the kernel code page, after the vector
 /// table.
 const BOOT_OFFSET: u64 = vectors::TABLE_SIZE as u64;
+
+/// The offset of the TLB flush stub in the kernel code page, after the
+/// boot stub.
+const TLB_FLUSH_OFFSET: u64 = BOOT_OFFSET + 0x10;
+
+/// The EL1 address of the TLB flush stub: `tlbi vmalle1is`, `dsb ish`,
+/// `isb`, `eret`. After an SVC that changes the stage 1 tables, the kernel
+/// returns to EL0 here instead of at the `eret` of the vector, so that the
+/// TLB holds no old entries. Clang assembled the same words.
+pub const TLB_FLUSH_RETURN: u64 = KERNEL_CODE + TLB_FLUSH_OFFSET;
+
+const TLB_FLUSH_WORDS: [u32; 4] = [0xd508_831f, 0xd503_3b9f, 0xd503_3fdf, 0xd69f_03e0];
 
 /// EL1h with D, A, I and F masked: the state of the vCPU at the boot stub.
 const CPSR_EL1H: u64 = 0x3c5;
@@ -34,13 +50,13 @@ const CPACR_EL1_FP_ENABLED: u64 = 0b11 << 20;
 pub struct Process<'vm> {
     vm: &'vm Vm,
     memory: ProcessMemory<'vm>,
-    _table_memory: GuestMemory<'vm>,
     entry: Entry,
 }
 
 impl<'vm> Process<'vm> {
     /// Maps the memory of `image`, and the kernel code page at
-    /// `KERNEL_CODE`: the vector table, then the boot stub.
+    /// `KERNEL_CODE`: the vector table, the boot stub and the TLB flush
+    /// stub.
     pub fn new(vm: &'vm Vm, image: &Image) -> Result<Process<'vm>, Error> {
         let mut mappings: Vec<&Mapping> = image.mappings.iter().collect();
         let kernel_code = kernel_code();
@@ -67,8 +83,7 @@ impl<'vm> Process<'vm> {
         table_memory.write(tables.root(), &tables.bytes())?;
         Ok(Process {
             vm,
-            memory: ProcessMemory::new(tables, blocks),
-            _table_memory: table_memory,
+            memory: ProcessMemory::new(tables, table_memory, blocks, memory_map(image)),
             entry: image.entry,
         })
     }
@@ -101,7 +116,7 @@ impl<'vm> Process<'vm> {
         let mut vcpu = Vcpu::new(self.vm)?;
         vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
         vcpu.set_sys_reg(SysReg::TCR_EL1, mmu::TCR_EL1)?;
-        vcpu.set_sys_reg(SysReg::TTBR0_EL1, self.memory.tables.root())?;
+        vcpu.set_sys_reg(SysReg::TTBR0_EL1, self.memory.table_root())?;
         vcpu.set_sys_reg(SysReg::SCTLR_EL1, mmu::SCTLR_EL1)?;
         vcpu.set_sys_reg(SysReg::VBAR_EL1, KERNEL_CODE)?;
         vcpu.set_sys_reg(SysReg::CPACR_EL1, CPACR_EL1_FP_ENABLED)?;
@@ -118,15 +133,32 @@ impl<'vm> Process<'vm> {
     }
 }
 
-/// The kernel code page: the vector table, then the boot stub. EL0 has no
-/// access.
+/// The memory map of the image, with the state of each mapping and the
+/// permission that its access gives EL0.
+fn memory_map(image: &Image) -> MemoryMap {
+    let mut map = MemoryMap::new(ADDRESS_SPACE);
+    for mapping in &image.mappings {
+        let permission = Permission::of_access(mapping.access);
+        map.map(mapping.va, mapping.size, mapping.state, permission);
+    }
+    map
+}
+
+/// The kernel code page: the vector table, the boot stub and the TLB flush
+/// stub. EL0 has no access.
 fn kernel_code() -> Mapping {
     let mut bytes = vectors::table().to_vec();
     bytes.extend_from_slice(&boot::stub());
+    bytes.resize(TLB_FLUSH_OFFSET as usize, 0);
+    for word in TLB_FLUSH_WORDS {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
     Mapping {
         va: KERNEL_CODE,
         size: GRANULE,
         access: Access::ReadExecute,
+        // It is outside the address space, so it is not in the memory map.
+        state: MemoryState::INACCESSIBLE,
         bytes,
     }
 }
@@ -148,16 +180,74 @@ fn permissions(access: Access) -> Permissions {
 }
 
 /// Guest memory as EL0 sees it: the stage 1 tables translate each
-/// address, EL0 must be able to read the page, and the page must be in one
-/// of the blocks.
+/// address, EL0 must have the access to the page, and the page must be in
+/// one of the blocks. The memory map has the state of each page for the
+/// kernel.
+///
+/// The kernel and the vCPU share the process, so the parts that SVCs
+/// change are in `RefCell`s.
 pub struct ProcessMemory<'vm> {
-    tables: PageTables,
-    blocks: Vec<GuestMemory<'vm>>,
+    tables: RefCell<PageTables>,
+    /// The guest memory that holds the tables, at `tables.root()`.
+    table_memory: RefCell<GuestMemory<'vm>>,
+    blocks: RefCell<Vec<GuestMemory<'vm>>>,
+    map: RefCell<MemoryMap>,
 }
 
 impl<'vm> ProcessMemory<'vm> {
-    pub fn new(tables: PageTables, blocks: Vec<GuestMemory<'vm>>) -> ProcessMemory<'vm> {
-        ProcessMemory { tables, blocks }
+    pub fn new(
+        tables: PageTables,
+        table_memory: GuestMemory<'vm>,
+        blocks: Vec<GuestMemory<'vm>>,
+        map: MemoryMap,
+    ) -> ProcessMemory<'vm> {
+        ProcessMemory {
+            tables: RefCell::new(tables),
+            table_memory: RefCell::new(table_memory),
+            blocks: RefCell::new(blocks),
+            map: RefCell::new(map),
+        }
+    }
+
+    /// The IPA of the level 1 table, for TTBR0_EL1.
+    pub fn table_root(&self) -> u64 {
+        self.tables.borrow().root()
+    }
+
+    /// Calls `copy` with the IPA, the block and the range in the buffer for
+    /// each piece of `len` bytes at `va`, a piece for each page. Gives
+    /// `invalid` if a page is not mapped, if `allowed` is false for its
+    /// access, or if it is not in a block.
+    fn each_page(
+        &self,
+        va: u64,
+        len: usize,
+        allowed: fn(Access) -> bool,
+        invalid: Error,
+        mut copy: impl FnMut(u64, &mut GuestMemory<'vm>, Range<usize>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let tables = self.tables.borrow();
+        let mut blocks = self.blocks.borrow_mut();
+        let mut done = 0;
+        while done < len {
+            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
+            let translation = tables
+                .translate(address)
+                .filter(|translation| allowed(translation.access))
+                .ok_or(invalid.clone())?;
+            let in_page = (GRANULE - address % GRANULE) as usize;
+            let piece = in_page.min(len - done);
+            let block = blocks
+                .iter_mut()
+                .find(|block| {
+                    translation.ipa >= block.ipa()
+                        && translation.ipa - block.ipa() < block.size() as u64
+                })
+                .ok_or(invalid.clone())?;
+            copy(translation.ipa, block, done..done + piece).map_err(|_| invalid.clone())?;
+            done += piece;
+        }
+        Ok(())
     }
 }
 
@@ -167,36 +257,84 @@ impl UserMemory for ProcessMemory<'_> {
             va,
             len: bytes.len() as u64,
         };
-        let mut done = 0;
-        while done < bytes.len() {
-            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
-            let translation = self
-                .tables
-                .translate(address)
-                .filter(|translation| translation.access.user_can_read())
-                .ok_or(invalid.clone())?;
-            let in_page = (GRANULE - address % GRANULE) as usize;
-            let len = in_page.min(bytes.len() - done);
-            let block = self
-                .blocks
-                .iter()
-                .find(|block| {
-                    translation.ipa >= block.ipa()
-                        && translation.ipa - block.ipa() < block.size() as u64
-                })
-                .ok_or(invalid.clone())?;
-            block
-                .read(translation.ipa, &mut bytes[done..done + len])
-                .map_err(|_| invalid.clone())?;
-            done += len;
+        let len = bytes.len();
+        self.each_page(
+            va,
+            len,
+            Access::user_can_read,
+            invalid,
+            |ipa, block, range| block.read(ipa, &mut bytes[range]),
+        )
+    }
+
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        let invalid = Error::InvalidUserWrite {
+            va,
+            len: bytes.len() as u64,
+        };
+        self.each_page(
+            va,
+            bytes.len(),
+            Access::user_can_write,
+            invalid,
+            |ipa, block, range| block.write(ipa, &bytes[range]),
+        )
+    }
+
+    fn query(&self, va: u64) -> MemoryInfo {
+        self.map.borrow().query(va)
+    }
+
+    fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
+        if let Err(result) = self.map.borrow_mut().set_permission(va, size, permission) {
+            return Ok(result);
         }
-        Ok(())
+        let access = permission
+            .user_access()
+            .expect("the memory map accepts only permissions with an access");
+        let mut tables = self.tables.borrow_mut();
+        tables.protect(va, size, access).map_err(Error::Map)?;
+        self.table_memory
+            .borrow_mut()
+            .write(tables.root(), &tables.bytes())?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        if mask & ATTRIBUTE_UNCACHED != 0 {
+            // Uncached changes the cache attributes of the stage 1 pages,
+            // and the page tables have one kind of memory.
+            return Err(Error::Unsupported(format!(
+                "svcSetMemoryAttribute with Uncached in the mask {mask:#x}"
+            )));
+        }
+        let mut map = self.map.borrow_mut();
+        Ok(match map.set_attribute(va, size, mask, value) {
+            Ok(()) => RESULT_SUCCESS,
+            Err(result) => result,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_code_page_has_the_tlb_flush_stub() {
+        let bytes = kernel_code().bytes;
+        assert_eq!(TLB_FLUSH_RETURN, KERNEL_CODE + 0x810);
+        // From clang -c and otool -t: tlbi vmalle1is, dsb ish, isb, eret.
+        assert_eq!(
+            bytes[0x810..0x820],
+            [
+                0x1f, 0x83, 0x08, 0xd5, 0x9f, 0x3b, 0x03, 0xd5, 0xdf, 0x3f, 0x03, 0xd5, 0xe0, 0x03,
+                0x9f, 0xd6
+            ]
+        );
+        // The boot stub is still right after the vector table.
+        assert_eq!(bytes[0x800..0x804], boot::stub());
+    }
 
     #[test]
     fn stage_2_permissions_allow_what_some_el_can_do() {

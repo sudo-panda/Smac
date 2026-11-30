@@ -57,6 +57,9 @@ const ACCESS_FLAG: u64 = 1 << 10;
 const PRIVILEGED_EXECUTE_NEVER: u64 = 1 << 53;
 /// UXN, bit 54: EL0 cannot execute.
 const UNPRIVILEGED_EXECUTE_NEVER: u64 = 1 << 54;
+/// The bits that `Access::bits` sets.
+const ACCESS_BITS: u64 =
+    READ_ONLY | EL0_ACCESS | PRIVILEGED_EXECUTE_NEVER | UNPRIVILEGED_EXECUTE_NEVER;
 
 /// MAIR_EL1: Attr0 = 0xff, Normal memory, Inner and Outer Write-Back
 /// Non-transient, Read-Allocate and Write-Allocate. Every descriptor uses
@@ -183,6 +186,11 @@ impl Access {
             Access::UserReadOnly | Access::UserReadWrite | Access::UserReadExecute
         )
     }
+
+    /// True if EL0 can write the page.
+    pub fn user_can_write(self) -> bool {
+        self == Access::UserReadWrite
+    }
 }
 
 /// Where a virtual address goes.
@@ -206,6 +214,8 @@ pub enum MapError {
     TablesOutOfRange { base: u64, size: u64 },
     /// The page at this virtual address is already mapped.
     AlreadyMapped { va: u64 },
+    /// The page at this virtual address is not mapped.
+    NotMapped { va: u64 },
 }
 
 impl fmt::Display for MapError {
@@ -230,6 +240,7 @@ impl fmt::Display for MapError {
                  limit 2^{IPA_BITS}"
             ),
             MapError::AlreadyMapped { va } => write!(f, "VA {va:#x} is already mapped"),
+            MapError::NotMapped { va } => write!(f, "VA {va:#x} is not mapped"),
         }
     }
 }
@@ -333,6 +344,31 @@ impl PageTables {
             ipa: (descriptor & ADDRESS) | (va & (GRANULE - 1)),
             access: Access::of_descriptor(descriptor)?,
         })
+    }
+
+    /// Gives the mapped pages in `size` bytes at `va` the access `access`.
+    /// Each page must be mapped.
+    pub fn protect(&mut self, va: u64, size: u64, access: Access) -> Result<(), MapError> {
+        let aligned = va.is_multiple_of(GRANULE) && size.is_multiple_of(GRANULE) && size != 0;
+        if !aligned {
+            return Err(MapError::Unaligned { va, ipa: 0, size });
+        }
+        let end = va.checked_add(size).filter(|&end| end <= 1 << VA_BITS);
+        let Some(end) = end else {
+            return Err(MapError::OutOfRange { va, ipa: 0, size });
+        };
+        // Check first, so that a failed protect changes nothing.
+        for page in (va..end).step_by(GRANULE as usize) {
+            if !self.page_entry(page).is_some_and(|entry| entry != 0) {
+                return Err(MapError::NotMapped { va: page });
+            }
+        }
+        for page in (va..end).step_by(GRANULE as usize) {
+            let table = self.level_3_table(page);
+            let entry = &mut self.tables[table][index(page, 3)];
+            *entry = (*entry & !ACCESS_BITS) | access.bits();
+        }
+        Ok(())
     }
 
     /// Maps `size` bytes at `ipa` to the same virtual address.
@@ -669,6 +705,56 @@ mod tests {
         assert_eq!(TCR_EL1, 0x1_8080_3519);
         assert_eq!(SCTLR_EL1, 0x34d0_d805);
         assert_eq!(SCTLR_EL1 & 0b10, 0, "A");
+    }
+
+    #[test]
+    fn protect_changes_only_the_access() {
+        let mut tables = PageTables::new(0x4000_0000).unwrap();
+        tables
+            .map(0x10_0000, 0x50_0000, 0x2000, Access::UserReadWrite)
+            .unwrap();
+        tables
+            .protect(0x10_1000, 0x1000, Access::UserReadOnly)
+            .unwrap();
+        let access = |va| tables.translate(va).unwrap().access;
+        assert_eq!(access(0x10_0000), Access::UserReadWrite);
+        assert_eq!(access(0x10_1000), Access::UserReadOnly);
+        assert_eq!(tables.translate(0x10_1234).unwrap().ipa, 0x50_1234);
+    }
+
+    #[test]
+    fn protect_back_to_read_and_write_and_to_no_access() {
+        let mut tables = PageTables::new(0x4000_0000).unwrap();
+        tables
+            .map(0x10_0000, 0x50_0000, 0x1000, Access::UserReadWrite)
+            .unwrap();
+        let access = |tables: &PageTables| tables.translate(0x10_0000).unwrap().access;
+        tables
+            .protect(0x10_0000, 0x1000, Access::UserReadOnly)
+            .unwrap();
+        tables
+            .protect(0x10_0000, 0x1000, Access::UserReadWrite)
+            .unwrap();
+        assert_eq!(access(&tables), Access::UserReadWrite);
+        tables.protect(0x10_0000, 0x1000, Access::ReadOnly).unwrap();
+        assert_eq!(access(&tables), Access::ReadOnly);
+        assert!(!access(&tables).user_can_read());
+    }
+
+    #[test]
+    fn protect_of_an_unmapped_page_changes_nothing() {
+        let mut tables = PageTables::new(0x4000_0000).unwrap();
+        tables
+            .map(0x10_0000, 0x50_0000, 0x1000, Access::UserReadWrite)
+            .unwrap();
+        let error = tables
+            .protect(0x10_0000, 0x2000, Access::UserReadOnly)
+            .unwrap_err();
+        assert_eq!(error, MapError::NotMapped { va: 0x10_1000 });
+        assert_eq!(
+            tables.translate(0x10_0000).unwrap().access,
+            Access::UserReadWrite
+        );
     }
 
     #[test]

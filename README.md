@@ -51,6 +51,18 @@ skip these tests:
 cargo test -- --skip needs_devkitpro
 ```
 
+## Trace
+
+The HLE kernel writes trace lines to standard error when these
+environment variables are `1`:
+
+- `SMAC_TRACE_SVC`: a line for each SVC, with its number, its name and
+  X0 to X3.
+- `SMAC_TRACE_IPC`: a line for each IPC message, with the service and
+  the command.
+
+For example, `SMAC_TRACE_SVC=1 SMAC_TRACE_IPC=1 cargo test -- --nocapture`.
+
 ## The clean rule
 
 This repository must stay clean. This rule has priority over all other rules.

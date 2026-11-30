@@ -9,19 +9,90 @@
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 
-use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+use crate::handle_table::{self, HandleTable, Object};
+use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
+use crate::ipc::{
+    MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
+    parse_request, reply_message,
+};
+use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::SVC_RETURN_TO_LOADER;
+use crate::memory_map::{MemoryInfo, Permission};
+use crate::process::TLB_FLUSH_RETURN;
+use crate::service::{Context, Registry, Service, Session};
+use crate::sm::Sm;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcSetMemoryPermission (`svc 0x2` in libnx svc.s). X0 is the address,
+/// X1 the size and W2 the new permission. W0 returns a Result code.
+pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
+
+/// svcSetMemoryAttribute (`svc 0x3` in libnx svc.s). X0 is the address,
+/// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
+pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
+
+/// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
+/// MemoryInfo struct for the output, and X2 the address to query. W0
+/// returns a Result code, and W1 the PageInfo.
+pub const SVC_QUERY_MEMORY: u16 = 0x06;
+
+/// The PageInfo that svcQueryMemory gives. The Switchbrew SVC page does
+/// not describe it; Ryujinx (Syscall.cs, QueryMemory) and Hydra
+/// (kernel.cpp, Kernel::queryMemory) give 0.
+const PAGE_INFO: u64 = 0;
+
+/// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
+/// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
+/// info.
+pub const SVC_GET_INFO: u16 = 0x29;
+
+/// The pseudo-handle for the current process: CUR_PROCESS_HANDLE in libnx
+/// nx/include/switch/kernel/svc.h.
+pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
+
+/// InvalidCombination (module 1, description 116): Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs.
+const RESULT_INVALID_COMBINATION: u32 = 0xe801;
+
+/// svcCloseHandle (`svc 0x16` in libnx svc.s). W0 is the handle. W0
+/// returns a Result code.
+pub const SVC_CLOSE_HANDLE: u16 = 0x16;
+
+/// svcConnectToNamedPort (`svc 0x1f` in libnx svc.s). X1 is the address of
+/// the port name. W0 returns a Result code, and W1 the session handle.
+pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
+
+/// svcSendSyncRequest (`svc 0x21` in libnx svc.s). W0 is the session
+/// handle, and the message is at the start of the thread-local region.
+/// W0 returns a Result code.
+pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+
+/// Kernel Result codes (module 1) from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: HandleTableFull (105),
+/// InvalidHandle (114), MaximumExceeded (119) and PortRemoteClosed (123).
+pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
+pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
+pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
+pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
+
+/// The longest port name, with its zero byte, that svcConnectToNamedPort
+/// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
+const PORT_NAME_SIZE: usize = 12;
+
+/// The process ID that the kernel gives the process: the first process ID
+/// that Ryujinx gives (KernelConstants.cs, InitialProcessId).
+pub const PROCESS_ID: u64 = 0x51;
 
 /// svcOutputDebugString (`svc 0x27` in libnx svc.s). X0 is the address of
 /// the text and X1 its size in bytes. W0 returns a Result code.
 pub const SVC_OUTPUT_DEBUG_STRING: u16 = 0x27;
 
 /// The Horizon Result code for success.
-const RESULT_SUCCESS: u64 = 0;
+pub const RESULT_SUCCESS: u32 = 0;
 
 /// The kernel reads guest buffers in pieces of this size, so that the size
 /// that the guest gives cannot make the host allocate more memory than the
@@ -52,30 +123,151 @@ pub trait UserMemory {
     /// Copies the bytes at the guest virtual address `va` into `bytes`.
     /// Returns [`Error::InvalidUserAddress`] if EL0 cannot read all of them.
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error>;
+
+    /// Copies `bytes` to the guest virtual address `va`. Returns
+    /// [`Error::InvalidUserWrite`] if EL0 cannot write all of them.
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// The memory info for `va` in the memory map of the process.
+    fn query(&self, va: u64) -> MemoryInfo;
+
+    /// svcSetMemoryPermission for `size` bytes at `va`: changes the
+    /// memory map and the page tables, and gives the Result code.
+    fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error>;
+
+    /// svcSetMemoryAttribute for `size` bytes at `va`: changes the
+    /// attributes in `mask` to their values in `value`, and gives the
+    /// Result code.
+    fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
         (**self).read(va, bytes)
     }
+
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        (**self).write(va, bytes)
+    }
+
+    fn query(&self, va: u64) -> MemoryInfo {
+        (**self).query(va)
+    }
+
+    fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
+        (**self).set_permission(va, size, permission)
+    }
+
+    fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        (**self).set_attribute(va, size, mask, value)
+    }
+}
+
+/// The trace lines that the kernel writes. `Kernel::new` reads them from
+/// the environment: `SMAC_TRACE_SVC=1` writes a line for each SVC, and
+/// `SMAC_TRACE_IPC=1` a line for each IPC request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    pub svc: bool,
+    pub ipc: bool,
+}
+
+impl Trace {
+    pub fn from_env() -> Trace {
+        Trace::from_variables(|name| std::env::var_os(name))
+    }
+
+    /// The trace for the environment variables that `variable` gives.
+    fn from_variables(variable: impl Fn(&str) -> Option<OsString>) -> Trace {
+        let on = |name| variable(name).is_some_and(|value| value == "1");
+        Trace {
+            svc: on("SMAC_TRACE_SVC"),
+            ipc: on("SMAC_TRACE_IPC"),
+        }
+    }
+}
+
+/// The trace line for an SVC: its number, its name if the kernel
+/// implements it, and X0 to X3.
+pub fn svc_trace_line(call: &SvcCall) -> String {
+    let name = svc_name(call.number).unwrap_or("?");
+    let [x0, x1, x2, x3, ..] = call.args;
+    format!(
+        "svc {:#04x} {name} x0={x0:#x} x1={x1:#x} x2={x2:#x} x3={x3:#x}",
+        call.number
+    )
+}
+
+/// The name of an SVC that the kernel implements, from the Switchbrew SVC
+/// page.
+fn svc_name(number: u16) -> Option<&'static str> {
+    Some(match number {
+        SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
+        SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_QUERY_MEMORY => "QueryMemory",
+        SVC_EXIT_PROCESS => "ExitProcess",
+        SVC_CLOSE_HANDLE => "CloseHandle",
+        SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
+        SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
+        SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
+        SVC_GET_INFO => "GetInfo",
+        SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
+        _ => return None,
+    })
+}
+
+/// The trace line for an IPC message to `service`: the message type, and
+/// for a request the command name and ID.
+fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
+    let name = service.service_name();
+    match request.message_type {
+        TYPE_CLOSE => format!("ipc {name} close"),
+        TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
+            format!("ipc {name} control command {}", request.command)
+        }
+        _ => {
+            let command = service.command_name(request.command).unwrap_or("?");
+            format!("ipc {name} {command} ({})", request.command)
+        }
+    }
 }
 
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
+    handles: HandleTable,
+    registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
+    trace: Trace,
+    trace_sink: Box<dyn FnMut(&str)>,
 }
 
 impl<M: UserMemory> Kernel<M> {
     pub fn new(memory: M) -> Kernel<M> {
         Kernel {
             memory,
+            handles: HandleTable::new(),
+            registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
+            trace: Trace::from_env(),
+            trace_sink: Box::new(|line| eprintln!("{line}")),
         }
+    }
+
+    /// Writes the trace lines that `trace` turns on to `sink` instead of
+    /// standard error.
+    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + 'static) {
+        self.trace = trace;
+        self.trace_sink = Box::new(sink);
+    }
+
+    /// The services that sm: GetServiceHandle can open.
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
     }
 
     /// The last `SVC_HISTORY` SVCs, oldest first. It includes an SVC that
@@ -105,14 +297,244 @@ impl<M: UserMemory> Kernel<M> {
         self.exited
     }
 
+    fn set_memory_permission(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let permission = Permission(vcpu.reg(Reg::x(2))? as u32);
+        let result = self.memory.set_permission(address, size, permission)?;
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn set_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let mask = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(3))? as u32;
+        let result = self.memory.set_attribute(address, size, mask, value)?;
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn query_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let info_address = vcpu.reg(Reg::x(0))?;
+        let address = vcpu.reg(Reg::x(2))?;
+        let info = self.memory.query(address);
+        self.memory.write(info_address, &info.bytes())?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        vcpu.set_reg(Reg::x(1), PAGE_INFO)?;
+        Ok(Control::Continue)
+    }
+
+    fn get_info(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let info_type = vcpu.reg(Reg::x(1))? as u32;
+        let handle = vcpu.reg(Reg::x(2))? as u32;
+        let sub_type = vcpu.reg(Reg::x(3))?;
+        let Some(info) = process_info(info_type) else {
+            return Err(Error::Unimplemented(format!(
+                "svcGetInfo info type {info_type}"
+            )));
+        };
+        // The checks of Ryujinx (Syscall.cs, GetInfo): the sub-type, then
+        // the handle.
+        if sub_type != 0 {
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_COMBINATION.into())?;
+            return Ok(Control::Continue);
+        }
+        // The handle table has no process objects, so the current process
+        // pseudo-handle is the only process handle. Ryujinx gives
+        // InvalidHandle for a handle that is not a process.
+        if handle != CURRENT_PROCESS_HANDLE {
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
+            return Ok(Control::Continue);
+        }
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        vcpu.set_reg(Reg::x(1), info)?;
+        Ok(Control::Continue)
+    }
+
+    fn close_handle(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let result = if self.handles.close(handle) {
+            RESULT_SUCCESS
+        } else {
+            RESULT_INVALID_HANDLE
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// The only named port is "sm:", the service manager.
+    fn connect_to_named_port(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let mut name = Vec::new();
+        loop {
+            if name.len() == PORT_NAME_SIZE {
+                vcpu.set_reg(Reg::x(0), RESULT_MAXIMUM_EXCEEDED.into())?;
+                return Ok(Control::Continue);
+            }
+            let mut byte = [0];
+            let va = address.wrapping_add(name.len() as u64);
+            self.memory.read(va, &mut byte)?;
+            if byte[0] == 0 {
+                break;
+            }
+            name.push(byte[0]);
+        }
+        let name = String::from_utf8_lossy(&name);
+        if name != Sm::NAME {
+            return Err(Error::Unimplemented(format!("named port {name}")));
+        }
+        let Some(handle) = self
+            .handles
+            .add(Object::Session(Some(Box::new(Sm::default()))))
+        else {
+            // As Ryujinx (Syscall.cs, ConnectToNamedPort) does.
+            vcpu.set_reg(Reg::x(0), RESULT_HANDLE_TABLE_FULL.into())?;
+            return Ok(Control::Continue);
+        };
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        vcpu.set_reg(Reg::x(1), handle.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let session = match self.handles.get_mut(handle) {
+            Some(Object::Session(session)) => session,
+            _ => {
+                vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
+                return Ok(Control::Continue);
+            }
+        };
+        let Some(mut service) = session.take() else {
+            // The server closed the session.
+            vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+            return Ok(Control::Continue);
+        };
+        let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
+        let mut message = [0; MESSAGE_SIZE];
+        let reply = self.memory.read(tls, &mut message).and_then(|()| {
+            let request = parse_request(&message, PROCESS_ID).map_err(|error| {
+                Error::Unsupported(format!("{error} to {}", service.service_name()))
+            })?;
+            if self.trace.ipc {
+                (self.trace_sink)(&ipc_trace_line(service.as_ref(), &request));
+            }
+            match request.message_type {
+                TYPE_CLOSE => Ok(None),
+                TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
+                    control(service.as_ref(), request.command)
+                }
+                _ => {
+                    let mut context = ServiceContext {
+                        handles: &mut self.handles,
+                        registry: &self.registry,
+                    };
+                    service.invoke(&mut context, &request).map(Some)
+                }
+            }
+        });
+        let reply = match reply {
+            Ok(None) => {
+                // Close: the server closes the session and does not reply.
+                // The client gets PortRemoteClosed, as in Ryujinx
+                // (ServerBase.cs and KServerSession.cs).
+                vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+                return Ok(Control::Continue);
+            }
+            Ok(Some(reply)) => reply,
+            Err(error) => return Err(error),
+        };
+        if let Some(Object::Session(session)) = self.handles.get_mut(handle) {
+            *session = Some(service);
+        }
+        let message = reply_message(&reply).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "a reply that does not fit in an IPC message: {reply:?}"
+            ))
+        })?;
+        self.memory.write(tls, &message)?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        Ok(Control::Continue)
+    }
+
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
         let text = debug_text(&self.memory, address, size)?;
         self.record_debug_text(text);
-        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         Ok(Control::Continue)
     }
+}
+
+/// The CMIF control commands (InvokeManagerMethod on the Switchbrew HIPC
+/// page) that the kernel implements for each session: 3,
+/// QueryPointerBufferSize, which gives a u16.
+fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> {
+    match command {
+        3 => Ok(Some(Reply {
+            data: service.pointer_buffer_size().to_le_bytes().to_vec(),
+            ..Reply::default()
+        })),
+        _ => Err(Error::Unimplemented(format!(
+            "{} control command {command}",
+            service.service_name()
+        ))),
+    }
+}
+
+/// The kernel as services see it.
+struct ServiceContext<'a> {
+    handles: &'a mut HandleTable,
+    registry: &'a Registry,
+}
+
+impl Context for ServiceContext<'_> {
+    fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
+        let Some(session) = self.registry.open(name) else {
+            return Ok(None);
+        };
+        // Ryujinx (Sm/IUserInterface.cs) throws here. The Switchbrew page
+        // does not say what sm: gives.
+        let handle = self
+            .handles
+            .add(Object::Session(Some(session)))
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GetServiceHandle({name}) with a full handle table ({} handles)",
+                    handle_table::SIZE
+                ))
+            })?;
+        Ok(Some(handle))
+    }
+}
+
+/// The svcGetInfo info of the current process for `info_type`, or `None`
+/// if the kernel does not implement the type. The types are those of the
+/// Switchbrew SVC page (InfoType), and the values those of Ryujinx
+/// (Syscall.cs, GetInfo).
+fn process_info(info_type: u32) -> Option<u64> {
+    Some(match info_type {
+        2 => ALIAS_REGION.start,
+        3 => ALIAS_REGION.size,
+        4 => HEAP_REGION.start,
+        5 => HEAP_REGION.size,
+        12 => ASLR_REGION.start,
+        13 => ASLR_REGION.size,
+        14 => STACK_REGION.start,
+        15 => STACK_REGION.size,
+        // AliasRegionExtraSize ([18.0.0+]): Smac creates processes without
+        // CreateProcess flag bit 13 (EnableAliasRegionExtraSize), so it is
+        // 0, as in Ryujinx (KPageTableBase.cs, InitializeForProcess).
+        28 => 0,
+        _ => return None,
+    })
 }
 
 /// Adds `item` at the back of `queue`, and removes the front item if the
@@ -161,7 +583,11 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         for (n, arg) in (0..).zip(args.iter_mut()) {
             *arg = vcpu.reg(Reg::x(n))?;
         }
-        self.record(SvcCall { number, args });
+        let call = SvcCall { number, args };
+        if self.trace.svc {
+            (self.trace_sink)(&svc_trace_line(&call));
+        }
+        self.record(call);
         match number {
             SVC_EXIT_PROCESS => {
                 self.exited = true;
@@ -175,7 +601,14 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
                     result => Err(Error::ProgramFailed { result }),
                 }
             }
+            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
+            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
+            SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
+            SVC_GET_INFO => self.get_info(vcpu),
+            SVC_CLOSE_HANDLE => self.close_handle(vcpu),
+            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu),
+            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
         }
     }
@@ -224,6 +657,25 @@ mod tests {
             }
             Ok(())
         }
+
+        fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+            Err(Error::InvalidUserWrite {
+                va,
+                len: bytes.len() as u64,
+            })
+        }
+
+        fn query(&self, _va: u64) -> MemoryInfo {
+            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE).query(0)
+        }
+
+        fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
     }
 
     fn pattern(size: usize) -> Vec<u8> {
@@ -267,6 +719,92 @@ mod tests {
             .map(|n| n.to_string())
             .collect();
         assert_eq!(kernel.debug_output(), &expected);
+    }
+
+    #[test]
+    fn trace_is_on_for_a_variable_that_is_1() {
+        let trace = Trace::from_variables(|name| match name {
+            "SMAC_TRACE_SVC" => Some("1".into()),
+            "SMAC_TRACE_IPC" => Some("yes".into()),
+            _ => None,
+        });
+        assert_eq!(
+            trace,
+            Trace {
+                svc: true,
+                ipc: false
+            }
+        );
+        assert_eq!(Trace::from_variables(|_| None), Trace::default());
+    }
+
+    #[test]
+    fn svc_trace_line_has_the_number_the_name_and_four_arguments() {
+        let call = SvcCall {
+            number: 0x29,
+            args: [0x10, 2, 0xffff_8001, 0, 9, 9, 9, 9],
+        };
+        assert_eq!(
+            svc_trace_line(&call),
+            "svc 0x29 GetInfo x0=0x10 x1=0x2 x2=0xffff8001 x3=0x0"
+        );
+        let unknown = SvcCall {
+            number: 0x55,
+            args: [0; 8],
+        };
+        assert_eq!(
+            svc_trace_line(&unknown),
+            "svc 0x55 ? x0=0x0 x1=0x0 x2=0x0 x3=0x0"
+        );
+    }
+
+    #[test]
+    fn ipc_trace_line_names_the_command() {
+        let request = |message_type, command| Request {
+            message_type,
+            pid: None,
+            copy_handles: vec![],
+            move_handles: vec![],
+            buffers: [0; 5],
+            command,
+            data: vec![],
+        };
+        let sm = Sm::default();
+        assert_eq!(
+            ipc_trace_line(&sm, &request(4, 1)),
+            "ipc sm: GetServiceHandle (1)"
+        );
+        assert_eq!(ipc_trace_line(&sm, &request(4, 9)), "ipc sm: ? (9)");
+        assert_eq!(
+            ipc_trace_line(&sm, &request(5, 3)),
+            "ipc sm: control command 3"
+        );
+        assert_eq!(ipc_trace_line(&sm, &request(2, 0)), "ipc sm: close");
+    }
+
+    #[test]
+    fn process_info_gives_the_regions_of_the_layout() {
+        // InfoType values from the Switchbrew SVC page.
+        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28]
+            .into_iter()
+            .map(|info_type| process_info(info_type).unwrap())
+            .collect();
+        assert_eq!(
+            info,
+            [
+                ALIAS_REGION.start,
+                ALIAS_REGION.size,
+                HEAP_REGION.start,
+                HEAP_REGION.size,
+                ASLR_REGION.start,
+                ASLR_REGION.size,
+                STACK_REGION.start,
+                STACK_REGION.size,
+                0,
+            ]
+        );
+        // TotalMemorySize is not implemented.
+        assert_eq!(process_info(6), None);
     }
 
     #[test]
