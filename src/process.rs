@@ -5,10 +5,14 @@
 //! A process in the VM: the guest memory of an image, its stage 1 page
 //! tables, and the vCPU of its main thread.
 
+use std::cell::RefCell;
+use std::ops::Range;
+
 use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm};
 use crate::kernel::UserMemory;
-use crate::layout::KERNEL_CODE;
+use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
+use crate::memory_map::{MemoryInfo, MemoryMap, MemoryState, Permission};
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::{boot, vectors};
 
@@ -67,7 +71,7 @@ impl<'vm> Process<'vm> {
         table_memory.write(tables.root(), &tables.bytes())?;
         Ok(Process {
             vm,
-            memory: ProcessMemory::new(tables, blocks),
+            memory: ProcessMemory::new(tables, blocks, memory_map(image)),
             _table_memory: table_memory,
             entry: image.entry,
         })
@@ -118,6 +122,17 @@ impl<'vm> Process<'vm> {
     }
 }
 
+/// The memory map of the image, with the state of each mapping and the
+/// permission that its access gives EL0.
+fn memory_map(image: &Image) -> MemoryMap {
+    let mut map = MemoryMap::new(ADDRESS_SPACE);
+    for mapping in &image.mappings {
+        let permission = Permission::of_access(mapping.access);
+        map.map(mapping.va, mapping.size, mapping.state, permission);
+    }
+    map
+}
+
 /// The kernel code page: the vector table, then the boot stub. EL0 has no
 /// access.
 fn kernel_code() -> Mapping {
@@ -127,6 +142,8 @@ fn kernel_code() -> Mapping {
         va: KERNEL_CODE,
         size: GRANULE,
         access: Access::ReadExecute,
+        // It is outside the address space, so it is not in the memory map.
+        state: MemoryState::INACCESSIBLE,
         bytes,
     }
 }
@@ -148,16 +165,62 @@ fn permissions(access: Access) -> Permissions {
 }
 
 /// Guest memory as EL0 sees it: the stage 1 tables translate each
-/// address, EL0 must be able to read the page, and the page must be in one
-/// of the blocks.
+/// address, EL0 must have the access to the page, and the page must be in
+/// one of the blocks. The memory map has the state of each page for the
+/// kernel.
 pub struct ProcessMemory<'vm> {
     tables: PageTables,
-    blocks: Vec<GuestMemory<'vm>>,
+    blocks: RefCell<Vec<GuestMemory<'vm>>>,
+    map: MemoryMap,
 }
 
 impl<'vm> ProcessMemory<'vm> {
-    pub fn new(tables: PageTables, blocks: Vec<GuestMemory<'vm>>) -> ProcessMemory<'vm> {
-        ProcessMemory { tables, blocks }
+    pub fn new(
+        tables: PageTables,
+        blocks: Vec<GuestMemory<'vm>>,
+        map: MemoryMap,
+    ) -> ProcessMemory<'vm> {
+        ProcessMemory {
+            tables,
+            blocks: RefCell::new(blocks),
+            map,
+        }
+    }
+
+    /// Calls `copy` with the IPA, the block and the range in the buffer for
+    /// each piece of `len` bytes at `va`, a piece for each page. Gives
+    /// `invalid` if a page is not mapped, if `allowed` is false for its
+    /// access, or if it is not in a block.
+    fn each_page(
+        &self,
+        va: u64,
+        len: usize,
+        allowed: fn(Access) -> bool,
+        invalid: Error,
+        mut copy: impl FnMut(u64, &mut GuestMemory<'vm>, Range<usize>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut blocks = self.blocks.borrow_mut();
+        let mut done = 0;
+        while done < len {
+            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
+            let translation = self
+                .tables
+                .translate(address)
+                .filter(|translation| allowed(translation.access))
+                .ok_or(invalid.clone())?;
+            let in_page = (GRANULE - address % GRANULE) as usize;
+            let piece = in_page.min(len - done);
+            let block = blocks
+                .iter_mut()
+                .find(|block| {
+                    translation.ipa >= block.ipa()
+                        && translation.ipa - block.ipa() < block.size() as u64
+                })
+                .ok_or(invalid.clone())?;
+            copy(translation.ipa, block, done..done + piece).map_err(|_| invalid.clone())?;
+            done += piece;
+        }
+        Ok(())
     }
 }
 
@@ -167,30 +230,32 @@ impl UserMemory for ProcessMemory<'_> {
             va,
             len: bytes.len() as u64,
         };
-        let mut done = 0;
-        while done < bytes.len() {
-            let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
-            let translation = self
-                .tables
-                .translate(address)
-                .filter(|translation| translation.access.user_can_read())
-                .ok_or(invalid.clone())?;
-            let in_page = (GRANULE - address % GRANULE) as usize;
-            let len = in_page.min(bytes.len() - done);
-            let block = self
-                .blocks
-                .iter()
-                .find(|block| {
-                    translation.ipa >= block.ipa()
-                        && translation.ipa - block.ipa() < block.size() as u64
-                })
-                .ok_or(invalid.clone())?;
-            block
-                .read(translation.ipa, &mut bytes[done..done + len])
-                .map_err(|_| invalid.clone())?;
-            done += len;
-        }
-        Ok(())
+        let len = bytes.len();
+        self.each_page(
+            va,
+            len,
+            Access::user_can_read,
+            invalid,
+            |ipa, block, range| block.read(ipa, &mut bytes[range]),
+        )
+    }
+
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        let invalid = Error::InvalidUserWrite {
+            va,
+            len: bytes.len() as u64,
+        };
+        self.each_page(
+            va,
+            bytes.len(),
+            Access::user_can_write,
+            invalid,
+            |ipa, block, range| block.write(ipa, &bytes[range]),
+        )
+    }
+
+    fn query(&self, va: u64) -> Option<MemoryInfo> {
+        self.map.query(va)
     }
 }
 

@@ -11,6 +11,7 @@
 //! ends.
 
 use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, STACK_REGION};
+use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
 use crate::nro::Nro;
 
@@ -21,6 +22,8 @@ pub struct Mapping {
     pub va: u64,
     pub size: u64,
     pub access: Access,
+    /// The memory state that the kernel gives the pages.
+    pub state: MemoryState,
     pub bytes: Vec<u8>,
 }
 
@@ -98,40 +101,49 @@ const CONFIG_ENTRY_SIZE: usize = 24;
 pub fn nro_image(nro: &Nro) -> Image {
     let mut mappings = Vec::new();
     let segments = [
-        (nro.text, Access::UserReadExecute, nro.text.size),
-        (nro.ro, Access::UserReadOnly, nro.ro.size),
+        (
+            nro.text,
+            Access::UserReadExecute,
+            MemoryState::CODE,
+            nro.text.size,
+        ),
+        (nro.ro, Access::UserReadOnly, MemoryState::CODE, nro.ro.size),
         (
             nro.data,
             Access::UserReadWrite,
+            MemoryState::CODE_DATA,
             (nro.data.size + nro.bss_size).next_multiple_of(GRANULE),
         ),
     ];
-    for (segment, access, size) in segments {
+    for (segment, access, state, size) in segments {
         if size != 0 {
             mappings.push(Mapping {
                 va: CODE_START + segment.offset,
                 size,
                 access,
+                state,
                 bytes: nro.bytes(segment).to_vec(),
             });
         }
     }
-    let loader_page = CODE_START + nro.data.offset + segments[2].2;
+    let loader_page = CODE_START + nro.data.offset + segments[2].3;
     mappings.push(Mapping {
         va: loader_page,
         size: GRANULE,
         access: Access::UserReadExecute,
+        state: MemoryState::CODE,
         bytes: loader_page_bytes(loader_page),
     });
-    for (va, size) in [
-        (STACK_REGION.start, STACK_SIZE),
-        (HEAP_REGION.start, HEAP_SIZE),
-        (MAIN_THREAD_TLS, GRANULE),
+    for (va, size, state) in [
+        (STACK_REGION.start, STACK_SIZE, MemoryState::STACK),
+        (HEAP_REGION.start, HEAP_SIZE, MemoryState::NORMAL),
+        (MAIN_THREAD_TLS, GRANULE, MemoryState::THREAD_LOCAL),
     ] {
         mappings.push(Mapping {
             va,
             size,
             access: Access::UserReadWrite,
+            state,
             bytes: Vec::new(),
         });
     }
@@ -223,15 +235,20 @@ mod tests {
         let (bytes, image) = image(0x2000, 0x1000, 0x1000, 0x1800);
         let segments: Vec<_> = image.mappings[..3]
             .iter()
-            .map(|mapping| (mapping.va - CODE_START, mapping.size, mapping.access))
+            .map(|mapping| {
+                let offset = mapping.va - CODE_START;
+                (offset, mapping.size, mapping.access, mapping.state.0)
+            })
             .collect();
+        // Memory states from the Switchbrew SVC page: Code, and [4.0.0+]
+        // CodeData.
         assert_eq!(
             segments,
             [
-                (0, 0x2000, Access::UserReadExecute),
-                (0x2000, 0x1000, Access::UserReadOnly),
+                (0, 0x2000, Access::UserReadExecute, 0x00dc_7e03),
+                (0x2000, 0x1000, Access::UserReadOnly, 0x00dc_7e03),
                 // 0x1000 bytes of data and 0x1800 bytes of BSS.
-                (0x3000, 0x3000, Access::UserReadWrite),
+                (0x3000, 0x3000, Access::UserReadWrite, 0x03fe_bd04),
             ]
         );
         assert_eq!(image.mappings[0].bytes, bytes[..0x2000]);
@@ -245,6 +262,7 @@ mod tests {
         let page = loader_page(&image);
         assert_eq!(page.va, CODE_START + 0x6000);
         assert_eq!((page.size, page.access), (0x1000, Access::UserReadExecute));
+        assert_eq!(page.state, MemoryState::CODE);
         // The return address is `svc #0x8000`.
         assert_eq!(page.bytes[..4], [0x01, 0x00, 0x10, 0xd4]);
     }
@@ -300,16 +318,37 @@ mod tests {
                     mapping.va,
                     mapping.size,
                     mapping.access,
+                    mapping.state.0,
                     mapping.bytes.len(),
                 )
             })
             .collect();
+        // Memory states from the Switchbrew SVC page: Stack, Normal (the
+        // heap) and ThreadLocal.
         assert_eq!(
             rest,
             [
-                (STACK_REGION.start, STACK_SIZE, Access::UserReadWrite, 0),
-                (HEAP_REGION.start, HEAP_SIZE, Access::UserReadWrite, 0),
-                (KERNEL_MAP_REGION.start, 0x1000, Access::UserReadWrite, 0),
+                (
+                    STACK_REGION.start,
+                    STACK_SIZE,
+                    Access::UserReadWrite,
+                    0x005c_3c0b,
+                    0
+                ),
+                (
+                    HEAP_REGION.start,
+                    HEAP_SIZE,
+                    Access::UserReadWrite,
+                    0x037e_bd05,
+                    0
+                ),
+                (
+                    KERNEL_MAP_REGION.start,
+                    0x1000,
+                    Access::UserReadWrite,
+                    0x0040_200c,
+                    0
+                ),
             ]
         );
     }

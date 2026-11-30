@@ -51,6 +51,10 @@ pub enum Error {
     UnimplementedSvc { number: u16 },
     /// EL0 cannot read `len` bytes at the guest virtual address `va`.
     InvalidUserAddress { va: u64, len: u64 },
+    /// EL0 cannot write `len` bytes at the guest virtual address `va`.
+    InvalidUserWrite { va: u64, len: u64 },
+    /// A call that Smac does not support, with the reason.
+    Unsupported(String),
     /// The stage 1 page tables cannot map process memory.
     Map(MapError),
     /// The program returned to the loader with a Result code that is not
@@ -171,6 +175,10 @@ impl fmt::Display for Error {
             Error::InvalidUserAddress { va, len } => {
                 write!(f, "EL0 cannot read {len:#x} bytes at VA {va:#x}")
             }
+            Error::InvalidUserWrite { va, len } => {
+                write!(f, "EL0 cannot write {len:#x} bytes at VA {va:#x}")
+            }
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::Map(error) => write!(f, "cannot map process memory: {error}"),
             // Module bits [8:0] and description bits [21:9]: R_MODULE and
             // R_DESCRIPTION in libnx nx/include/switch/result.h.

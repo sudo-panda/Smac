@@ -12,9 +12,20 @@ use std::collections::VecDeque;
 
 use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
 use crate::loader::SVC_RETURN_TO_LOADER;
+use crate::memory_map::MemoryInfo;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
+/// MemoryInfo struct for the output, and X2 the address to query. W0
+/// returns a Result code, and W1 the PageInfo.
+pub const SVC_QUERY_MEMORY: u16 = 0x06;
+
+/// The PageInfo that svcQueryMemory gives. The Switchbrew SVC page does
+/// not describe it; Ryujinx (Syscall.cs, QueryMemory) and Hydra
+/// (kernel.cpp, Kernel::queryMemory) give 0.
+const PAGE_INFO: u64 = 0;
 
 /// svcOutputDebugString (`svc 0x27` in libnx svc.s). X0 is the address of
 /// the text and X1 its size in bytes. W0 returns a Result code.
@@ -52,11 +63,27 @@ pub trait UserMemory {
     /// Copies the bytes at the guest virtual address `va` into `bytes`.
     /// Returns [`Error::InvalidUserAddress`] if EL0 cannot read all of them.
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error>;
+
+    /// Copies `bytes` to the guest virtual address `va`. Returns
+    /// [`Error::InvalidUserWrite`] if EL0 cannot write all of them.
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// The memory info for `va` in the memory map of the process, or
+    /// `None` if `va` is outside the address space.
+    fn query(&self, va: u64) -> Option<MemoryInfo>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
     fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
         (**self).read(va, bytes)
+    }
+
+    fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        (**self).write(va, bytes)
+    }
+
+    fn query(&self, va: u64) -> Option<MemoryInfo> {
+        (**self).query(va)
     }
 }
 
@@ -103,6 +130,20 @@ impl<M: UserMemory> Kernel<M> {
     /// return to the loader.
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    fn query_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let info_address = vcpu.reg(Reg::x(0))?;
+        let address = vcpu.reg(Reg::x(2))?;
+        let info = self.memory.query(address).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "svcQueryMemory for {address:#x}, outside the address space"
+            ))
+        })?;
+        self.memory.write(info_address, &info.bytes())?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS)?;
+        vcpu.set_reg(Reg::x(1), PAGE_INFO)?;
+        Ok(Control::Continue)
     }
 
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
@@ -175,6 +216,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
                     result => Err(Error::ProgramFailed { result }),
                 }
             }
+            SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
         }
@@ -223,6 +265,17 @@ mod tests {
                 *byte = ((offset + i as u64) % 251) as u8;
             }
             Ok(())
+        }
+
+        fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+            Err(Error::InvalidUserWrite {
+                va,
+                len: bytes.len() as u64,
+            })
+        }
+
+        fn query(&self, _va: u64) -> Option<MemoryInfo> {
+            None
         }
     }
 

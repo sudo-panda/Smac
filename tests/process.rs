@@ -83,6 +83,41 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcQueryMemory (0x06): X0 is the MemoryInfo output, X2 the address.
+guest_program!(
+    query_memory,
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, sp              // the stack",
+    "    svc  #0x06",
+    "    mov  x24, x1             // PageInfo",
+    "    ldp  x19, x20, [sp]      // BaseAddress, Size",
+    "    ldp  w21, w22, [sp, #0x10] // MemoryType, MemoryAttribute",
+    "    ldr  w23, [sp, #0x18]    // MemoryPermission",
+    "    mov  x0, sp",
+    "    movz x2, #0x800, lsl #16 // CODE_START: the text",
+    "    svc  #0x06",
+    "    ldp  x25, x26, [sp]",
+    "    ldr  w27, [sp, #0x10]",
+    "    ldr  w28, [sp, #0x18]",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    query_outside_the_address_space,
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    movz x2, #0x1000",
+    "    svc  #0x06",
+);
+
+guest_program!(
+    query_into_the_text,
+    "    adr  x0, .",
+    "    mov  x2, sp",
+    "    svc  #0x06",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -149,8 +184,8 @@ fn program_addresses_match_the_layout() {
 mod needs_vm {
     use smac::hv::Error;
     use smac::hv::Vm;
-    use smac::layout::{HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION};
-    use smac::loader::{self, HEAP_SIZE};
+    use smac::layout::{CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, STACK_REGION};
+    use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
     use smac::nro::Nro;
     use smac::process::Process;
     use smac::syndrome::{FaultStatus, Syndrome};
@@ -258,6 +293,51 @@ mod needs_vm {
         assert_ne!(registers.x[19], 0);
         // DCZID_EL0.DZP (bit 4) is clear: EL0 can run DC ZVA.
         assert_eq!(registers.x[20] & 1 << 4, 0);
+    }
+
+    #[test]
+    fn query_memory_gives_the_state_of_the_stack_and_the_text() {
+        let run = run_nro(&nro(super::query_memory())).unwrap();
+        let registers = run.result.unwrap();
+        // MemoryType 0xb (Stack) and 3 (Code), permission 3 (rw-) and 5
+        // (r-x), from the Switchbrew SVC page. The text is the header page
+        // and the program page.
+        assert_eq!(
+            registers.x[19..29],
+            [
+                STACK_REGION.start,
+                STACK_SIZE,
+                0xb,
+                0,
+                3,
+                0,
+                CODE_START,
+                0x2000,
+                3,
+                5
+            ]
+        );
+    }
+
+    #[test]
+    fn query_memory_outside_the_address_space_is_unsupported() {
+        let run = run_nro(&nro(super::query_outside_the_address_space())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: svcQueryMemory for 0x1000, outside the address space"
+        );
+    }
+
+    #[test]
+    fn query_memory_into_memory_that_el0_cannot_write_is_an_error() {
+        let run = run_nro(&nro(super::query_into_the_text())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err(),
+            Error::InvalidUserWrite {
+                va: NRO_PROGRAM_VA,
+                len: 0x28
+            }
+        );
     }
 
     #[test]

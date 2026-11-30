@@ -183,6 +183,11 @@ impl Access {
             Access::UserReadOnly | Access::UserReadWrite | Access::UserReadExecute
         )
     }
+
+    /// True if EL0 can write the page.
+    pub fn user_can_write(self) -> bool {
+        self == Access::UserReadWrite
+    }
 }
 
 /// Where a virtual address goes.

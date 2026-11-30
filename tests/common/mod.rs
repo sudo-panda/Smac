@@ -18,8 +18,9 @@ use smac::hv::{
     run_until_stop,
 };
 use smac::kernel::{Kernel, SvcCall};
-use smac::layout::CODE_START;
+use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
+use smac::memory_map::MemoryMap;
 use smac::mmu::{self, Access, PageTables};
 use smac::nro::Nro;
 use smac::process::{Process, ProcessMemory};
@@ -202,7 +203,9 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
         _table_memory,
         mut vcpu,
     } = boot(&vm, program, Mode::El0)?;
-    let mut kernel = Kernel::new(ProcessMemory::new(tables.unwrap(), vec![ram]));
+    // The harness memory has no memory states, so the map is empty.
+    let map = MemoryMap::new(ADDRESS_SPACE);
+    let mut kernel = Kernel::new(ProcessMemory::new(tables.unwrap(), vec![ram], map));
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
