@@ -27,6 +27,11 @@ pub trait Service: Sized + 'static {
     const NAME: &'static str;
     /// The commands that the service implements.
     const COMMANDS: &'static [Command<Self>];
+    /// The size of the pointer buffer of the server, which the CMIF control
+    /// command QueryPointerBufferSize gives. The default is the value of
+    /// Ryujinx (src/Ryujinx.HLE/HOS/Services/ServerBase.cs,
+    /// PointerBufferSize), which it gives for each service.
+    const POINTER_BUFFER_SIZE: u16 = 0x8000;
 }
 
 /// An open session to a service, as the kernel uses it.
@@ -35,6 +40,9 @@ pub trait Session {
 
     /// The name of command `id`, if the service implements it.
     fn command_name(&self, id: u32) -> Option<&'static str>;
+
+    /// The size of the pointer buffer of the server.
+    fn pointer_buffer_size(&self) -> u16;
 
     /// Handles a request. A command that the service does not implement is
     /// `Error::UnimplementedCommand`.
@@ -51,6 +59,10 @@ impl<S: Service> Session for S {
             .iter()
             .find(|command| command.id == id)
             .map(|command| command.name)
+    }
+
+    fn pointer_buffer_size(&self) -> u16 {
+        S::POINTER_BUFFER_SIZE
     }
 
     fn invoke(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -148,6 +160,7 @@ mod tests {
         let mut session = registry.open("count").unwrap();
         assert_eq!(session.service_name(), "count");
         assert_eq!(session.command_name(7), Some("Count"));
+        assert_eq!(session.pointer_buffer_size(), 0x8000);
         session.invoke(&mut NoServices, &request(7)).unwrap();
         let reply = session.invoke(&mut NoServices, &request(7)).unwrap();
         assert_eq!(reply.data, 2_u32.to_le_bytes());

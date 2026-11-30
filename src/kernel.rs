@@ -10,11 +10,18 @@
 
 use std::collections::VecDeque;
 
-use crate::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+use crate::handle_table::{HandleTable, Object};
+use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
+use crate::ipc::{
+    MESSAGE_SIZE, Reply, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT, parse_request,
+    reply_message,
+};
 use crate::layout::{ADDRESS_SPACE, ALIAS_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::SVC_RETURN_TO_LOADER;
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
+use crate::service::{Context, Registry, Service, Session};
+use crate::sm::Sm;
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
@@ -49,6 +56,34 @@ pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
 /// InvalidCombination (module 1, description 116): Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 const RESULT_INVALID_COMBINATION: u32 = 0xe801;
+
+/// svcCloseHandle (`svc 0x16` in libnx svc.s). W0 is the handle. W0
+/// returns a Result code.
+pub const SVC_CLOSE_HANDLE: u16 = 0x16;
+
+/// svcConnectToNamedPort (`svc 0x1f` in libnx svc.s). X1 is the address of
+/// the port name. W0 returns a Result code, and W1 the session handle.
+pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
+
+/// svcSendSyncRequest (`svc 0x21` in libnx svc.s). W0 is the session
+/// handle, and the message is at the start of the thread-local region.
+/// W0 returns a Result code.
+pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+
+/// Kernel Result codes (module 1) from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: InvalidHandle (114),
+/// MaximumExceeded (119) and PortRemoteClosed (123).
+pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
+pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
+pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
+
+/// The longest port name, with its zero byte, that svcConnectToNamedPort
+/// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
+const PORT_NAME_SIZE: usize = 12;
+
+/// The process ID that the kernel gives the process: the first process ID
+/// that Ryujinx gives (KernelConstants.cs, InitialProcessId).
+pub const PROCESS_ID: u64 = 0x51;
 
 /// svcOutputDebugString (`svc 0x27` in libnx svc.s). X0 is the address of
 /// the text and X1 its size in bytes. W0 returns a Result code.
@@ -130,6 +165,8 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
+    handles: HandleTable,
+    registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
@@ -139,10 +176,17 @@ impl<M: UserMemory> Kernel<M> {
     pub fn new(memory: M) -> Kernel<M> {
         Kernel {
             memory,
+            handles: HandleTable::new(),
+            registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
         }
+    }
+
+    /// The services that sm: GetServiceHandle can open.
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
     }
 
     /// The last `SVC_HISTORY` SVCs, oldest first. It includes an SVC that
@@ -235,6 +279,104 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    fn close_handle(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let result = if self.handles.close(handle) {
+            RESULT_SUCCESS
+        } else {
+            RESULT_INVALID_HANDLE
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// The only named port is "sm:", the service manager.
+    fn connect_to_named_port(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let mut name = Vec::new();
+        loop {
+            if name.len() == PORT_NAME_SIZE {
+                vcpu.set_reg(Reg::x(0), RESULT_MAXIMUM_EXCEEDED.into())?;
+                return Ok(Control::Continue);
+            }
+            let mut byte = [0];
+            let va = address.wrapping_add(name.len() as u64);
+            self.memory.read(va, &mut byte)?;
+            if byte[0] == 0 {
+                break;
+            }
+            name.push(byte[0]);
+        }
+        let name = String::from_utf8_lossy(&name);
+        if name != Sm::NAME {
+            return Err(Error::Unimplemented(format!("named port {name}")));
+        }
+        let handle = self
+            .handles
+            .add(Object::Session(Some(Box::new(Sm::default()))));
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        vcpu.set_reg(Reg::x(1), handle.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let session = match self.handles.get_mut(handle) {
+            Some(Object::Session(session)) => session,
+            _ => {
+                vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
+                return Ok(Control::Continue);
+            }
+        };
+        let Some(mut service) = session.take() else {
+            // The server closed the session.
+            vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+            return Ok(Control::Continue);
+        };
+        let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
+        let mut message = [0; MESSAGE_SIZE];
+        let reply = self.memory.read(tls, &mut message).and_then(|()| {
+            let request = parse_request(&message, PROCESS_ID).map_err(|error| {
+                Error::Unsupported(format!("{error} to {}", service.service_name()))
+            })?;
+            match request.message_type {
+                TYPE_CLOSE => Ok(None),
+                TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
+                    control(service.as_ref(), request.command)
+                }
+                _ => {
+                    let mut context = ServiceContext {
+                        handles: &mut self.handles,
+                        registry: &self.registry,
+                    };
+                    service.invoke(&mut context, &request).map(Some)
+                }
+            }
+        });
+        let reply = match reply {
+            Ok(None) => {
+                // Close: the server closes the session and does not reply.
+                // The client gets PortRemoteClosed, as in Ryujinx
+                // (ServerBase.cs and KServerSession.cs).
+                vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+                return Ok(Control::Continue);
+            }
+            Ok(Some(reply)) => reply,
+            Err(error) => return Err(error),
+        };
+        if let Some(Object::Session(session)) = self.handles.get_mut(handle) {
+            *session = Some(service);
+        }
+        let message = reply_message(&reply).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "a reply that does not fit in an IPC message: {reply:?}"
+            ))
+        })?;
+        self.memory.write(tls, &message)?;
+        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        Ok(Control::Continue)
+    }
+
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
@@ -242,6 +384,35 @@ impl<M: UserMemory> Kernel<M> {
         self.record_debug_text(text);
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         Ok(Control::Continue)
+    }
+}
+
+/// The CMIF control commands (InvokeManagerMethod on the Switchbrew HIPC
+/// page) that the kernel implements for each session: 3,
+/// QueryPointerBufferSize, which gives a u16.
+fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> {
+    match command {
+        3 => Ok(Some(Reply {
+            data: service.pointer_buffer_size().to_le_bytes().to_vec(),
+            ..Reply::default()
+        })),
+        _ => Err(Error::Unimplemented(format!(
+            "{} control command {command}",
+            service.service_name()
+        ))),
+    }
+}
+
+/// The kernel as services see it.
+struct ServiceContext<'a> {
+    handles: &'a mut HandleTable,
+    registry: &'a Registry,
+}
+
+impl Context for ServiceContext<'_> {
+    fn open_service(&mut self, name: &str) -> Option<u32> {
+        let session = self.registry.open(name)?;
+        Some(self.handles.add(Object::Session(Some(session))))
     }
 }
 
@@ -332,6 +503,9 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             SVC_GET_INFO => self.get_info(vcpu),
+            SVC_CLOSE_HANDLE => self.close_handle(vcpu),
+            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu),
+            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
         }
     }

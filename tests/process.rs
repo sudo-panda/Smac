@@ -253,6 +253,67 @@ guest_program!(
     "    svc  #0x29",
 );
 
+// svcConnectToNamedPort (0x1f): X1 is the port name; W1 returns the
+// handle. svcCloseHandle (0x16) and svcSendSyncRequest (0x21): W0 is the
+// handle.
+guest_program!(
+    connect_and_close,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x0             // the Result",
+    "    mov  x20, x1             // the handle",
+    "    mov  x0, x20",
+    "    svc  #0x16",
+    "    mov  x21, x0",
+    "    mov  x0, x20",
+    "    svc  #0x16",
+    "    mov  x22, x0             // the handle is gone",
+    "    mov  x0, #1              // the main thread: not a session",
+    "    svc  #0x21",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    close_session,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x1",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #2             // HIPC message type 2: Close",
+    "    str  w10, [x9]",
+    "    str  wzr, [x9, #4]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x20, x0",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x21, x0             // the session stays closed",
+    "    mov  x0, x19",
+    "    svc  #0x16",
+    "    mov  x22, x0             // the handle closes",
+    "    svc  #0x07",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    connect_to_an_unknown_port,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "1:  .asciz \"xyz\"",
+);
+
+guest_program!(
+    connect_with_a_long_name,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+    "1:  .ascii \"twelve_chars\"",
+    "    .byte 0",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -545,6 +606,38 @@ mod needs_vm {
             run.result.unwrap_err().to_string(),
             "unimplemented svcGetInfo info type 6"
         );
+    }
+
+    /// Kernel Result codes from Ryujinx KernelResult.cs: InvalidHandle
+    /// 0xe401, MaximumExceeded 0xee01 and PortRemoteClosed 0xf601.
+    #[test]
+    fn connect_to_named_port_gives_a_session_that_close_handle_closes() {
+        let run = run_nro(&nro(super::connect_and_close())).unwrap();
+        let registers = run.result.unwrap();
+        // Handle 2: the first handle after the main thread.
+        assert_eq!(registers.x[19..24], [0, 2, 0, 0xe401, 0xe401]);
+    }
+
+    #[test]
+    fn a_closed_session_gives_port_remote_closed() {
+        let run = run_nro(&nro(super::close_session())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..23], [0xf601, 0xf601, 0]);
+    }
+
+    #[test]
+    fn connect_to_an_unknown_port_names_it() {
+        let run = run_nro(&nro(super::connect_to_an_unknown_port())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented named port xyz"
+        );
+    }
+
+    #[test]
+    fn port_name_longer_than_11_bytes_is_maximum_exceeded() {
+        let run = run_nro(&nro(super::connect_with_a_long_name())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0xee01);
     }
 
     #[test]
