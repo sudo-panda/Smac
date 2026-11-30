@@ -168,6 +168,112 @@ guest_program!(
     "    hvc  #0",
 );
 
+// Programs for run_el0_guest.
+
+guest_program!(el0_breakpoint, "brk #5");
+
+guest_program!(el0_unknown_svc, "svc #0x29");
+
+guest_program!(el0_wide_svc, "svc #0x1234");
+
+// An SVC at EL1 goes to the vector for the current EL, not to the handler.
+guest_program!(el1_svc, "svc #0x27", "hvc #0");
+
+// Programs for run_el0_process. SVC numbers from libnx svc.s:
+// svcExitProcess 0x07, svcOutputDebugString 0x27.
+
+guest_program!(
+    el0_hello,
+    "    adr  x0, 1f",
+    "    movz x1, #14",
+    "    svc  #0x27         // svcOutputDebugString(text, 14)",
+    "    mov  x2, x0         // the Result",
+    "    svc  #0x07         // svcExitProcess",
+    "1:  .ascii \"Hello from EL0\"",
+);
+
+guest_program!(
+    el0_text_across_pages,
+    "    ldr  x3, =0x4847464544434241   // ABCDEFGH",
+    "    movz x0, #0x4000, lsl #16",
+    "    movk x0, #0x1ffc               // 4 bytes before the second data page",
+    "    str  x3, [x0]",
+    "    movz x1, #8",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    el0_text_in_el1_page,
+    "    movz x0, #0x4000, lsl #16",
+    "    movk x0, #0x4000               // KERNEL_DATA_VA: an EL1-only page in RAM",
+    "    movz x1, #4",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    el0_long_text,
+    "    movz x0, #0x4000, lsl #16",
+    "    movk x0, #0x1000               // DATA_VA",
+    "    mov  x3, x0",
+    "    movz x4, #0x41                 // 4096 times A",
+    "    movz x5, #4096",
+    "1:  strb w4, [x3], #1",
+    "    subs x5, x5, #1",
+    "    b.ne 1b",
+    "    movz x4, #0x42                 // then 904 times B",
+    "    movz x5, #904",
+    "2:  strb w4, [x3], #1",
+    "    subs x5, x5, #1",
+    "    b.ne 2b",
+    "    movz x1, #5000",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    el0_invalid_utf8,
+    "    adr  x0, 1f",
+    "    movz x1, #3",
+    "    svc  #0x27",
+    "    svc  #0x07",
+    "1:  .byte 0x41, 0xff, 0x42",
+);
+
+guest_program!(
+    el0_huge_size,
+    "    movz x0, #0x4000, lsl #16",
+    "    movk x0, #0x1000               // DATA_VA",
+    "    movn x1, #0                    // u64::MAX",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    el0_text_into_unmapped_page,
+    "    movz x0, #0x4000, lsl #16",
+    "    movk x0, #0x2ffc               // 4 bytes before UNMAPPED_VA",
+    "    movz x1, #8",
+    "    svc  #0x27",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    el0_svcs,
+    "    movz x0, #1",
+    "    svc  #1        // the host multiplies x0 by 10",
+    "    add  x0, x0, #1",
+    "    svc  #2        // the host stops",
+);
+
+guest_program!(
+    el0_store_to_el1_page,
+    "    movz x1, #0x4002, lsl #16  // the vector table page",
+    "    str  x0, [x1]",
+    "    brk  #6",
+);
+
 guest_program!(
     named_label_loop,
     "    movz x0, #3",
@@ -247,14 +353,18 @@ mod needs_vm {
     };
 
     use super::common::{
-        CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, LOAD_IPA, NO_MEMORY_VA, NoHostCalls, REMAPPED_IPA,
-        REMAPPED_VA, Registers, UNMAPPED_VA, run_guest, run_guest_with_mmu,
+        CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, KERNEL_DATA_VA, LOAD_IPA, NO_MEMORY_VA, NoHostCalls,
+        REMAPPED_IPA, REMAPPED_VA, Registers, UNMAPPED_VA, VECTORS_IPA, run_el0_guest,
+        run_el0_process, run_guest, run_guest_with_mmu,
     };
     use super::{
-        add_through_host, adrp_and_adr, breakpoint, counting_loop, el1_registers,
-        load_from_unmapped_ipa, mmu_jump_to_data, mmu_load_from_unmapped_va, mmu_reads_and_writes,
-        mmu_store_to_code, mmu_store_to_remapped_va, mmu_store_without_memory,
-        store_to_unmapped_ipa, sum_of_table, unaligned_load, wait_10_seconds,
+        add_through_host, adrp_and_adr, breakpoint, counting_loop, el0_breakpoint, el0_hello,
+        el0_huge_size, el0_invalid_utf8, el0_long_text, el0_store_to_el1_page, el0_svcs,
+        el0_text_across_pages, el0_text_in_el1_page, el0_text_into_unmapped_page, el0_unknown_svc,
+        el0_wide_svc, el1_registers, el1_svc, load_from_unmapped_ipa, mmu_jump_to_data,
+        mmu_load_from_unmapped_va, mmu_reads_and_writes, mmu_store_to_code,
+        mmu_store_to_remapped_va, mmu_store_without_memory, store_to_unmapped_ipa, sum_of_table,
+        unaligned_load, wait_10_seconds,
     };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
@@ -419,6 +529,10 @@ mod needs_vm {
     /// SP_ELx (offset 0x200): the guests run in EL1h.
     const EL1H_SYNCHRONOUS: u16 = 4;
 
+    /// The vector entry for a synchronous exception from EL0 in AArch64
+    /// (offset 0x400).
+    const EL0_SYNCHRONOUS: u16 = 8;
+
     #[test]
     fn breakpoint_is_a_guest_exception() {
         let (entry, syndrome, _, pc) = guest_exception(breakpoint());
@@ -547,5 +661,171 @@ mod needs_vm {
                 .contains("write at address 0x48001010, IPA 0x49000010"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn el0_breakpoint_goes_to_the_lower_el_vector() {
+        let (entry, syndrome, _, pc) =
+            exception_from(run_el0_guest(el0_breakpoint(), &mut NoHostCalls));
+        assert_eq!(entry, EL0_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), 0x3c);
+        assert_eq!(syndrome.0 & 0xffff, 5);
+        assert_eq!(pc, CODE_VA);
+    }
+
+    #[test]
+    fn el0_cannot_write_an_el1_page() {
+        let (entry, syndrome, address, pc) =
+            exception_from(run_el0_guest(el0_store_to_el1_page(), &mut NoHostCalls));
+        assert_eq!(entry, EL0_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), EC_DATA_ABORT_LOWER);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!((address, pc), (VECTORS_IPA, CODE_VA + 4));
+    }
+
+    /// Multiplies X0 by 10 at `svc #1` and stops at `svc #2`.
+    #[derive(Default)]
+    struct SvcRecorder {
+        numbers: Vec<u16>,
+    }
+
+    impl HostCallHandler for SvcRecorder {
+        fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            Err(Error::UnimplementedHostCall { immediate })
+        }
+
+        fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
+            assert!(self.numbers.len() < 2, "more than 2 SVCs");
+            self.numbers.push(number);
+            match number {
+                1 => {
+                    let x0 = vcpu.reg(Reg::x(0))?;
+                    vcpu.set_reg(Reg::x(0), x0 * 10)?;
+                    Ok(Control::Continue)
+                }
+                2 => Ok(Control::Stop),
+                _ => Err(Error::UnimplementedSvc { number }),
+            }
+        }
+    }
+
+    #[test]
+    fn svc_from_el0_goes_to_the_handler_and_returns() {
+        let mut recorder = SvcRecorder::default();
+        let registers = run_el0_guest(el0_svcs(), &mut recorder).unwrap();
+        assert_eq!(recorder.numbers, [1, 2]);
+        // 1 * 10 from the host, then + 1 at EL0 after the return.
+        assert_eq!(registers.x[0], 11);
+    }
+
+    #[test]
+    fn unknown_svc_is_an_error_with_its_number() {
+        let error = run_el0_guest(el0_unknown_svc(), &mut NoHostCalls).unwrap_err();
+        assert_eq!(error, Error::UnimplementedSvc { number: 0x29 });
+        assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+    }
+
+    #[test]
+    fn svc_number_has_all_16_bits() {
+        let error = run_el0_guest(el0_wide_svc(), &mut NoHostCalls).unwrap_err();
+        assert_eq!(error, Error::UnimplementedSvc { number: 0x1234 });
+    }
+
+    #[test]
+    fn svc_at_el1_is_a_guest_exception() {
+        let (entry, syndrome, _, pc) = guest_exception_with_mmu(el1_svc());
+        assert_eq!(entry, EL1H_SYNCHRONOUS);
+        assert_eq!(syndrome.svc_immediate(), Some(0x27));
+        // ELR_EL1 points after the svc.
+        assert_eq!(pc, CODE_VA + 4);
+    }
+
+    #[test]
+    fn el0_program_prints_and_exits() {
+        let process = run_el0_process(el0_hello()).unwrap();
+        let registers = process.result.unwrap();
+        assert_eq!(process.debug_output, ["Hello from EL0"]);
+        assert!(process.exited);
+        // svcOutputDebugString returned ResultSuccess.
+        assert_eq!(registers.x[2], 0);
+    }
+
+    #[test]
+    fn debug_text_can_cross_a_page_boundary() {
+        let process = run_el0_process(el0_text_across_pages()).unwrap();
+        process.result.unwrap();
+        assert_eq!(process.debug_output, ["ABCDEFGH"]);
+    }
+
+    #[test]
+    fn debug_text_in_an_el1_page_is_an_error() {
+        let process = run_el0_process(el0_text_in_el1_page()).unwrap();
+        assert_eq!(
+            process.result.unwrap_err(),
+            Error::InvalidUserAddress {
+                va: KERNEL_DATA_VA,
+                len: 4
+            }
+        );
+        assert!(process.debug_output.is_empty());
+        assert!(!process.exited);
+    }
+
+    #[test]
+    fn kernel_reports_an_unknown_svc() {
+        let process = run_el0_process(el0_unknown_svc()).unwrap();
+        let error = process.result.unwrap_err();
+        assert_eq!(error.to_string(), "unimplemented SVC 0x29");
+    }
+
+    #[test]
+    fn kernel_reads_a_text_in_4_kib_pieces() {
+        let process = run_el0_process(el0_long_text()).unwrap();
+        process.result.unwrap();
+        let expected = "A".repeat(4096) + &"B".repeat(904);
+        assert_eq!(process.debug_output, [expected]);
+    }
+
+    #[test]
+    fn debug_text_that_is_not_utf8_keeps_the_other_bytes() {
+        let process = run_el0_process(el0_invalid_utf8()).unwrap();
+        process.result.unwrap();
+        assert_eq!(process.debug_output, ["A\u{fffd}B"]);
+    }
+
+    #[test]
+    fn huge_size_stops_at_the_first_page_el0_cannot_read() {
+        let process = run_el0_process(el0_huge_size()).unwrap();
+        assert_eq!(
+            process.result.unwrap_err(),
+            Error::InvalidUserAddress {
+                va: UNMAPPED_VA,
+                len: 0x1000
+            }
+        );
+    }
+
+    #[test]
+    fn debug_text_into_an_unmapped_page_is_an_error() {
+        let process = run_el0_process(el0_text_into_unmapped_page()).unwrap();
+        assert_eq!(
+            process.result.unwrap_err(),
+            Error::InvalidUserAddress {
+                va: UNMAPPED_VA - 4,
+                len: 8
+            }
+        );
+        assert!(process.debug_output.is_empty());
+    }
+
+    #[test]
+    fn kernel_reports_an_unknown_svc_with_all_16_bits() {
+        let process = run_el0_process(el0_wide_svc()).unwrap();
+        let error = process.result.unwrap_err();
+        assert_eq!(error.to_string(), "unimplemented SVC 0x1234");
     }
 }

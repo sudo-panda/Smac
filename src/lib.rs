@@ -9,6 +9,11 @@ pub mod syndrome;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hv;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod kernel;
+
 pub mod mmu;
 
 pub mod vectors;
+
+pub mod boot;

@@ -43,8 +43,11 @@ const TABLE_OR_PAGE: u64 = 0b11;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 /// AttrIndx = 0, bits [4:2]: MAIR_EL1.Attr0, Normal write-back memory.
 const NORMAL_MEMORY: u64 = 0 << 2;
-/// AP[2] = 1, bit 7: read-only. AP[1] = 0 (bit 6): no EL0 access.
+/// AP[2] = 1, bit 7: read-only.
 const READ_ONLY: u64 = 1 << 7;
+/// AP[1] = 1, bit 6: EL0 has the same data access as EL1. EL1 then cannot
+/// execute the page if it is writable (D8.4.1).
+const EL0_ACCESS: u64 = 1 << 6;
 /// SH = 0b11, bits [9:8]: Inner Shareable.
 const INNER_SHAREABLE: u64 = 0b11 << 8;
 /// AF, bit 10: the access flag. The M4 does not set it in hardware
@@ -106,32 +109,77 @@ const SCTLR_M: u64 = 1 << 0;
 const SCTLR_C: u64 = 1 << 2;
 const SCTLR_I: u64 = 1 << 12;
 
-/// What EL1 can do with a page. EL0 has no access. EL1 can always read.
+/// What the guest can do with a page. EL1 can always read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
+    /// EL1 can read. EL0 has no access.
     ReadOnly,
+    /// EL1 can read and write. EL0 has no access.
     ReadWrite,
+    /// EL1 can read and execute. EL0 has no access.
     ReadExecute,
+    /// EL1 can read, write and execute. EL0 has no access.
     ReadWriteExecute,
+    /// EL0 and EL1 can read.
+    UserReadOnly,
+    /// EL0 and EL1 can read and write.
+    UserReadWrite,
+    /// EL0 and EL1 can read, and EL0 can execute.
+    UserReadExecute,
 }
 
 impl Access {
+    /// AP, PXN and UXN for the access. The table is D8.4.1, Table D8-63.
     fn bits(self) -> u64 {
-        let (writable, executable) = match self {
-            Access::ReadOnly => (false, false),
-            Access::ReadWrite => (true, false),
-            Access::ReadExecute => (false, true),
-            Access::ReadWriteExecute => (true, true),
+        let (ap, el1_executes, el0_executes) = match self {
+            Access::ReadOnly => (READ_ONLY, false, false),
+            Access::ReadWrite => (0, false, false),
+            Access::ReadExecute => (READ_ONLY, true, false),
+            Access::ReadWriteExecute => (0, true, false),
+            Access::UserReadOnly => (READ_ONLY | EL0_ACCESS, false, false),
+            Access::UserReadWrite => (EL0_ACCESS, false, false),
+            Access::UserReadExecute => (READ_ONLY | EL0_ACCESS, false, true),
         };
-        let mut bits = UNPRIVILEGED_EXECUTE_NEVER;
-        if !writable {
-            bits |= READ_ONLY;
-        }
-        if !executable {
+        let mut bits = ap;
+        if !el1_executes {
             bits |= PRIVILEGED_EXECUTE_NEVER;
+        }
+        if !el0_executes {
+            bits |= UNPRIVILEGED_EXECUTE_NEVER;
         }
         bits
     }
+
+    /// The access of a page descriptor that `PageTables` wrote.
+    fn of_descriptor(descriptor: u64) -> Option<Access> {
+        let all = [
+            Access::ReadOnly,
+            Access::ReadWrite,
+            Access::ReadExecute,
+            Access::ReadWriteExecute,
+            Access::UserReadOnly,
+            Access::UserReadWrite,
+            Access::UserReadExecute,
+        ];
+        let mask = READ_ONLY | EL0_ACCESS | PRIVILEGED_EXECUTE_NEVER | UNPRIVILEGED_EXECUTE_NEVER;
+        all.into_iter()
+            .find(|access| access.bits() == descriptor & mask)
+    }
+
+    /// True if EL0 can read the page.
+    pub fn user_can_read(self) -> bool {
+        matches!(
+            self,
+            Access::UserReadOnly | Access::UserReadWrite | Access::UserReadExecute
+        )
+    }
+}
+
+/// Where a virtual address goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub ipa: u64,
+    pub access: Access,
 }
 
 /// An error from `PageTables`.
@@ -264,6 +312,19 @@ impl PageTables {
         Ok(())
     }
 
+    /// The IPA and the access of the page that holds `va`, or `None` if the
+    /// tables do not map `va`.
+    pub fn translate(&self, va: u64) -> Option<Translation> {
+        if va >= 1 << VA_BITS {
+            return None;
+        }
+        let descriptor = self.page_entry(va).filter(|&entry| entry != 0)?;
+        Some(Translation {
+            ipa: (descriptor & ADDRESS) | (va & (GRANULE - 1)),
+            access: Access::of_descriptor(descriptor)?,
+        })
+    }
+
     /// Maps `size` bytes at `ipa` to the same virtual address.
     pub fn map_identity(&mut self, ipa: u64, size: u64, access: Access) -> Result<(), MapError> {
         self.map(ipa, ipa, size, access)
@@ -380,6 +441,58 @@ mod tests {
                 0x0040_0000_0000_0703, // UXN, AP = 00
             ]
         );
+    }
+
+    #[test]
+    fn user_access_sets_ap_and_execute_never() {
+        let mut tables = PageTables::new(BASE).unwrap();
+        let accesses = [
+            Access::UserReadOnly,
+            Access::UserReadWrite,
+            Access::UserReadExecute,
+        ];
+        for (n, access) in (0..).zip(accesses) {
+            tables
+                .map_identity(0x4000_0000 + n * GRANULE, GRANULE, access)
+                .unwrap();
+        }
+        let attributes: Vec<u64> = (0..3).map(|n| entry(&tables, 2, n) & !ADDRESS).collect();
+        assert_eq!(
+            attributes,
+            [
+                0x0060_0000_0000_07c3, // UXN, PXN, AP = 11 (EL0 and EL1 read-only)
+                0x0060_0000_0000_0743, // UXN, PXN, AP = 01 (EL0 and EL1 read and write)
+                0x0020_0000_0000_07c3, // PXN, AP = 11: only EL0 executes
+            ]
+        );
+        assert!(Access::UserReadOnly.user_can_read());
+        assert!(!Access::ReadWriteExecute.user_can_read());
+    }
+
+    #[test]
+    fn translates_mapped_addresses() {
+        let mut tables = PageTables::new(BASE).unwrap();
+        tables
+            .map(0x1000, 0x4000_2000, 2 * GRANULE, Access::UserReadWrite)
+            .unwrap();
+        tables
+            .map_identity(0x4000_0000, GRANULE, Access::ReadExecute)
+            .unwrap();
+        assert_eq!(
+            tables.translate(0x1234),
+            Some(Translation {
+                ipa: 0x4000_2234,
+                access: Access::UserReadWrite
+            })
+        );
+        assert_eq!(tables.translate(0x2fff).map(|t| t.ipa), Some(0x4000_3fff));
+        assert_eq!(
+            tables.translate(0x4000_0010).map(|t| t.access),
+            Some(Access::ReadExecute)
+        );
+        assert_eq!(tables.translate(0x3000), None);
+        assert_eq!(tables.translate(0x8000_0000), None);
+        assert_eq!(tables.translate(1 << VA_BITS), None);
     }
 
     #[test]
