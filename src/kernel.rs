@@ -1110,9 +1110,10 @@ impl<M: UserMemory> Kernel<M> {
         let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
         let mut message = [0; MESSAGE_SIZE];
         let reply = self.memory.read(tls, &mut message).and_then(|()| {
-            let request = parse_request(&message, PROCESS_ID).map_err(|error| {
-                Error::Unsupported(format!("{error} to {}", service.service_name()))
-            })?;
+            let request =
+                parse_request(&message, PROCESS_ID, /* domain= */ false).map_err(|error| {
+                    Error::Unsupported(format!("{error} to {}", service.service_name()))
+                })?;
             if self.trace.ipc {
                 (self.trace_sink)(&ipc_trace_line(service.as_ref(), &request));
             }
@@ -1144,7 +1145,7 @@ impl<M: UserMemory> Kernel<M> {
         if let Some(Object::Session(session)) = self.handles.get_mut(handle) {
             *session = Some(service);
         }
-        let message = reply_message(&reply).ok_or_else(|| {
+        let message = reply_message(&reply, /* domain_objects= */ None).ok_or_else(|| {
             Error::Unsupported(format!(
                 "a reply that does not fit in an IPC message: {reply:?}"
             ))

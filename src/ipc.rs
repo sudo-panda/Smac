@@ -10,6 +10,12 @@
 //! descriptors, and the raw data. The CMIF header starts at the first
 //! 16-byte aligned offset in the raw data, from the start of the message
 //! (cmifGetAlignedDataStart in libnx nx/include/switch/sf/cmif.h).
+//!
+//! In a request to a domain, a CmifDomainMessageInHeader comes before the
+//! CMIF header, and the input object IDs after the CMIF message. A reply
+//! from a domain has a CmifDomainMessageOutHeader before the CMIF header,
+//! and the output object IDs after the output values (Switchbrew HIPC
+//! page, CmifDomain; libnx cmif.h, cmifMakeRequest and cmifParseResponse).
 
 use std::fmt;
 
@@ -28,6 +34,12 @@ pub const TYPE_CONTROL_WITH_CONTEXT: u16 = 7;
 const CMIF_IN_MAGIC: u32 = u32::from_le_bytes(*b"SFCI");
 const CMIF_OUT_MAGIC: u32 = u32::from_le_bytes(*b"SFCO");
 const CMIF_HEADER_SIZE: usize = 0x10;
+const DOMAIN_HEADER_SIZE: usize = 0x10;
+
+/// CmifDomainRequestKind (Switchbrew HIPC page): a method of an object of
+/// the domain, or the release of an object.
+pub const DOMAIN_INVOKE: u8 = 1;
+pub const DOMAIN_RELEASE: u8 = 2;
 
 /// The size of a pointer (X) descriptor, of a send (A), receive (B) or
 /// exchange (W) descriptor, and of a receive list (C) descriptor.
@@ -59,10 +71,23 @@ pub struct Request {
     pub exchanges: Vec<Buffer>,
     /// The receive list (C) buffers.
     pub receive_list: Vec<Buffer>,
+    /// The domain header of a request to a domain.
+    pub domain: Option<DomainRequest>,
     /// The CMIF method ID, for a request or a control message.
     pub command: u32,
     /// The CMIF input parameters: the raw data after the CMIF header.
     pub data: Vec<u8>,
+}
+
+/// The domain part of a request to a domain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DomainRequest {
+    /// `DOMAIN_INVOKE` or `DOMAIN_RELEASE`.
+    pub kind: u8,
+    /// The object of the domain that the request is for.
+    pub object: u32,
+    /// The input object IDs.
+    pub objects: Vec<u32>,
 }
 
 impl Request {
@@ -82,6 +107,10 @@ pub enum MessageError {
     UnsupportedType(u16),
     /// The raw data has no "SFCI" CMIF header.
     NoCmifHeader,
+    /// A domain request kind that is not InvokeMethod or Release.
+    UnsupportedDomainRequest(u8),
+    /// The domain header gives more data than the raw data has.
+    DomainTooLong,
 }
 
 impl fmt::Display for MessageError {
@@ -94,13 +123,25 @@ impl fmt::Display for MessageError {
                 write!(f, "IPC message type {message_type}")
             }
             MessageError::NoCmifHeader => write!(f, "the IPC message has no CMIF header"),
+            MessageError::UnsupportedDomainRequest(kind) => {
+                write!(f, "domain request kind {kind}")
+            }
+            MessageError::DomainTooLong => write!(
+                f,
+                "the domain header of the IPC message gives more data than the message has"
+            ),
         }
     }
 }
 
-/// Reads the request in `message`. `pid` is the process ID that the kernel
-/// gives a request that asks for it.
-pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, MessageError> {
+/// Reads the request in `message`, to a domain if `domain`. `pid` is the
+/// process ID that the kernel gives a request that asks for it. A control
+/// message to a domain has no domain header.
+pub fn parse_request(
+    message: &[u8; MESSAGE_SIZE],
+    pid: u64,
+    domain: bool,
+) -> Result<Request, MessageError> {
     let word = |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
     let header0 = word(0);
     let header1 = word(4);
@@ -168,17 +209,64 @@ pub fn parse_request(message: &[u8; MESSAGE_SIZE], pid: u64) -> Result<Request, 
     }
     match message_type {
         TYPE_CLOSE => Ok(request),
-        TYPE_REQUEST | TYPE_CONTROL | TYPE_REQUEST_WITH_CONTEXT | TYPE_CONTROL_WITH_CONTEXT => {
-            let cmif = offset.next_multiple_of(16);
-            if cmif + CMIF_HEADER_SIZE > raw_end || word(cmif) != CMIF_IN_MAGIC {
-                return Err(MessageError::NoCmifHeader);
+        TYPE_REQUEST | TYPE_REQUEST_WITH_CONTEXT if domain => {
+            let start = raw_start.next_multiple_of(16);
+            if start + DOMAIN_HEADER_SIZE > raw_end {
+                return Err(MessageError::DomainTooLong);
             }
-            request.command = word(cmif + 8);
-            request.data = message[cmif + CMIF_HEADER_SIZE..raw_end].to_vec();
+            // CmifDomainMessageInHeader: the kind, the input object count,
+            // the size of the CMIF message and the object ID.
+            let header = word(start);
+            let kind = header as u8;
+            let object_count = field(header, 8, 8);
+            let cmif_size = field(header, 16, 16);
+            let cmif = start + DOMAIN_HEADER_SIZE;
+            let objects = cmif + cmif_size;
+            if objects + 4 * object_count > raw_end {
+                return Err(MessageError::DomainTooLong);
+            }
+            request.domain = Some(DomainRequest {
+                kind,
+                object: word(start + 4),
+                objects: (0..object_count).map(|i| word(objects + 4 * i)).collect(),
+            });
+            match kind {
+                DOMAIN_RELEASE => Ok(request),
+                DOMAIN_INVOKE => {
+                    read_cmif(message, cmif, objects, &mut request)?;
+                    Ok(request)
+                }
+                other => Err(MessageError::UnsupportedDomainRequest(other)),
+            }
+        }
+        TYPE_REQUEST | TYPE_CONTROL | TYPE_REQUEST_WITH_CONTEXT | TYPE_CONTROL_WITH_CONTEXT => {
+            read_cmif(
+                message,
+                raw_start.next_multiple_of(16),
+                raw_end,
+                &mut request,
+            )?;
             Ok(request)
         }
         other => Err(MessageError::UnsupportedType(other)),
     }
+}
+
+/// Reads the CMIF message at `cmif` that ends at `end`: the "SFCI" header
+/// with the command, then the input parameters.
+fn read_cmif(
+    message: &[u8; MESSAGE_SIZE],
+    cmif: usize,
+    end: usize,
+    request: &mut Request,
+) -> Result<(), MessageError> {
+    let word = |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
+    if cmif + CMIF_HEADER_SIZE > end || word(cmif) != CMIF_IN_MAGIC {
+        return Err(MessageError::NoCmifHeader);
+    }
+    request.command = word(cmif + 8);
+    request.data = message[cmif + CMIF_HEADER_SIZE..end].to_vec();
+    Ok(())
 }
 
 /// The buffer of a pointer (X) descriptor: HipcStaticDescriptor in libnx
@@ -254,16 +342,18 @@ impl Reply {
 /// The message for `reply`: HeaderData with type 0, the special header and
 /// the handles if there are handles, and the raw data with the CMIF
 /// header. The raw data has 0x10 bytes of padding in all, before and after
-/// the CMIF header, as the Switchbrew HIPC page describes. Returns `None`
-/// if the reply does not fit in a message.
-pub fn reply_message(reply: &Reply) -> Option<[u8; MESSAGE_SIZE]> {
+/// the CMIF header, as the Switchbrew HIPC page describes. A reply from a
+/// domain has `domain_objects`, the IDs of its output objects. Returns
+/// `None` if the reply does not fit in a message.
+pub fn reply_message(reply: &Reply, domain_objects: Option<&[u32]>) -> Option<[u8; MESSAGE_SIZE]> {
     let handles = reply.copy_handles.len() + reply.move_handles.len();
     let has_special = handles != 0;
     if reply.copy_handles.len() > 15 || reply.move_handles.len() > 15 {
         return None;
     }
     let raw_start = 8 + if has_special { 4 + 4 * handles } else { 0 };
-    let raw_size = 0x10 + CMIF_HEADER_SIZE + reply.data.len();
+    let domain_size = domain_objects.map_or(0, |ids| DOMAIN_HEADER_SIZE + 4 * ids.len());
+    let raw_size = 0x10 + CMIF_HEADER_SIZE + reply.data.len() + domain_size;
     let raw_words = raw_size.div_ceil(4);
     if raw_start + 4 * raw_words > MESSAGE_SIZE {
         return None;
@@ -285,7 +375,16 @@ pub fn reply_message(reply: &Reply) -> Option<[u8; MESSAGE_SIZE]> {
             offset += 4;
         }
     }
-    let cmif = offset.next_multiple_of(16);
+    let mut cmif = offset.next_multiple_of(16);
+    if let Some(ids) = domain_objects {
+        // CmifDomainMessageOutHeader: the output object count.
+        put(cmif, ids.len() as u32);
+        let after_data = cmif + DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE + reply.data.len();
+        for (i, &id) in ids.iter().enumerate() {
+            put(after_data + 4 * i, id);
+        }
+        cmif += DOMAIN_HEADER_SIZE;
+    }
     put(cmif, CMIF_OUT_MAGIC);
     put(cmif + 8, reply.result);
     let data = cmif + CMIF_HEADER_SIZE;
@@ -341,7 +440,12 @@ mod tests {
     #[test]
     fn parses_a_cmif_request() {
         let name = u64::from_le_bytes(*b"set:sys\0").to_le_bytes();
-        let request = parse_request(&request(1, false, &[], &name), 0x51).unwrap();
+        let request = parse_request(
+            &request(1, false, &[], &name),
+            0x51,
+            /* domain= */ false,
+        )
+        .unwrap();
         assert_eq!(request.message_type, 4);
         assert_eq!(request.command, 1);
         assert_eq!(request.pid, None);
@@ -351,7 +455,12 @@ mod tests {
 
     #[test]
     fn parses_the_process_id_and_handles() {
-        let request = parse_request(&request(0, true, &[0x1234, 0x5678], &[0; 8]), 0x51).unwrap();
+        let request = parse_request(
+            &request(0, true, &[0x1234, 0x5678], &[0; 8]),
+            0x51,
+            /* domain= */ false,
+        )
+        .unwrap();
         // The kernel gives the process ID, not the placeholder.
         assert_eq!(request.pid, Some(0x51));
         assert_eq!(request.copy_handles, [0x1234, 0x5678]);
@@ -362,7 +471,7 @@ mod tests {
     fn parses_a_close_message() {
         let mut message = [0; MESSAGE_SIZE];
         message[0] = 2;
-        let request = parse_request(&message, 0x51).unwrap();
+        let request = parse_request(&message, 0x51, /* domain= */ false).unwrap();
         assert_eq!(request.message_type, TYPE_CLOSE);
     }
 
@@ -403,7 +512,7 @@ mod tests {
         let receive = raw + 4 * raw_words as usize;
         message[receive..receive + 4].copy_from_slice(&0x3456_7000_u32.to_le_bytes());
         message[receive + 4..receive + 8].copy_from_slice(&(0x12_u32 | 0x80 << 16).to_le_bytes());
-        let request = parse_request(&message, 0x51).unwrap();
+        let request = parse_request(&message, 0x51, /* domain= */ false).unwrap();
         let buffer = |address, size| Buffer { address, size };
         assert_eq!(request.pointers, [buffer(0x7a_5678_9abc, 0x40)]);
         assert_eq!(request.sends, [buffer(0x23_1111_2220, 0x1_0000_0010)]);
@@ -417,12 +526,18 @@ mod tests {
     fn descriptors_must_fit_in_the_message() {
         // 15 descriptors of each map kind: 540 bytes.
         let message = message_with(4 | 0xf << 20 | 0xf << 24 | 0xf << 28, 0, 0, 0);
-        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::TooLong)
+        );
         // One receive list descriptor (mode 2) after raw data that ends at
         // 0x100.
         let mut message = request(1, false, &[], &[]);
         message[4..6].copy_from_slice(&(0x3e_u16 | 2 << 10).to_le_bytes());
-        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::TooLong)
+        );
     }
 
     /// Writes HeaderData, a special header with `copies` copy handles
@@ -464,7 +579,7 @@ mod tests {
 
     #[test]
     fn parses_copy_handles_before_move_handles() {
-        let request = parse_request(&message_with(4, 9, 2, 0), 0x51).unwrap();
+        let request = parse_request(&message_with(4, 9, 2, 0), 0x51, /* domain= */ false).unwrap();
         let copies: Vec<u32> = (0x100..0x109).collect();
         assert_eq!(request.copy_handles, copies);
         assert_eq!(request.move_handles, [0x200, 0x201]);
@@ -474,10 +589,20 @@ mod tests {
     #[test]
     fn a_pointer_descriptor_has_8_bytes_and_an_exchange_descriptor_12() {
         // One X descriptor: the raw data starts at 16.
-        let request = parse_request(&message_with(4 | 1 << 16, 0, 0, 8), 0x51).unwrap();
+        let request = parse_request(
+            &message_with(4 | 1 << 16, 0, 0, 8),
+            0x51,
+            /* domain= */ false,
+        )
+        .unwrap();
         assert_eq!((request.pointers.len(), request.command), (1, 9));
         // One W descriptor: the raw data starts at 20, the CMIF header at 32.
-        let request = parse_request(&message_with(4 | 1 << 28, 0, 0, 12), 0x51).unwrap();
+        let request = parse_request(
+            &message_with(4 | 1 << 28, 0, 0, 12),
+            0x51,
+            /* domain= */ false,
+        )
+        .unwrap();
         assert_eq!((request.exchanges.len(), request.command), (1, 9));
     }
 
@@ -495,9 +620,12 @@ mod tests {
         let mut message = request(1, false, &[], &[]);
         // 0x3e raw words from offset 8: the message ends at 0x100.
         message[4..6].copy_from_slice(&0x3e_u16.to_le_bytes());
-        assert!(parse_request(&message, 0).is_ok());
+        assert!(parse_request(&message, 0, /* domain= */ false).is_ok());
         message[4..6].copy_from_slice(&0x3f_u16.to_le_bytes());
-        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::TooLong)
+        );
     }
 
     #[test]
@@ -508,7 +636,7 @@ mod tests {
             copy_handles: vec![0x11, 0x12],
             move_handles: vec![0x21],
         };
-        let message = reply_message(&reply).unwrap();
+        let message = reply_message(&reply, /* domain_objects= */ None).unwrap();
         let word =
             |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
         // Two copy handles (bits 1-4) and one move handle (bits 5-8).
@@ -522,16 +650,22 @@ mod tests {
         let mut message = request(1, false, &[], &[]);
         message[0] = 1;
         assert_eq!(
-            parse_request(&message, 0),
+            parse_request(&message, 0, /* domain= */ false),
             Err(MessageError::UnsupportedType(1))
         );
         let mut message = request(1, false, &[], &[]);
         message[0x10] = b'X';
-        assert_eq!(parse_request(&message, 0), Err(MessageError::NoCmifHeader));
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::NoCmifHeader)
+        );
         let mut message = request(1, false, &[], &[]);
         // 0x3ff raw words.
         message[4..6].copy_from_slice(&0x3ff_u16.to_le_bytes());
-        assert_eq!(parse_request(&message, 0), Err(MessageError::TooLong));
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::TooLong)
+        );
     }
 
     /// Reads a reply the way libnx hipcParseResponse and cmifParseResponse
@@ -545,7 +679,7 @@ mod tests {
             copy_handles: vec![],
             move_handles: vec![0xabcd],
         };
-        let message = reply_message(&reply).unwrap();
+        let message = reply_message(&reply, /* domain_objects= */ None).unwrap();
         let word =
             |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
         assert_eq!(word(0), 0);
@@ -563,7 +697,8 @@ mod tests {
 
     #[test]
     fn reply_without_handles_has_no_special_header() {
-        let message = reply_message(&Reply::with_result(0xe401)).unwrap();
+        let message =
+            reply_message(&Reply::with_result(0xe401), /* domain_objects= */ None).unwrap();
         assert_eq!(message[4..8], [8, 0, 0, 0]);
         assert_eq!(&message[16..20], b"SFCO");
         assert_eq!(message[24..28], 0xe401_u32.to_le_bytes());
@@ -575,6 +710,119 @@ mod tests {
             data: vec![0; 0x100],
             ..Reply::default()
         };
-        assert_eq!(reply_message(&reply), None);
+        assert_eq!(reply_message(&reply, /* domain_objects= */ None), None);
+    }
+
+    /// A request to object `object` of a domain, as libnx cmifMakeRequest
+    /// makes it: `kind`, the input objects `objects`, and for an invoke,
+    /// the CMIF header with `command` and `data`.
+    fn domain_request(
+        message_type: u16,
+        kind: u8,
+        object: u32,
+        objects: &[u32],
+        command: u32,
+        data: &[u8],
+    ) -> [u8; MESSAGE_SIZE] {
+        let mut message = [0; MESSAGE_SIZE];
+        let mut put = |offset: usize, value: u32| {
+            message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let payload = 16 + data.len();
+        let size = 16 + 16 + 4 * objects.len() + payload;
+        put(0, u32::from(message_type));
+        put(4, size.div_ceil(4) as u32);
+        // The raw data starts at 8. The domain header is at 16.
+        put(
+            16,
+            u32::from(kind) | (objects.len() as u32) << 8 | (payload as u32) << 16,
+        );
+        put(20, object);
+        for (i, &id) in objects.iter().enumerate() {
+            put(32 + payload + 4 * i, id);
+        }
+        if kind == DOMAIN_INVOKE {
+            put(32, u32::from_le_bytes(*b"SFCI"));
+            put(40, command);
+            message[48..48 + data.len()].copy_from_slice(data);
+        }
+        message
+    }
+
+    #[test]
+    fn parses_a_request_to_a_domain() {
+        let data: Vec<u8> = (1..=16).collect();
+        let message = domain_request(4, DOMAIN_INVOKE, 3, &[7, 8], 2, &data);
+        let request = parse_request(&message, 0x51, /* domain= */ true).unwrap();
+        assert_eq!(
+            request.domain,
+            Some(DomainRequest {
+                kind: DOMAIN_INVOKE,
+                object: 3,
+                objects: vec![7, 8],
+            })
+        );
+        assert_eq!(request.command, 2);
+        assert_eq!(request.data, data);
+    }
+
+    #[test]
+    fn parses_a_release_of_a_domain_object() {
+        let message = domain_request(4, DOMAIN_RELEASE, 5, &[], 0, &[]);
+        let request = parse_request(&message, 0x51, /* domain= */ true).unwrap();
+        let domain = request.domain.unwrap();
+        assert_eq!((domain.kind, domain.object), (DOMAIN_RELEASE, 5));
+    }
+
+    /// A control message has no domain header, also to a domain.
+    #[test]
+    fn a_control_message_to_a_domain_has_no_domain_header() {
+        let mut message = request(3, /* send_pid= */ false, &[], &[]);
+        message[0] = TYPE_CONTROL as u8;
+        let request = parse_request(&message, 0x51, /* domain= */ true).unwrap();
+        assert_eq!((request.domain, request.command), (None, 3));
+    }
+
+    #[test]
+    fn domain_request_errors() {
+        let message = domain_request(4, 3, 5, &[], 0, &[]);
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ true),
+            Err(MessageError::UnsupportedDomainRequest(3))
+        );
+        // A domain header that gives 0x100 bytes of CMIF message.
+        let mut message = domain_request(4, DOMAIN_INVOKE, 5, &[], 0, &[]);
+        message[18..20].copy_from_slice(&0x100_u16.to_le_bytes());
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ true),
+            Err(MessageError::DomainTooLong)
+        );
+        // The same message to a session that is not a domain.
+        let message = domain_request(4, DOMAIN_INVOKE, 5, &[], 0, &[]);
+        assert_eq!(
+            parse_request(&message, 0, /* domain= */ false),
+            Err(MessageError::NoCmifHeader)
+        );
+    }
+
+    /// Reads a reply from a domain the way libnx cmifParseResponse does
+    /// with is_domain: the output object count, the CMIF header after the
+    /// domain header, and the object IDs after the output values.
+    #[test]
+    fn a_reply_from_a_domain_has_the_object_ids_after_the_data() {
+        let reply = Reply {
+            data: vec![1, 2, 3, 4],
+            ..Reply::default()
+        };
+        let message = reply_message(&reply, Some(&[6, 9])).unwrap();
+        let word =
+            |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
+        // 0x10 bytes of padding, the domain and CMIF headers, the data and
+        // two IDs: 0x3c bytes in 15 words.
+        assert_eq!(word(4), 15);
+        assert_eq!(word(16), 2);
+        assert_eq!(&message[32..36], b"SFCO");
+        assert_eq!(message[48..52], [1, 2, 3, 4]);
+        assert_eq!([word(52), word(56)], [6, 9]);
     }
 }
