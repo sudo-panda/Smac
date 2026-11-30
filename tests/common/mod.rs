@@ -8,6 +8,8 @@
 
 pub mod homebrew;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -17,7 +19,7 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
-use smac::kernel::{Kernel, SvcCall};
+use smac::kernel::{Kernel, SvcCall, Trace};
 use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
 use smac::memory_map::MemoryMap;
@@ -277,19 +279,30 @@ pub fn nro(program: &[u8]) -> Vec<u8> {
 /// its main thread with the HLE kernel and the watchdog. Takes the
 /// `one_vm` lock.
 pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
+    run_nro_with_trace(bytes, Trace::default()).map(|(run, _)| run)
+}
+
+/// Like `run_nro`, with the kernel trace `trace`. Gives the trace lines.
+pub fn run_nro_with_trace(bytes: &[u8], trace: Trace) -> Result<(Run, Vec<String>), Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
     let process = Process::new(&vm, &image)?;
     let mut vcpu = process.main_thread()?;
     let mut kernel = Kernel::new(process.memory());
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&lines);
+    kernel.set_trace(trace, move |line| sink.borrow_mut().push(line.to_string()));
     let result = execute(&mut vcpu, &mut kernel);
-    Ok(Run {
+    let run = Run {
         result,
         debug_output: kernel.debug_output().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
-    })
+    };
+    drop(kernel);
+    let lines = Rc::try_unwrap(lines).unwrap().into_inner();
+    Ok((run, lines))
 }
 
 /// Boots `program` in `RAM_SIZE` bytes of read, write and execute guest

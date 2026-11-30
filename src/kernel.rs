@@ -9,12 +9,13 @@
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 
 use crate::handle_table::{HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::{
-    MESSAGE_SIZE, Reply, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT, parse_request,
-    reply_message,
+    MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
+    parse_request, reply_message,
 };
 use crate::layout::{ADDRESS_SPACE, ALIAS_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::SVC_RETURN_TO_LOADER;
@@ -162,6 +163,75 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     }
 }
 
+/// The trace lines that the kernel writes. `Kernel::new` reads them from
+/// the environment: `SMAC_TRACE_SVC=1` writes a line for each SVC, and
+/// `SMAC_TRACE_IPC=1` a line for each IPC request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    pub svc: bool,
+    pub ipc: bool,
+}
+
+impl Trace {
+    pub fn from_env() -> Trace {
+        Trace::from_variables(|name| std::env::var_os(name))
+    }
+
+    /// The trace for the environment variables that `variable` gives.
+    fn from_variables(variable: impl Fn(&str) -> Option<OsString>) -> Trace {
+        let on = |name| variable(name).is_some_and(|value| value == "1");
+        Trace {
+            svc: on("SMAC_TRACE_SVC"),
+            ipc: on("SMAC_TRACE_IPC"),
+        }
+    }
+}
+
+/// The trace line for an SVC: its number, its name if the kernel
+/// implements it, and X0 to X3.
+pub fn svc_trace_line(call: &SvcCall) -> String {
+    let name = svc_name(call.number).unwrap_or("?");
+    let [x0, x1, x2, x3, ..] = call.args;
+    format!(
+        "svc {:#04x} {name} x0={x0:#x} x1={x1:#x} x2={x2:#x} x3={x3:#x}",
+        call.number
+    )
+}
+
+/// The name of an SVC that the kernel implements, from the Switchbrew SVC
+/// page.
+fn svc_name(number: u16) -> Option<&'static str> {
+    Some(match number {
+        SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
+        SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_QUERY_MEMORY => "QueryMemory",
+        SVC_EXIT_PROCESS => "ExitProcess",
+        SVC_CLOSE_HANDLE => "CloseHandle",
+        SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
+        SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
+        SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
+        SVC_GET_INFO => "GetInfo",
+        SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
+        _ => return None,
+    })
+}
+
+/// The trace line for an IPC message to `service`: the message type, and
+/// for a request the command name and ID.
+fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
+    let name = service.service_name();
+    match request.message_type {
+        TYPE_CLOSE => format!("ipc {name} close"),
+        TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
+            format!("ipc {name} control command {}", request.command)
+        }
+        _ => {
+            let command = service.command_name(request.command).unwrap_or("?");
+            format!("ipc {name} {command} ({})", request.command)
+        }
+    }
+}
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
@@ -170,6 +240,8 @@ pub struct Kernel<M> {
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
+    trace: Trace,
+    trace_sink: Box<dyn FnMut(&str)>,
 }
 
 impl<M: UserMemory> Kernel<M> {
@@ -181,7 +253,16 @@ impl<M: UserMemory> Kernel<M> {
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
+            trace: Trace::from_env(),
+            trace_sink: Box::new(|line| eprintln!("{line}")),
         }
+    }
+
+    /// Writes the trace lines that `trace` turns on to `sink` instead of
+    /// standard error.
+    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + 'static) {
+        self.trace = trace;
+        self.trace_sink = Box::new(sink);
     }
 
     /// The services that sm: GetServiceHandle can open.
@@ -339,6 +420,9 @@ impl<M: UserMemory> Kernel<M> {
             let request = parse_request(&message, PROCESS_ID).map_err(|error| {
                 Error::Unsupported(format!("{error} to {}", service.service_name()))
             })?;
+            if self.trace.ipc {
+                (self.trace_sink)(&ipc_trace_line(service.as_ref(), &request));
+            }
             match request.message_type {
                 TYPE_CLOSE => Ok(None),
                 TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
@@ -484,7 +568,11 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         for (n, arg) in (0..).zip(args.iter_mut()) {
             *arg = vcpu.reg(Reg::x(n))?;
         }
-        self.record(SvcCall { number, args });
+        let call = SvcCall { number, args };
+        if self.trace.svc {
+            (self.trace_sink)(&svc_trace_line(&call));
+        }
+        self.record(call);
         match number {
             SVC_EXIT_PROCESS => {
                 self.exited = true;
@@ -616,6 +704,67 @@ mod tests {
             .map(|n| n.to_string())
             .collect();
         assert_eq!(kernel.debug_output(), &expected);
+    }
+
+    #[test]
+    fn trace_is_on_for_a_variable_that_is_1() {
+        let trace = Trace::from_variables(|name| match name {
+            "SMAC_TRACE_SVC" => Some("1".into()),
+            "SMAC_TRACE_IPC" => Some("yes".into()),
+            _ => None,
+        });
+        assert_eq!(
+            trace,
+            Trace {
+                svc: true,
+                ipc: false
+            }
+        );
+        assert_eq!(Trace::from_variables(|_| None), Trace::default());
+    }
+
+    #[test]
+    fn svc_trace_line_has_the_number_the_name_and_four_arguments() {
+        let call = SvcCall {
+            number: 0x29,
+            args: [0x10, 2, 0xffff_8001, 0, 9, 9, 9, 9],
+        };
+        assert_eq!(
+            svc_trace_line(&call),
+            "svc 0x29 GetInfo x0=0x10 x1=0x2 x2=0xffff8001 x3=0x0"
+        );
+        let unknown = SvcCall {
+            number: 0x55,
+            args: [0; 8],
+        };
+        assert_eq!(
+            svc_trace_line(&unknown),
+            "svc 0x55 ? x0=0x0 x1=0x0 x2=0x0 x3=0x0"
+        );
+    }
+
+    #[test]
+    fn ipc_trace_line_names_the_command() {
+        let request = |message_type, command| Request {
+            message_type,
+            pid: None,
+            copy_handles: vec![],
+            move_handles: vec![],
+            buffers: [0; 5],
+            command,
+            data: vec![],
+        };
+        let sm = Sm::default();
+        assert_eq!(
+            ipc_trace_line(&sm, &request(4, 1)),
+            "ipc sm: GetServiceHandle (1)"
+        );
+        assert_eq!(ipc_trace_line(&sm, &request(4, 9)), "ipc sm: ? (9)");
+        assert_eq!(
+            ipc_trace_line(&sm, &request(5, 3)),
+            "ipc sm: control command 3"
+        );
+        assert_eq!(ipc_trace_line(&sm, &request(2, 0)), "ipc sm: close");
     }
 
     #[test]

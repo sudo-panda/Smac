@@ -389,12 +389,13 @@ mod needs_vm {
 
     use super::common::{
         NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
-        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with_trace,
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
         return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
+    use smac::kernel::Trace;
 
     /// The entry, syndrome and address of the guest exception that ends
     /// `run`.
@@ -638,6 +639,38 @@ mod needs_vm {
     fn port_name_longer_than_11_bytes_is_maximum_exceeded() {
         let run = run_nro(&nro(super::connect_with_a_long_name())).unwrap();
         assert_eq!(run.result.unwrap().x[19], 0xee01);
+    }
+
+    #[test]
+    fn kernel_traces_svcs_and_ipc_messages() {
+        let trace = Trace {
+            svc: true,
+            ipc: true,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("svc 0x1f ConnectToNamedPort x0="),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0"
+        );
+        assert_eq!(lines[2], "ipc sm: close");
+        assert!(lines[3].starts_with("svc 0x21 SendSyncRequest x0=0x2"));
+        assert!(lines[4].starts_with("svc 0x16 CloseHandle x0=0x2"));
+        assert!(lines[5].starts_with("svc 0x07 ExitProcess"));
+    }
+
+    #[test]
+    fn kernel_without_trace_writes_no_lines() {
+        let (run, lines) =
+            run_nro_with_trace(&nro(super::close_session()), Trace::default()).unwrap();
+        run.result.unwrap();
+        assert!(lines.is_empty());
     }
 
     #[test]
