@@ -80,8 +80,9 @@ impl<S: Service> Session for S {
 /// What a service can ask the kernel to do.
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its
-    /// handle, or `None` if no service has the name.
-    fn open_service(&mut self, name: &str) -> Option<u32>;
+    /// handle, or `None` if no service has the name. An error stops the
+    /// run.
+    fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error>;
 }
 
 /// The services that sessions can open, by name.
@@ -136,8 +137,8 @@ mod tests {
     struct NoServices;
 
     impl Context for NoServices {
-        fn open_service(&mut self, _: &str) -> Option<u32> {
-            None
+        fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
+            Ok(None)
         }
     }
 

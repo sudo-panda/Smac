@@ -46,7 +46,7 @@ impl Sm {
             return Ok(Reply::with_result(RESULT_INVALID_NAME));
         };
         let handle = context
-            .open_service(&name)
+            .open_service(&name)?
             .ok_or_else(|| Error::Unimplemented(format!("service {name}")))?;
         Ok(Reply {
             move_handles: vec![handle],
@@ -95,11 +95,11 @@ mod tests {
     }
 
     impl Context for OneService {
-        fn open_service(&mut self, name: &str) -> Option<u32> {
-            (name == "set:sys").then(|| {
+        fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
+            Ok((name == "set:sys").then(|| {
                 self.opened += 1;
                 0xff + self.opened
-            })
+            }))
         }
     }
 

@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 
-use crate::handle_table::{HandleTable, Object};
+use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::{
     MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
@@ -72,8 +72,9 @@ pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
 
 /// Kernel Result codes (module 1) from Ryujinx
-/// src/Ryujinx.Horizon.Common/KernelResult.cs: InvalidHandle (114),
-/// MaximumExceeded (119) and PortRemoteClosed (123).
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: HandleTableFull (105),
+/// InvalidHandle (114), MaximumExceeded (119) and PortRemoteClosed (123).
+pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
 pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
 pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
 pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
@@ -387,9 +388,14 @@ impl<M: UserMemory> Kernel<M> {
         if name != Sm::NAME {
             return Err(Error::Unimplemented(format!("named port {name}")));
         }
-        let handle = self
+        let Some(handle) = self
             .handles
-            .add(Object::Session(Some(Box::new(Sm::default()))));
+            .add(Object::Session(Some(Box::new(Sm::default()))))
+        else {
+            // As Ryujinx (Syscall.cs, ConnectToNamedPort) does.
+            vcpu.set_reg(Reg::x(0), RESULT_HANDLE_TABLE_FULL.into())?;
+            return Ok(Control::Continue);
+        };
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         vcpu.set_reg(Reg::x(1), handle.into())?;
         Ok(Control::Continue)
@@ -489,9 +495,22 @@ struct ServiceContext<'a> {
 }
 
 impl Context for ServiceContext<'_> {
-    fn open_service(&mut self, name: &str) -> Option<u32> {
-        let session = self.registry.open(name)?;
-        Some(self.handles.add(Object::Session(Some(session))))
+    fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
+        let Some(session) = self.registry.open(name) else {
+            return Ok(None);
+        };
+        // Ryujinx (Sm/IUserInterface.cs) throws here. The Switchbrew page
+        // does not say what sm: gives.
+        let handle = self
+            .handles
+            .add(Object::Session(Some(session)))
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GetServiceHandle({name}) with a full handle table ({} handles)",
+                    handle_table::SIZE
+                ))
+            })?;
+        Ok(Some(handle))
     }
 }
 

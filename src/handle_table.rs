@@ -8,7 +8,8 @@
 //! Smac gives handles in order from 1: the main thread has
 //! `MAIN_THREAD_HANDLE`, the first handle, and each new object gets the
 //! next one. Handle 0 is invalid, and the pseudo-handles 0xffff8000 and
-//! 0xffff8001 are never in the table.
+//! 0xffff8001 are never in the table. The table holds at most `SIZE`
+//! objects.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +24,10 @@ pub enum Object {
     /// session.
     Session(Option<Box<dyn Session>>),
 }
+
+/// The number of objects that a handle table holds: the size that Ryujinx
+/// gives a process that does not ask for one (KHandleTable.cs).
+pub const SIZE: usize = 1024;
 
 /// The handles of a process.
 pub struct HandleTable {
@@ -40,12 +45,15 @@ impl HandleTable {
         }
     }
 
-    /// Adds `object` and gives its handle.
-    pub fn add(&mut self, object: Object) -> u32 {
+    /// Adds `object` and gives its handle, or `None` if the table is full.
+    pub fn add(&mut self, object: Object) -> Option<u32> {
+        if self.objects.len() == SIZE {
+            return None;
+        }
         let handle = self.next;
         self.next += 1;
         self.objects.insert(handle, object);
-        handle
+        Some(handle)
     }
 
     pub fn get_mut(&mut self, handle: u32) -> Option<&mut Object> {
@@ -81,18 +89,30 @@ mod tests {
         let mut table = HandleTable::new();
         let first = table.add(Object::Session(Some(Box::new(Sm::default()))));
         let second = table.add(Object::Session(None));
-        assert_eq!((first, second), (2, 3));
+        assert_eq!((first, second), (Some(2), Some(3)));
         assert!(matches!(table.get_mut(2), Some(Object::Session(Some(_)))));
     }
 
     #[test]
     fn close_removes_a_handle_once() {
         let mut table = HandleTable::new();
-        let handle = table.add(Object::Session(None));
+        let handle = table.add(Object::Session(None)).unwrap();
         assert!(table.close(handle));
         assert!(!table.close(handle));
         assert!(table.get_mut(handle).is_none());
         // A closed handle is not given again.
-        assert_eq!(table.add(Object::Session(None)), handle + 1);
+        assert_eq!(table.add(Object::Session(None)), Some(handle + 1));
+    }
+
+    #[test]
+    fn a_full_table_gives_no_handle_until_a_close() {
+        let mut table = HandleTable::new();
+        // The main thread is the first of the 1024 objects.
+        for _ in 1..1024 {
+            table.add(Object::Session(None)).unwrap();
+        }
+        assert_eq!(table.add(Object::Session(None)), None);
+        assert!(table.close(2));
+        assert_eq!(table.add(Object::Session(None)), Some(1025));
     }
 }

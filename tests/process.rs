@@ -322,6 +322,19 @@ guest_program!(
     "    .byte 0",
 );
 
+guest_program!(
+    fill_the_handle_table,
+    "    mov  x20, #0",
+    "1:  adr  x1, 2f",
+    "    svc  #0x1f",
+    "    cbnz w0, 3f",
+    "    add  x20, x20, #1",
+    "    b    1b",
+    "3:  mov  x19, x0",
+    "    svc  #0x07",
+    "2:  .asciz \"sm:\"",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -682,6 +695,16 @@ mod needs_vm {
             run_nro_with_trace(&nro(super::close_session()), Trace::default()).unwrap();
         run.result.unwrap();
         assert!(lines.is_empty());
+    }
+
+    /// The table holds 1024 objects, and the main thread is one of them.
+    /// Then svcConnectToNamedPort gives HandleTableFull (0xd201, Ryujinx
+    /// KernelResult.cs).
+    #[test]
+    fn connect_to_named_port_with_a_full_handle_table() {
+        let run = run_nro(&nro(super::fill_the_handle_table())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0xd201, 1023]);
     }
 
     #[test]
