@@ -24,6 +24,10 @@ pub mod lz4;
 
 pub mod nso;
 
+pub mod npdm;
+
+pub mod console;
+
 pub mod layout;
 
 pub mod loader;
