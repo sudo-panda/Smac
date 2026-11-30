@@ -47,13 +47,17 @@ jobs:
       # GitHub-hosted Apple silicon runners are VMs without nested
       # virtualization, so hv_vm_create fails there with HV_UNSUPPORTED. On
       # these runners kern.hv_support is 0 or does not exist.
+      #
+      # devkitPro asks projects not to use pacman on CI, so the CI does not
+      # build the test homebrew and skips the needs_devkitpro tests.
       - name: Test
         run: |
+          echo "::notice title=Homebrew tests skipped::Tests with needs_devkitpro in their name do not run on CI."
           hv_support=$(sysctl -n kern.hv_support 2>/dev/null || echo 0)
           echo "kern.hv_support = $hv_support"
           if [ "$hv_support" = 1 ]; then
-            cargo test --locked --workspace
+            cargo test --locked --workspace -- --skip needs_devkitpro
           else
             echo "::notice title=VM tests skipped::This runner has no Hypervisor.framework support (kern.hv_support = $hv_support). Tests with needs_vm in their name do not run."
-            cargo test --locked --workspace -- --skip needs_vm
+            cargo test --locked --workspace -- --skip needs_devkitpro --skip needs_vm
           fi

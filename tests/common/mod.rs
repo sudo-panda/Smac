@@ -6,6 +6,8 @@
 
 #![allow(dead_code, unused_macros, unused_imports)]
 
+pub mod homebrew;
+
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;

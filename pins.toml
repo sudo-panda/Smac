@@ -1,3 +1,16 @@
 # Versions of the external tools that Smac uses. Crate versions are in
 # Cargo.toml ([workspace.dependencies]) and the Rust toolchain is in
-# rust-toolchain.toml. No external tool is used yet.
+# rust-toolchain.toml.
+
+# devkitPro packages that build the test homebrew in tests/homebrew/, as
+# `dkp-pacman -Q` shows them. devkitA64 is a package that depends on the
+# compiler, binutils and C library packages, so they are pinned too. The
+# homebrew tests check that these versions are installed. See
+# tests/homebrew/README.md.
+[devkitpro]
+devkitA64 = "r30-1"
+devkita64-gcc = "16.1.0-1"
+devkita64-binutils = "2.46.0-1"
+devkita64-newlib = "4.6.0.20260123-4"
+libnx = "4.12.0-1"
+switch-tools = "1.13.1-1"

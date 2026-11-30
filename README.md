@@ -43,6 +43,14 @@ skip these tests:
 cargo test -- --skip needs_vm
 ```
 
+A test with `needs_devkitpro` in its name builds test homebrew from source
+with devkitA64 and libnx. See `tests/homebrew/README.md` to install them. To
+skip these tests:
+
+```sh
+cargo test -- --skip needs_devkitpro
+```
+
 ## The clean rule
 
 This repository must stay clean. This rule has priority over all other rules.
