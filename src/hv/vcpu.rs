@@ -39,6 +39,39 @@ impl fmt::Debug for Reg {
     }
 }
 
+/// A system register of a vCPU that `Vcpu::sys_reg` and
+/// `Vcpu::set_sys_reg` can access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SysReg(sys::hv_sys_reg_t);
+
+impl SysReg {
+    pub const SCTLR_EL1: SysReg = SysReg(sys::HV_SYS_REG_SCTLR_EL1);
+    pub const TTBR0_EL1: SysReg = SysReg(sys::HV_SYS_REG_TTBR0_EL1);
+    pub const TCR_EL1: SysReg = SysReg(sys::HV_SYS_REG_TCR_EL1);
+    pub const ELR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ELR_EL1);
+    pub const ESR_EL1: SysReg = SysReg(sys::HV_SYS_REG_ESR_EL1);
+    pub const FAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_FAR_EL1);
+    pub const MAIR_EL1: SysReg = SysReg(sys::HV_SYS_REG_MAIR_EL1);
+    pub const VBAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_VBAR_EL1);
+}
+
+impl fmt::Debug for SysReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0 {
+            sys::HV_SYS_REG_SCTLR_EL1 => "SCTLR_EL1",
+            sys::HV_SYS_REG_TTBR0_EL1 => "TTBR0_EL1",
+            sys::HV_SYS_REG_TCR_EL1 => "TCR_EL1",
+            sys::HV_SYS_REG_ELR_EL1 => "ELR_EL1",
+            sys::HV_SYS_REG_ESR_EL1 => "ESR_EL1",
+            sys::HV_SYS_REG_FAR_EL1 => "FAR_EL1",
+            sys::HV_SYS_REG_MAIR_EL1 => "MAIR_EL1",
+            sys::HV_SYS_REG_VBAR_EL1 => "VBAR_EL1",
+            other => return write!(f, "SysReg({other:#06x})"),
+        };
+        f.write_str(name)
+    }
+}
+
 /// The reason why `Vcpu::run` returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -69,6 +102,27 @@ impl From<sys::hv_vcpu_exit_t> for Exit {
             sys::HV_EXIT_REASON_VTIMER_ACTIVATED => Exit::VtimerActivated,
             reason => Exit::Unknown { reason },
         }
+    }
+}
+
+/// Stops a vCPU from any thread: `Canceler` is `Send` and `Sync`.
+#[derive(Clone, Copy, Debug)]
+pub struct Canceler {
+    id: sys::hv_vcpu_t,
+}
+
+impl Canceler {
+    /// Makes the vCPU exit with [`Exit::Canceled`]. If the vCPU is not
+    /// running, its next [`Vcpu::run`] returns at once (hv_vcpu.h). After
+    /// the vCPU is destroyed, Hypervisor.framework can give its ID to a new
+    /// vCPU, and then this call stops the new vCPU.
+    pub fn cancel(&self) -> Result<(), Error> {
+        let mut id = self.id;
+        // SAFETY: `id` is valid for reads, and the count is 1. hv_vcpus_exit
+        // takes vCPU IDs, not pointers to vCPU state, and it has no rule
+        // about the calling thread (hv_vcpu.h).
+        let code = unsafe { sys::hv_vcpus_exit(&mut id, 1) };
+        check("hv_vcpus_exit", code)
     }
 }
 
@@ -119,6 +173,11 @@ impl<'vm> Vcpu<'vm> {
         })
     }
 
+    /// A handle that stops this vCPU from another thread.
+    pub fn canceler(&self) -> Canceler {
+        Canceler { id: self.id }
+    }
+
     /// Reads a register.
     pub fn reg(&self, reg: Reg) -> Result<u64, Error> {
         let mut value = 0;
@@ -134,6 +193,23 @@ impl<'vm> Vcpu<'vm> {
         // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
         let code = unsafe { sys::hv_vcpu_set_reg(self.id, reg.0, value) };
         check("hv_vcpu_set_reg", code)
+    }
+
+    /// Reads a system register.
+    pub fn sys_reg(&self, reg: SysReg) -> Result<u64, Error> {
+        let mut value = 0;
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        // `value` is valid for writes.
+        let code = unsafe { sys::hv_vcpu_get_sys_reg(self.id, reg.0, &mut value) };
+        check("hv_vcpu_get_sys_reg", code)?;
+        Ok(value)
+    }
+
+    /// Writes a system register.
+    pub fn set_sys_reg(&mut self, reg: SysReg, value: u64) -> Result<(), Error> {
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        let code = unsafe { sys::hv_vcpu_set_sys_reg(self.id, reg.0, value) };
+        check("hv_vcpu_set_sys_reg", code)
     }
 
     /// Runs the guest until the next exit to the host.
@@ -198,6 +274,13 @@ mod tests {
         assert_eq!(format!("{:?}", Reg::x(30)), "X30");
         assert_eq!(format!("{:?}", Reg::PC), "PC");
         assert_eq!(format!("{:?}", Reg::CPSR), "CPSR");
+    }
+
+    #[test]
+    fn system_register_names() {
+        assert_eq!(format!("{:?}", SysReg::SCTLR_EL1), "SCTLR_EL1");
+        assert_eq!(format!("{:?}", SysReg::VBAR_EL1), "VBAR_EL1");
+        assert_eq!(format!("{:?}", SysReg(0xc684)), "SysReg(0xc684)");
     }
 
     #[test]

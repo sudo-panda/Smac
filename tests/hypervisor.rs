@@ -11,8 +11,8 @@ mod common;
 
 mod needs_vm {
     use smac::hv::{
-        Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, Vcpu, Vm,
-        run_until_stop,
+        Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg,
+        Vcpu, Vm, run_until_stop,
     };
     use smac::syndrome::EC_HVC64;
 
@@ -30,6 +30,33 @@ mod needs_vm {
     /// HV_ILLEGAL_GUEST_STATE in arm64/hv/hv_kern_types.h.
     const HV_ILLEGAL_GUEST_STATE: u32 = 0xfae9_4004;
 
+    guest_program!(
+        system_registers,
+        "    mrs x0, mair_el1",
+        "    mrs x1, vbar_el1",
+        "    mrs x2, ttbr0_el1",
+        "    mrs x3, tcr_el1",
+        "    mrs x4, sctlr_el1",
+        "    msr far_el1, x5",
+        "    msr esr_el1, x6",
+        "    msr elr_el1, x7",
+        "    hvc #0",
+    );
+    // Waits 10 seconds by the virtual counter, then stops. A test that
+    // cancels this guest fails, and does not hang, if the cancel does not
+    // work.
+    guest_program!(
+        wait_10_seconds,
+        "    mrs  x1, cntfrq_el0",
+        "    movz x2, #10",
+        "    mul  x1, x1, x2",
+        "    mrs  x2, cntvct_el0",
+        "    add  x1, x1, x2",
+        "1:  mrs  x2, cntvct_el0",
+        "    cmp  x2, x1",
+        "    b.lo 1b",
+        "    hvc  #0",
+    );
     guest_program!(hvc_1, "hvc #1");
     guest_program!(hvc_5, "hvc #5");
     guest_program!(hvc_0, "hvc #0");
@@ -364,6 +391,8 @@ mod needs_vm {
             class,
             syndrome,
             pc,
+            virtual_address,
+            physical_address,
         } = error
         else {
             panic!("unexpected result: {error}");
@@ -372,6 +401,7 @@ mod needs_vm {
         assert_eq!(class, 0x20, "{error}");
         assert_eq!((syndrome >> 26) & 0x3f, 0x20);
         assert_eq!(pc, unmapped);
+        assert_eq!((virtual_address, physical_address), (unmapped, unmapped));
     }
 
     #[test]
@@ -389,5 +419,65 @@ mod needs_vm {
         };
         let end = IPA + enable_timer_then_wait().len() as u64;
         assert!((IPA..end).contains(&pc), "{error}");
+    }
+
+    #[test]
+    fn host_and_guest_see_the_same_system_registers() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, system_registers());
+        // The MMU stays off, so these values change nothing for this guest.
+        let written = [
+            (SysReg::MAIR_EL1, 0x0044_00ff),
+            (SysReg::VBAR_EL1, 0x4000_0800),
+            (SysReg::TTBR0_EL1, 0x4001_0000),
+            (SysReg::TCR_EL1, 0x1_8080_3519),
+        ];
+        vcpu.set_sys_reg(SysReg::SCTLR_EL1, 0x30d0_0800).unwrap();
+        for (reg, value) in written {
+            vcpu.set_sys_reg(reg, value).unwrap();
+            assert_eq!(vcpu.sys_reg(reg).unwrap(), value, "{reg:?}");
+        }
+        for (n, value) in [(5, 0x4000_1234), (6, 0x9600_0007), (7, 0x4000_0008)] {
+            vcpu.set_reg(Reg::x(n), value).unwrap();
+        }
+        run_until_stop(&mut vcpu, &mut StopAtHvc0Only).unwrap();
+        for (n, (reg, value)) in (0..).zip(written) {
+            assert_eq!(vcpu.reg(Reg::x(n)).unwrap(), value, "guest {reg:?}");
+        }
+        // The Armv8.0 RES1 bits with the MMU off. Hypervisor.framework also
+        // sets bits 7 and 8 (RES1 without AArch32 at EL0), so compare with
+        // a mask.
+        assert_eq!(vcpu.reg(Reg::x(4)).unwrap() & 0x30d0_0801, 0x30d0_0800);
+        assert_eq!(vcpu.sys_reg(SysReg::FAR_EL1).unwrap(), 0x4000_1234);
+        assert_eq!(vcpu.sys_reg(SysReg::ESR_EL1).unwrap(), 0x9600_0007);
+        assert_eq!(vcpu.sys_reg(SysReg::ELR_EL1).unwrap(), 0x4000_0008);
+    }
+
+    #[test]
+    fn canceler_stops_a_running_vcpu_from_another_thread() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, wait_10_seconds());
+        let canceler = vcpu.canceler();
+        let exit = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                canceler.cancel().unwrap();
+            });
+            vcpu.run().unwrap()
+        });
+        assert_eq!(exit, Exit::Canceled);
+        let end = IPA + wait_10_seconds().len() as u64;
+        assert!((IPA..end).contains(&vcpu.reg(Reg::PC).unwrap()));
+    }
+
+    #[test]
+    fn cancel_before_run_makes_the_next_run_return() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, wait_10_seconds());
+        vcpu.canceler().cancel().unwrap();
+        assert_eq!(vcpu.run().unwrap(), Exit::Canceled);
     }
 }
