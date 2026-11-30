@@ -136,6 +136,17 @@ impl<'vm> GuestMemory<'vm> {
     }
 }
 
+// SAFETY: GuestMemory owns host memory that the VM maps. No Rust reference
+// to its bytes exists: `read` and `write` copy with volatile accesses, which
+// can run at the same time as guest accesses from any vCPU. A host access
+// from another thread is the same kind of access, so the value can move to
+// and be shared with other threads. `write` takes `&mut self`, so two host
+// writes through one GuestMemory do not run at the same time.
+unsafe impl Send for GuestMemory<'_> {}
+// SAFETY: see Send. `read` through a shared reference from several threads
+// makes only volatile reads.
+unsafe impl Sync for GuestMemory<'_> {}
+
 impl Drop for GuestMemory<'_> {
     fn drop(&mut self) {
         // SAFETY: new() mapped this IPA range.

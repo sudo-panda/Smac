@@ -5,8 +5,8 @@
 //! A process in the VM: the guest memory of an image, its stage 1 page
 //! tables, and the vCPU of its main thread.
 
-use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm};
 use crate::kernel::{RESULT_SUCCESS, UserMemory};
@@ -141,6 +141,14 @@ impl<'vm> Process<'vm> {
     }
 }
 
+/// Locks `mutex`. A panic of another thread with the lock is a panic here
+/// too.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .expect("another thread panicked with the process memory locked")
+}
+
 /// Writes `tables` to their guest memory.
 fn write_tables(memory: &mut GuestMemory<'_>, tables: &PageTables) -> Result<(), Error> {
     if tables.size() > memory.size() as u64 {
@@ -204,14 +212,15 @@ fn permissions(access: Access) -> Permissions {
 /// one of the blocks. The memory map has the state of each page for the
 /// kernel.
 ///
-/// The kernel and the vCPU share the process, so the parts that SVCs
-/// change are in `RefCell`s.
+/// The kernel and the vCPUs share the process, so the parts that SVCs
+/// change are in `Mutex`es. The locks are taken in one order: the map,
+/// then the tables, then the blocks or the table memory.
 pub struct ProcessMemory<'vm> {
-    tables: RefCell<PageTables>,
+    tables: Mutex<PageTables>,
     /// The guest memory that holds the tables, at `tables.root()`.
-    table_memory: RefCell<GuestMemory<'vm>>,
-    blocks: RefCell<Vec<GuestMemory<'vm>>>,
-    map: RefCell<MemoryMap>,
+    table_memory: Mutex<GuestMemory<'vm>>,
+    blocks: Mutex<Vec<GuestMemory<'vm>>>,
+    map: Mutex<MemoryMap>,
 }
 
 impl<'vm> ProcessMemory<'vm> {
@@ -222,16 +231,16 @@ impl<'vm> ProcessMemory<'vm> {
         map: MemoryMap,
     ) -> ProcessMemory<'vm> {
         ProcessMemory {
-            tables: RefCell::new(tables),
-            table_memory: RefCell::new(table_memory),
-            blocks: RefCell::new(blocks),
-            map: RefCell::new(map),
+            tables: Mutex::new(tables),
+            table_memory: Mutex::new(table_memory),
+            blocks: Mutex::new(blocks),
+            map: Mutex::new(map),
         }
     }
 
     /// The IPA of the level 1 table, for TTBR0_EL1.
     pub fn table_root(&self) -> u64 {
-        self.tables.borrow().root()
+        lock(&self.tables).root()
     }
 
     /// Calls `copy` with the IPA, the block and the range in the buffer for
@@ -246,8 +255,8 @@ impl<'vm> ProcessMemory<'vm> {
         invalid: Error,
         mut copy: impl FnMut(u64, &mut GuestMemory<'vm>, Range<usize>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let tables = self.tables.borrow();
-        let mut blocks = self.blocks.borrow_mut();
+        let tables = lock(&self.tables);
+        let mut blocks = lock(&self.blocks);
         let mut done = 0;
         while done < len {
             let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
@@ -302,28 +311,28 @@ impl UserMemory for ProcessMemory<'_> {
     }
 
     fn query(&self, va: u64) -> MemoryInfo {
-        self.map.borrow().query(va)
+        lock(&self.map).query(va)
     }
 
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
-        if let Err(result) = self.map.borrow_mut().set_permission(va, size, permission) {
+        if let Err(result) = lock(&self.map).set_permission(va, size, permission) {
             return Ok(result);
         }
         let access = permission
             .user_access()
             .expect("the memory map accepts only permissions with an access");
-        let mut tables = self.tables.borrow_mut();
+        let mut tables = lock(&self.tables);
         tables.protect(va, size, access).map_err(Error::Map)?;
-        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
     }
 
     fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
-        if let Err(result) = self.map.borrow_mut().map_memory(dst, src, size) {
+        if let Err(result) = lock(&self.map).map_memory(dst, src, size) {
             return Ok(result);
         }
         // The destination pages are the source pages, at another address.
-        let mut tables = self.tables.borrow_mut();
+        let mut tables = lock(&self.tables);
         for offset in (0..size).step_by(GRANULE as usize) {
             let source = tables
                 .translate(src + offset)
@@ -334,31 +343,27 @@ impl UserMemory for ProcessMemory<'_> {
         }
         let none = Permission::NONE.user_access().expect("--- has an access");
         tables.protect(src, size, none).map_err(Error::Map)?;
-        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
     }
 
     fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
         let same_pages = || {
-            let tables = self.tables.borrow();
+            let tables = lock(&self.tables);
             let ipa = |va| tables.translate(va).map(|translation| translation.ipa);
             (0..size)
                 .step_by(GRANULE as usize)
                 .all(|offset| ipa(dst + offset) == ipa(src + offset))
         };
-        if let Err(result) = self
-            .map
-            .borrow_mut()
-            .unmap_memory(dst, src, size, same_pages)
-        {
+        if let Err(result) = lock(&self.map).unmap_memory(dst, src, size, same_pages) {
             return Ok(result);
         }
-        let mut tables = self.tables.borrow_mut();
+        let mut tables = lock(&self.tables);
         tables.unmap(dst, size).map_err(Error::Map)?;
         tables
             .protect(src, size, Access::UserReadWrite)
             .map_err(Error::Map)?;
-        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
     }
 
@@ -370,7 +375,7 @@ impl UserMemory for ProcessMemory<'_> {
                 "svcSetMemoryAttribute with Uncached in the mask {mask:#x}"
             )));
         }
-        let mut map = self.map.borrow_mut();
+        let mut map = lock(&self.map);
         Ok(match map.set_attribute(va, size, mask, value) {
             Ok(()) => RESULT_SUCCESS,
             Err(result) => result,
@@ -381,6 +386,15 @@ impl UserMemory for ProcessMemory<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel and the vCPUs of other host threads share the process.
+    #[test]
+    fn process_memory_can_be_shared_between_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<ProcessMemory<'_>>();
+        shared::<GuestMemory<'_>>();
+        shared::<Process<'_>>();
+    }
 
     #[test]
     fn kernel_code_page_has_the_tlb_flush_stub() {
