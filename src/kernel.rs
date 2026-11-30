@@ -378,6 +378,9 @@ pub enum Next {
     Stop,
 }
 
+/// A function that gets lines of text.
+type Sink = Box<dyn FnMut(&str) + Send>;
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
@@ -407,7 +410,9 @@ pub struct Kernel<M> {
     exited: bool,
     svc_history: VecDeque<SvcCall>,
     trace: Trace,
-    trace_sink: Box<dyn FnMut(&str) + Send>,
+    trace_sink: Sink,
+    /// Gets each text from svcOutputDebugString, if set.
+    debug_sink: Option<Sink>,
     clock: Clock,
     /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
     /// the first request.
@@ -450,6 +455,7 @@ impl<M: UserMemory> Kernel<M> {
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
+            debug_sink: None,
             clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
         }
@@ -484,7 +490,16 @@ impl<M: UserMemory> Kernel<M> {
         &self.debug_output
     }
 
+    /// Gives each text from svcOutputDebugString to `sink` too, when the
+    /// program outputs it.
+    pub fn set_debug_sink(&mut self, sink: impl FnMut(&str) + Send + 'static) {
+        self.debug_sink = Some(Box::new(sink));
+    }
+
     fn record_debug_text(&mut self, text: String) {
+        if let Some(sink) = self.debug_sink.as_mut() {
+            sink(&text);
+        }
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
     }
 
@@ -1492,6 +1507,19 @@ mod tests {
         let text = debug_text(&memory, 0x1000, u64::MAX).unwrap();
         assert_eq!(text, String::from_utf8_lossy(&pattern(64 * 1024)));
         assert_eq!(memory.reads.borrow().len(), 16);
+    }
+
+    #[test]
+    fn the_debug_sink_gets_each_text() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        let texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&texts);
+        kernel.set_debug_sink(move |text| sink.lock().unwrap().push(text.to_string()));
+        for n in 0..DEBUG_OUTPUT_HISTORY + 1 {
+            kernel.record_debug_text(n.to_string());
+        }
+        assert_eq!(texts.lock().unwrap().len(), DEBUG_OUTPUT_HISTORY + 1);
+        assert_eq!(texts.lock().unwrap()[0], "0");
     }
 
     #[test]
