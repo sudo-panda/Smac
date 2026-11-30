@@ -105,6 +105,27 @@ impl From<sys::hv_vcpu_exit_t> for Exit {
     }
 }
 
+/// Stops a vCPU from any thread: `Canceler` is `Send` and `Sync`.
+#[derive(Clone, Copy, Debug)]
+pub struct Canceler {
+    id: sys::hv_vcpu_t,
+}
+
+impl Canceler {
+    /// Makes the vCPU exit with [`Exit::Canceled`]. If the vCPU is not
+    /// running, its next [`Vcpu::run`] returns at once (hv_vcpu.h). After
+    /// the vCPU is destroyed, Hypervisor.framework can give its ID to a new
+    /// vCPU, and then this call stops the new vCPU.
+    pub fn cancel(&self) -> Result<(), Error> {
+        let mut id = self.id;
+        // SAFETY: `id` is valid for reads, and the count is 1. hv_vcpus_exit
+        // takes vCPU IDs, not pointers to vCPU state, and it has no rule
+        // about the calling thread (hv_vcpu.h).
+        let code = unsafe { sys::hv_vcpus_exit(&mut id, 1) };
+        check("hv_vcpus_exit", code)
+    }
+}
+
 /// A vCPU of the VM. Only the thread that created a vCPU can use it, so
 /// `Vcpu` is not `Send` or `Sync`. A thread can have one vCPU at a time. A
 /// `Vcpu` borrows the [`Vm`]. Drop destroys the vCPU.
@@ -150,6 +171,11 @@ impl<'vm> Vcpu<'vm> {
             exit,
             _vm: PhantomData,
         })
+    }
+
+    /// A handle that stops this vCPU from another thread.
+    pub fn canceler(&self) -> Canceler {
+        Canceler { id: self.id }
     }
 
     /// Reads a register.

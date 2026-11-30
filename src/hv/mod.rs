@@ -14,5 +14,5 @@ mod vm;
 pub use error::Error;
 pub use host_call::{Control, HostCallHandler, run_until_stop};
 pub use memory::{GuestMemory, PAGE_SIZE, Permissions};
-pub use vcpu::{Exit, Reg, SysReg, Vcpu};
+pub use vcpu::{Canceler, Exit, Reg, SysReg, Vcpu};
 pub use vm::Vm;

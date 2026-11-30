@@ -42,6 +42,21 @@ mod needs_vm {
         "    msr elr_el1, x7",
         "    hvc #0",
     );
+    // Waits 10 seconds by the virtual counter, then stops. A test that
+    // cancels this guest fails, and does not hang, if the cancel does not
+    // work.
+    guest_program!(
+        wait_10_seconds,
+        "    mrs  x1, cntfrq_el0",
+        "    movz x2, #10",
+        "    mul  x1, x1, x2",
+        "    mrs  x2, cntvct_el0",
+        "    add  x1, x1, x2",
+        "1:  mrs  x2, cntvct_el0",
+        "    cmp  x2, x1",
+        "    b.lo 1b",
+        "    hvc  #0",
+    );
     guest_program!(hvc_1, "hvc #1");
     guest_program!(hvc_5, "hvc #5");
     guest_program!(hvc_0, "hvc #0");
@@ -437,5 +452,32 @@ mod needs_vm {
         assert_eq!(vcpu.sys_reg(SysReg::FAR_EL1).unwrap(), 0x4000_1234);
         assert_eq!(vcpu.sys_reg(SysReg::ESR_EL1).unwrap(), 0x9600_0007);
         assert_eq!(vcpu.sys_reg(SysReg::ELR_EL1).unwrap(), 0x4000_0008);
+    }
+
+    #[test]
+    fn canceler_stops_a_running_vcpu_from_another_thread() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, wait_10_seconds());
+        let canceler = vcpu.canceler();
+        let exit = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                canceler.cancel().unwrap();
+            });
+            vcpu.run().unwrap()
+        });
+        assert_eq!(exit, Exit::Canceled);
+        let end = IPA + wait_10_seconds().len() as u64;
+        assert!((IPA..end).contains(&vcpu.reg(Reg::PC).unwrap()));
+    }
+
+    #[test]
+    fn cancel_before_run_makes_the_next_run_return() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let (_memory, mut vcpu) = boot(&vm, wait_10_seconds());
+        vcpu.canceler().cancel().unwrap();
+        assert_eq!(vcpu.run().unwrap(), Exit::Canceled);
     }
 }
