@@ -28,3 +28,5 @@ pub mod loader;
 pub mod process;
 
 pub mod memory_map;
+
+pub mod ipc;
