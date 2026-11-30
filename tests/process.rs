@@ -450,6 +450,25 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSleepThread (0xb): X0 is the time in nanoseconds.
+guest_program!(
+    read_the_counter_around_a_sleep,
+    "    mrs  x19, cntpct_el0",
+    "    movz x0, #0x2d00",
+    "    movk x0, #0x131, lsl #16 // 20000000 ns: 20 ms",
+    "    svc  #0x0b",
+    "    mrs  x20, cntpct_el0",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    yield_and_sleep_errors,
+    "    movn x0, #0              // -1: yield with core migration",
+    "    svc  #0x0b",
+    "    movn x0, #2              // -3",
+    "    svc  #0x0b",
+);
+
 guest_program!(read_a_timer_control_register, "    mrs  x0, cntp_ctl_el0");
 
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
@@ -918,6 +937,31 @@ mod needs_vm {
         assert!(physical <= virtual_count && virtual_count <= later);
         // Less than a minute since the process started.
         assert!(later < 60 * 31_250_000, "{later}");
+    }
+
+    /// The milestone 7 counter test: the difference of two reads around a
+    /// 20 ms sleep is 20 ms at 31.25 MHz, with some time for the host.
+    #[test]
+    fn counter_difference_around_a_sleep_matches_the_frequency() {
+        let run = run_nro(&nro(super::read_the_counter_around_a_sleep())).unwrap();
+        let registers = run.result.unwrap();
+        let ticks = registers.x[20] - registers.x[19];
+        let twenty_ms = 31_250_000 / 50;
+        assert!(ticks >= twenty_ms, "{ticks}");
+        assert!(ticks < twenty_ms + 31_250_000 / 2, "{ticks}");
+    }
+
+    /// A yield returns: the program reaches its second svcSleepThread. -3
+    /// is not a yield type of the Switchbrew SVC page, so it is
+    /// unsupported.
+    #[test]
+    fn sleep_thread_yields_and_refuses_other_negative_times() {
+        let run = run_nro(&nro(super::yield_and_sleep_errors())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: svcSleepThread with -3 ns"
+        );
+        assert_eq!(run.svc_history.len(), 2);
     }
 
     #[test]

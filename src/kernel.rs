@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::time::Duration;
 
 use crate::clock::{COUNTER_FREQUENCY, Clock};
 use crate::handle_table::{self, HandleTable, Object};
@@ -59,6 +60,11 @@ pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
 /// InvalidCombination (module 1, description 116): Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 const RESULT_INVALID_COMBINATION: u32 = 0xe801;
+
+/// svcSleepThread (`svc 0xb` in libnx svc.s). X0 is the time in
+/// nanoseconds, or a yield type: 0, -1 or -2 (Switchbrew SVC page). It
+/// has no output.
+pub const SVC_SLEEP_THREAD: u16 = 0x0b;
 
 /// svcCloseHandle (`svc 0x16` in libnx svc.s). W0 is the handle. W0
 /// returns a Result code.
@@ -208,6 +214,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
+        SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
         SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
@@ -358,6 +365,22 @@ impl<M: UserMemory> Kernel<M> {
         }
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         vcpu.set_reg(Reg::x(1), info)?;
+        Ok(Control::Continue)
+    }
+
+    /// The process has one thread, so a yield returns at once, and a sleep
+    /// blocks the host thread.
+    fn sleep_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let nanoseconds = vcpu.reg(Reg::x(0))? as i64;
+        match nanoseconds {
+            1.. => std::thread::sleep(Duration::from_nanos(nanoseconds as u64)),
+            -2..=0 => {}
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "svcSleepThread with {nanoseconds} ns"
+                )));
+            }
+        }
         Ok(Control::Continue)
     }
 
@@ -610,6 +633,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             SVC_GET_INFO => self.get_info(vcpu),
+            SVC_SLEEP_THREAD => self.sleep_thread(vcpu),
             SVC_CLOSE_HANDLE => self.close_handle(vcpu),
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu),
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
