@@ -209,13 +209,13 @@ impl<'a> Nro<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An NRO header for segments of `text`, `ro` and `data` bytes, with
     /// the image size at the data end. Byte `i` of the image after the
     /// header is `i % 251`.
-    fn nro(text: u64, ro: u64, data: u64, bss: u64) -> Vec<u8> {
+    pub(crate) fn nro(text: u64, ro: u64, data: u64, bss: u64) -> Vec<u8> {
         let size = text + ro + data;
         let mut bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
         let mut put = |offset: usize, value: u64| {
