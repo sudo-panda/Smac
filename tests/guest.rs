@@ -21,6 +21,15 @@ guest_program!(
 );
 
 guest_program!(
+    add_through_host,
+    "    movz x0, #20",
+    "    movz x1, #22",
+    "    hvc  #2        // the host sets x0 to x0 + x1",
+    "    add  x0, x0, #1",
+    "    hvc  #0",
+);
+
+guest_program!(
     named_label_loop,
     "    movz x0, #3",
     "again:",
@@ -96,7 +105,7 @@ mod needs_vm {
     use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
 
     use super::common::{CPSR_EL1H, LOAD_IPA, run_guest};
-    use super::counting_loop;
+    use super::{add_through_host, counting_loop};
 
     /// Records X0 at each `hvc #1`, at most 8 times.
     #[derive(Default)]
@@ -123,6 +132,26 @@ mod needs_vm {
         }
     }
 
+    /// Adds X1 to X0 at each `hvc #2`.
+    #[derive(Default)]
+    struct Adder {
+        calls: u32,
+    }
+
+    impl HostCallHandler for Adder {
+        fn host_call(&mut self, vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
+            match immediate {
+                2 => {
+                    let sum = vcpu.reg(Reg::x(0))? + vcpu.reg(Reg::x(1))?;
+                    vcpu.set_reg(Reg::x(0), sum)?;
+                    self.calls += 1;
+                    Ok(Control::Continue)
+                }
+                _ => Err(Error::UnimplementedHostCall { immediate }),
+            }
+        }
+    }
+
     #[test]
     fn counting_loop_records_powers_of_two() {
         let mut recorder = Recorder::default();
@@ -136,5 +165,15 @@ mod needs_vm {
             CPSR_EL1H & 0xf,
             "the guest is not in EL1h"
         );
+    }
+
+    #[test]
+    fn host_call_reads_arguments_and_writes_a_result() {
+        let mut adder = Adder::default();
+        let registers = run_guest(add_through_host(), &mut adder).unwrap();
+        assert_eq!(adder.calls, 1);
+        // 20 + 22 from the host, then + 1 in the guest.
+        assert_eq!(registers.x[0], 43);
+        assert_eq!(registers.x[1], 22);
     }
 }
