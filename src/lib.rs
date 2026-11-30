@@ -20,6 +20,8 @@ pub mod boot;
 
 pub mod nro;
 
+pub mod lz4;
+
 pub mod layout;
 
 pub mod loader;
