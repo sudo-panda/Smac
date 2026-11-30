@@ -30,6 +30,8 @@ pub mod console;
 
 pub mod program;
 
+pub mod romfs;
+
 pub mod layout;
 
 pub mod loader;

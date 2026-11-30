@@ -14,7 +14,8 @@ the `romfs` folder of the program to `<folder>/romfs/`. `elf2nso` and
 ## Install devkitPro on macOS
 
 `pins.toml` gives the package versions in its `[devkitpro]` table. The
-tests check that these versions are installed.
+tests check that these versions are installed. One unit test in
+`src/romfs.rs` runs `build_romfs` of switch-tools without this check.
 
 1. Download `devkitpro-pacman-installer.pkg` from the releases of
    https://github.com/devkitPro/pacman and install it. It installs pacman
