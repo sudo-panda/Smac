@@ -95,6 +95,16 @@ pub const CURRENT_THREAD_HANDLE: u32 = 0xffff_8000;
 /// (Switchbrew SVC page, CreateThread).
 const DEFAULT_PROCESSOR: i32 = -2;
 
+/// svcWaitSynchronization (`svc 0x18` in libnx svc.s). X1 is the address
+/// of the handles, W2 their number and X3 the timeout in nanoseconds
+/// (Switchbrew SVC page). W0 returns a Result code, and W1 the index of the
+/// handle whose object signaled.
+pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
+
+/// The most handles that svcWaitSynchronization takes (Switchbrew SVC page:
+/// "Works with HandlesNum <= 0x40").
+const WAIT_HANDLE_LIMIT: u32 = 0x40;
+
 /// svcSleepThread (`svc 0xb` in libnx svc.s). X0 is the time in
 /// nanoseconds, or a yield type: 0, -1 or -2 (Switchbrew SVC page). It
 /// has no output.
@@ -124,11 +134,15 @@ pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
 /// Kernel Result codes (module 1) from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs: ThreadTerminating (59, the
 /// 0x7601 "Thread termination requested" of the Switchbrew SVC page),
-/// InvalidPriority (112),
-/// InvalidCpuCore (113) and InvalidState (125).
+/// InvalidPriority (112), InvalidCpuCore (113), UserCopyFailed (115),
+/// TimedOut (117) and InvalidState (125). The Switchbrew SVC page gives
+/// 0xe601 and 0xea01 for svcWaitSynchronization: an invalid address and a
+/// timeout.
 pub const RESULT_THREAD_TERMINATING: u32 = 59 << 9 | 1;
 pub const RESULT_INVALID_PRIORITY: u32 = 112 << 9 | 1;
 pub const RESULT_INVALID_CPU_CORE: u32 = 113 << 9 | 1;
+pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
+pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
 pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
@@ -278,6 +292,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
         SVC_EXIT_THREAD => "ExitThread",
+        SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
@@ -322,8 +337,13 @@ const DEFAULT_CORE: usize = MAIN_THREAD_CORE;
 struct Thread {
     /// The context of the thread while no core runs it.
     context: Option<ThreadContext>,
-    /// When a sleeping thread wakes.
+    /// When a waiting thread wakes, if no object signals first.
     deadline: Option<Instant>,
+    /// The threads that a thread in svcWaitSynchronization waits for, in
+    /// the order of its handles.
+    waits_for: Option<Vec<ThreadId>>,
+    /// When the thread began its wait, as an order among the waits.
+    wait_order: u64,
     /// The address of the thread-local region.
     tls: u64,
     /// The number of handles that name the thread. The kernel frees a
@@ -350,6 +370,8 @@ pub struct Kernel<M> {
     threads: BTreeMap<ThreadId, Thread>,
     /// The ID of the next thread.
     next_thread: u64,
+    /// The order of the next wait.
+    next_wait: u64,
     /// How the run ended: set once, by the first core that ends it.
     outcome: Option<Result<(), Error>>,
     /// The context of the thread that ended the process.
@@ -379,6 +401,8 @@ impl<M: UserMemory> Kernel<M> {
         let main_thread = Thread {
             context: None,
             deadline: None,
+            waits_for: None,
+            wait_order: 0,
             tls: MAIN_THREAD_TLS,
             handles: 1,
         };
@@ -387,6 +411,7 @@ impl<M: UserMemory> Kernel<M> {
             scheduler,
             threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
             next_thread: MAIN_THREAD.0 + 1,
+            next_wait: 0,
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
@@ -538,7 +563,7 @@ impl<M: UserMemory> Kernel<M> {
             }
         };
         let id = self.switch_out(vcpu, core, state)?;
-        self.threads.get_mut(&id).unwrap().deadline = deadline;
+        self.begin_wait(id, None, deadline);
         Ok(Next::Switch)
     }
 
@@ -573,6 +598,8 @@ impl<M: UserMemory> Kernel<M> {
         let thread = Thread {
             context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
             deadline: None,
+            waits_for: None,
+            wait_order: 0,
             tls,
             handles: 1,
         };
@@ -627,6 +654,7 @@ impl<M: UserMemory> Kernel<M> {
     /// process at the last one (KProcess::DecrementRunningThreadCount).
     fn exit_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let id = self.switch_out(vcpu, core, State::Exited)?;
+        self.signal_exit(id);
         let thread = self.threads.get_mut(&id).unwrap();
         let context = thread.context.take();
         if thread.handles == 0 {
@@ -638,6 +666,94 @@ impl<M: UserMemory> Kernel<M> {
             return Ok(Next::Stop);
         }
         Ok(Next::Switch)
+    }
+
+    /// Wakes the threads that wait for thread `id`: an exited thread
+    /// signals (Ryujinx KThread.IsSignaled). Each one gets success and the
+    /// index of its first handle of `id`.
+    fn signal_exit(&mut self, id: ThreadId) {
+        let mut woken = Vec::new();
+        for (&waiter, thread) in &mut self.threads {
+            let Some(index) = thread
+                .waits_for
+                .as_ref()
+                .and_then(|threads| threads.iter().position(|&thread| thread == id))
+            else {
+                continue;
+            };
+            let context = thread.context.as_mut().unwrap();
+            context.x[0] = RESULT_SUCCESS.into();
+            context.x[1] = index as u64;
+            thread.waits_for = None;
+            thread.deadline = None;
+            woken.push((thread.wait_order, waiter));
+        }
+        woken.sort();
+        for (_, waiter) in woken {
+            self.make_runnable(waiter);
+        }
+    }
+
+    /// Waits until one of the threads of the handles exits, or until the
+    /// timeout. The checks, their order and the timeout rules are those of
+    /// Ryujinx (Syscall.cs, WaitSynchronization, and KSynchronization.cs,
+    /// WaitFor): a timeout of zero does not wait, and a negative one waits
+    /// with no limit. A handle of an object that does not signal, such as a
+    /// client session, is invalid.
+    fn wait_synchronization(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let count = vcpu.reg(Reg::x(2))? as u32;
+        let timeout = vcpu.reg(Reg::x(3))? as i64;
+        if count > WAIT_HANDLE_LIMIT {
+            return continue_with(vcpu, RESULT_MAXIMUM_EXCEEDED);
+        }
+        let bytes = match read_user_bytes(&self.memory, address, u64::from(count) * 4) {
+            Ok(bytes) => bytes,
+            Err(Error::InvalidUserAddress { .. }) => {
+                return continue_with(vcpu, RESULT_USER_COPY_FAILED);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut threads = Vec::new();
+        let (handles, _) = bytes.as_chunks::<4>();
+        for &handle in handles {
+            match self.handles.thread(u32::from_le_bytes(handle)) {
+                Some(id) => threads.push(id),
+                None => return continue_with(vcpu, RESULT_INVALID_HANDLE),
+            }
+        }
+        let exited = |&id: &ThreadId| self.scheduler.state(id) == Some(State::Exited);
+        if let Some(index) = threads.iter().position(exited) {
+            vcpu.set_reg(Reg::x(1), index as u64)?;
+            return continue_with(vcpu, RESULT_SUCCESS);
+        }
+        // After a timeout, W1 keeps its value: the Switchbrew SVC page says
+        // that the handle index is not updated.
+        if timeout == 0 {
+            return continue_with(vcpu, RESULT_TIMED_OUT);
+        }
+        let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, Some(threads), deadline);
+        Ok(Next::Switch)
+    }
+
+    /// Starts the wait of thread `id`, after `switch_out`: for the threads
+    /// `waits_for` of svcWaitSynchronization, and until `deadline`. Threads
+    /// that wake together wake in the order in which they began to wait,
+    /// as in yuzu (KSynchronizationObject::NotifyAvailable goes through
+    /// its waiting threads in that order).
+    fn begin_wait(
+        &mut self,
+        id: ThreadId,
+        waits_for: Option<Vec<ThreadId>>,
+        deadline: Option<Instant>,
+    ) {
+        let thread = self.threads.get_mut(&id).unwrap();
+        thread.waits_for = waits_for;
+        thread.deadline = deadline;
+        thread.wait_order = self.next_wait;
+        self.next_wait += 1;
     }
 
     /// Frees a thread without handles that exited or never started, and its
@@ -690,22 +806,28 @@ impl<M: UserMemory> Kernel<M> {
         Ok(true)
     }
 
-    /// Makes the sleeping threads whose deadline is `now` or earlier
-    /// runnable.
-    pub fn wake_sleepers(&mut self, now: Instant) {
-        let due: Vec<ThreadId> = self
-            .threads
-            .iter()
-            .filter(|(_, thread)| thread.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in due {
-            self.threads.get_mut(&id).unwrap().deadline = None;
+    /// Makes the waiting threads whose deadline is `now` or earlier
+    /// runnable, in the order of their deadlines, then of their waits. A
+    /// thread in svcWaitSynchronization gets TimedOut.
+    pub fn wake_due(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (&id, thread) in &mut self.threads {
+            let Some(deadline) = thread.deadline.filter(|&deadline| deadline <= now) else {
+                continue;
+            };
+            thread.deadline = None;
+            if thread.waits_for.take().is_some() {
+                thread.context.as_mut().unwrap().x[0] = RESULT_TIMED_OUT.into();
+            }
+            due.push((deadline, thread.wait_order, id));
+        }
+        due.sort();
+        for (_, _, id) in due {
             self.make_runnable(id);
         }
     }
 
-    /// The earliest deadline of a sleeping thread.
+    /// The earliest deadline of a waiting thread.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.threads
             .values()
@@ -789,6 +911,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
+            SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
             SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
@@ -1057,6 +1180,12 @@ fn reply(vcpu: &mut Vcpu<'_>, result: u32) -> Result<Control, Error> {
     Ok(Control::Continue)
 }
 
+/// Writes `result` to W0, and the thread continues.
+fn continue_with(vcpu: &mut Vcpu<'_>, result: u32) -> Result<Next, Error> {
+    vcpu.set_reg(Reg::x(0), result.into())?;
+    Ok(Next::Continue)
+}
+
 /// Reads `size` bytes at the guest virtual address `address`, in pieces of
 /// `READ_CHUNK` bytes.
 fn read_user_bytes(memory: &impl UserMemory, address: u64, size: u64) -> Result<Vec<u8>, Error> {
@@ -1201,6 +1330,54 @@ mod tests {
 
     fn pattern(size: usize) -> Vec<u8> {
         (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Adds thread `id` to `kernel`, waiting on core 1 with priority 44,
+    /// until `deadline`, as its wait number `wait_order`.
+    fn add_waiting_thread(
+        kernel: &mut Kernel<FakeMemory>,
+        id: u64,
+        deadline: Instant,
+        wait_order: u64,
+    ) {
+        let id = ThreadId(id);
+        kernel.scheduler.add(id, /* priority= */ 44, /* core= */ 1);
+        kernel.scheduler.make_runnable(id);
+        kernel.scheduler.take_next(1);
+        kernel.scheduler.stop_running(1, State::Waiting);
+        let thread = Thread {
+            context: Some(ThreadContext::new(
+                /* entry= */ 0, /* argument= */ 0, /* stack_top= */ 0,
+                /* tls= */ 0,
+            )),
+            deadline: Some(deadline),
+            waits_for: None,
+            wait_order,
+            tls: 0,
+            handles: 1,
+        };
+        kernel.threads.insert(id, thread);
+    }
+
+    /// Threads that are due in one pass wake in the order of their
+    /// deadlines, then of their waits, not of their IDs.
+    #[test]
+    fn due_threads_wake_in_the_order_of_deadlines_then_waits() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let start = Instant::now();
+        let later = start + Duration::from_millis(1);
+        add_waiting_thread(&mut kernel, 2, later, 5);
+        add_waiting_thread(&mut kernel, 3, start, 9);
+        add_waiting_thread(&mut kernel, 4, start, 7);
+        kernel.wake_due(later);
+        let order: Vec<_> = (0..3)
+            .map(|_| {
+                let id = kernel.scheduler.take_next(1).unwrap();
+                kernel.scheduler.stop_running(1, State::Exited);
+                id.0
+            })
+            .collect();
+        assert_eq!(order, [4, 3, 2]);
     }
 
     #[test]

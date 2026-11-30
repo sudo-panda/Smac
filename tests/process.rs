@@ -632,10 +632,8 @@ guest_program!(
 );
 
 // Thread A writes into its thread-local region and exits. The main thread
-// closes its handle, then creates thread B, which reads the same place in
-// its region. Both threads run on core 0 with a lower priority than the
-// main thread, so each one runs while the main thread sleeps for 1 ms, and
-// ends before the main thread runs again.
+// waits for it, closes its handle, then creates thread B, which reads the
+// same place in its region, and waits for it too.
 guest_program!(
     reuse_a_thread_local_region,
     "    movz x19, #0x20, lsl #32",
@@ -648,9 +646,11 @@ guest_program!(
     "    mov  x20, x1",
     "    mov  w0, w20",
     "    svc  #0x09",
-    "    movz x0, #0x4240",
-    "    movk x0, #0xf, lsl #16   // 1000000 ns: 1 ms",
-    "    svc  #0x0b",
+    "    str  w20, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
     "    mov  w0, w20",
     "    svc  #0x16",
     "    mov  x21, x0",
@@ -660,11 +660,14 @@ guest_program!(
     "    mov  w4, #0x3f",
     "    mov  w5, #0",
     "    svc  #0x08",
-    "    mov  w0, w1",
+    "    mov  x24, x1",
+    "    mov  w0, w24",
     "    svc  #0x09",
-    "    movz x0, #0x4240",
-    "    movk x0, #0xf, lsl #16",
-    "    svc  #0x0b",
+    "    str  w24, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
     "    ldp  x22, x23, [x19]",
     "    svc  #0x07",
     "2:  mrs  x9, tpidrro_el0",
@@ -675,6 +678,158 @@ guest_program!(
     "    ldr  x10, [x9, #0x100]",
     "    stp  x9, x10, [x0]",
     "    svc  #0x0a",
+);
+
+// svcWaitSynchronization (0x18): X1 the address of the handles, W2 their
+// number, X3 the timeout; W1 returns the index. The thread runs on core 0
+// with a lower priority than the main thread, so it runs only while the
+// main thread waits. The main thread waits for it with a timeout of zero,
+// with no limit, and again after it exited.
+guest_program!(
+    wait_for_a_thread,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x21, x1",
+    "    mov  w9, #1              // the main thread",
+    "    add  x10, x19, #0x100",
+    "    stp  w9, w21, [x10]",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "    add  x1, x19, #0x104",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    add  x1, x19, #0x100     // the main thread, then the thread",
+    "    mov  w2, #2",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    mov  x22, x0",
+    "    mov  x23, x1",
+    "    ldr  x24, [x19]",
+    "    add  x1, x19, #0x104",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x25, x0",
+    "    mov  x26, x1",
+    "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    str  x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// Waiters W1 and W2 (core 0, priority 0x30) wait for thread T (core 0,
+// priority 0x3f), which exits. T runs only when both waiters wait. The
+// main thread creates W1 first, but starts W2 first, so W2 begins to wait
+// first. Each waiter adds its argument (1 or 2) to a list at heap + 0x200
+// when it wakes, then exits.
+guest_program!(
+    wake_waiters_in_order,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 1f",
+    "    mov  x2, #1",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x30",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x21, x1",
+    "    adr  x1, 1f",
+    "    mov  x2, #2",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x30",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x22, x1",
+    "    adr  x1, 2f",
+    "    mov  x2, #0",
+    "    add  x3, x19, #0x30, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x23, x1",
+    "    str  w23, [x19, #0x100]",
+    "    mov  w0, w22",
+    "    svc  #0x09",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "    mov  w0, w23",
+    "    svc  #0x09",
+    "    str  w21, [x19, #0x104]",
+    "    add  x1, x19, #0x104",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    str  w22, [x19, #0x104]",
+    "    add  x1, x19, #0x104",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    ldr  x20, [x19, #0x200]",
+    "    add  x10, x19, #0x208",
+    "    ldp  x24, x25, [x10]",
+    "    svc  #0x07",
+    "1:  mov  x20, x0            // W1 and W2",
+    "    movz x19, #0x20, lsl #32",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    ldr  x9, [x19, #0x200]",
+    "    add  x10, x19, #0x208",
+    "    str  x20, [x10, x9, lsl #3]",
+    "    add  x9, x9, #1",
+    "    str  x9, [x19, #0x200]",
+    "    svc  #0x0a",
+    "2:  svc  #0x0a              // T",
+);
+
+// svcWaitSynchronization with 0x41 handles, an address that is not
+// mapped, the pseudo-handle of the process, no handles for 1 ms, and the
+// main thread itself for 1 ms.
+guest_program!(
+    wait_errors,
+    "    movz x19, #0x20, lsl #32",
+    "    mov  x1, x19",
+    "    mov  w2, #0x41",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    mov  x1, #0",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x21, x0",
+    "    mov  w9, #0x8001",
+    "    movk w9, #0xffff, lsl #16",
+    "    str  w9, [x19]",
+    "    mov  x1, x19",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x22, x0",
+    "    mrs  x24, cntpct_el0",
+    "    mov  x1, x19",
+    "    mov  w2, #0",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x18",
+    "    mov  x23, x0",
+    "    mrs  x25, cntpct_el0",
+    "    mov  w9, #1",
+    "    str  w9, [x19]",
+    "    mov  x1, x19",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16",
+    "    svc  #0x18",
+    "    mov  x26, x0",
+    "    svc  #0x07",
 );
 
 // The main thread creates a thread, does not start it, and exits with
@@ -694,9 +849,8 @@ guest_program!(
     "1:  svc  #0x0a",
 );
 
-// Thread A (core 0, priority 0x3f) exits while the main thread sleeps for
-// 1 ms. Then svcStartThread on A, and on the pseudo-handle of the current
-// thread.
+// Thread A exits, and the main thread waits for it. Then svcStartThread on
+// A, and on the pseudo-handle of the current thread.
 guest_program!(
     start_an_exited_thread_and_the_current_thread,
     "    movz x19, #0x20, lsl #32",
@@ -709,9 +863,11 @@ guest_program!(
     "    mov  x20, x1",
     "    mov  w0, w20",
     "    svc  #0x09",
-    "    movz x0, #0x4240",
-    "    movk x0, #0xf, lsl #16   // 1 ms",
-    "    svc  #0x0b",
+    "    str  w20, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
     "    mov  w0, w20",
     "    svc  #0x09",
     "    mov  x21, x0",
@@ -725,7 +881,7 @@ guest_program!(
 
 // A thread created with processor ID -2 and priority 0x3f sets a flag. It
 // cannot run on core 0 while the main thread spins there, and it runs
-// while the main thread sleeps.
+// while the main thread waits for it.
 guest_program!(
     create_a_thread_on_the_default_core,
     "    movz x19, #0x20, lsl #32",
@@ -735,15 +891,18 @@ guest_program!(
     "    mov  w4, #0x3f",
     "    mov  w5, #-2",
     "    svc  #0x08",
-    "    mov  w0, w1",
+    "    mov  x22, x1",
+    "    mov  w0, w22",
     "    svc  #0x09",
     "    movz x9, #0x100, lsl #16 // 0x1000000 times: some ms",
     "1:  subs x9, x9, #1",
     "    b.ne 1b",
     "    ldr  x20, [x19]",
-    "    movz x0, #0x4240",
-    "    movk x0, #0xf, lsl #16   // 1 ms",
-    "    svc  #0x0b",
+    "    str  w22, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
     "    ldr  x21, [x19]",
     "    svc  #0x07",
     "2:  mov  x9, #1",
@@ -1375,6 +1534,39 @@ mod needs_vm {
         let x = run.result.unwrap().x;
         let second_tls = KERNEL_MAP_REGION.start + 2 * 0x200;
         assert_eq!(x[21..24], [0, second_tls, 0]);
+    }
+
+    /// svcWaitSynchronization on a thread: a timeout of zero gives
+    /// TimedOut (0xea01) before the thread exits; a wait with no limit
+    /// returns when the thread exits, with the index of its handle; an
+    /// exited thread signals at once.
+    #[test]
+    fn a_thread_waits_for_another_thread_to_exit() {
+        let run = run_nro(&nro(super::wait_for_a_thread())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..27], [0xea01, 2, 0, 1, 1, 0, 0]);
+    }
+
+    /// Threads that a thread wakes when it exits run in the order in which
+    /// they began to wait, not in the order of their creation.
+    #[test]
+    fn waiters_wake_in_the_order_of_their_waits() {
+        let run = run_nro(&nro(super::wake_waiters_in_order())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!([x[20], x[24], x[25]], [2, 2, 1]);
+    }
+
+    /// The Result codes of svcWaitSynchronization on the Switchbrew SVC
+    /// page: too many handles 0xee01, an invalid address 0xe601, an
+    /// invalid handle 0xe401, and a timeout 0xea01 after the timeout.
+    #[test]
+    fn wait_synchronization_checks_its_arguments_and_times_out() {
+        let run = run_nro(&nro(super::wait_errors())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..24], [0xee01, 0xe601, 0xe401, 0xea01]);
+        // 1 ms is 31250 ticks at 31.25 MHz.
+        assert!(x[25] - x[24] >= 31_250, "{} ticks", x[25] - x[24]);
+        assert_eq!(x[26], 0xea01);
     }
 
     /// The process ends when its last started thread exits. A thread

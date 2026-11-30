@@ -189,7 +189,7 @@ impl<M: UserMemory> CoreHandler<'_, M> {
                 return Ok(Control::Stop);
             }
             let now = Instant::now();
-            kernel.wake_sleepers(now);
+            kernel.wake_due(now);
             self.preempt(&mut kernel);
             if kernel.enter_next(self.core, vcpu, TLB_FLUSH_RETURN)? {
                 return Ok(Control::Continue);
