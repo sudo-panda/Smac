@@ -5,8 +5,11 @@
 //! The memory map of a process: the state, the permission and the
 //! attribute of each page, as the kernel sees them.
 //!
-//! Source: the Switchbrew SVC page (MemoryInfo, MemoryPermission,
-//! MemoryAttribute, MemoryState and MemoryType).
+//! Sources: the Switchbrew SVC page (MemoryInfo, MemoryPermission,
+//! MemoryAttribute, MemoryState and MemoryType). Where the page does not
+//! describe a check, the check is that of Ryujinx
+//! (src/Ryujinx.HLE/HOS/Kernel/Memory/KPageTableBase.cs, CheckRange and
+//! its callers), which emulates Horizon.
 
 use std::collections::BTreeMap;
 
@@ -19,29 +22,47 @@ pub const RESULT_INVALID_SIZE: u32 = 0xca01;
 pub const RESULT_INVALID_ADDRESS: u32 = 0xcc01;
 pub const RESULT_INVALID_CURRENT_MEMORY: u32 = 0xd401;
 pub const RESULT_INVALID_NEW_MEMORY_PERMISSION: u32 = 0xd801;
+/// InvalidCombination (module 1, description 116), from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs.
+pub const RESULT_INVALID_COMBINATION: u32 = 0xe801;
 
-/// MemoryAttribute bits.
+/// MemoryAttribute bits. Bits 5 and 6 are [S2] GPU attributes.
 pub const ATTRIBUTE_LOCKED: u32 = 1 << 0;
+pub const ATTRIBUTE_IPC_LOCKED: u32 = 1 << 1;
+pub const ATTRIBUTE_DEVICE_SHARED: u32 = 1 << 2;
 pub const ATTRIBUTE_UNCACHED: u32 = 1 << 3;
+pub const ATTRIBUTE_PERMISSION_LOCKED: u32 = 1 << 4;
+const ATTRIBUTE_ALL: u32 = 0x7f;
 
 /// MemoryState bit 8: svcSetMemoryPermission can change the permission.
 const FLAG_CAN_REPROTECT: u32 = 1 << 8;
+/// MemoryState bit 24: svcSetMemoryAttribute can change Uncached.
+const FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
+/// MemoryState bit 27 ([17.0.0+]): svcSetMemoryAttribute can set
+/// PermissionLocked.
+const FLAG_CAN_PERMISSION_LOCK: u32 = 1 << 27;
 
 /// A memory state: the memory type in bits [7:0], and flags that tell
 /// what the kernel allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryState(pub u32);
 
+/// The states are the values of the Switchbrew MemoryType table ([4.0.0+]
+/// where it gives two), with the newer flags of the Switchbrew MemoryState
+/// table: FlagLinearMapped (bit 26, [15.0.0+]) in each state, and
+/// FlagCanPermissionLock (bit 27, [17.0.0+]) in CodeData. The flags that
+/// each state has are those of Ryujinx
+/// (src/Ryujinx.HLE/HOS/Kernel/Memory/MemoryState.cs).
 impl MemoryState {
     pub const FREE: MemoryState = MemoryState(0x0000_0000);
     /// The code of the program: its text and read-only data.
-    pub const CODE: MemoryState = MemoryState(0x00dc_7e03);
-    /// The data and BSS of the program. The [4.0.0+] value.
-    pub const CODE_DATA: MemoryState = MemoryState(0x03fe_bd04);
-    /// The heap. The [4.0.0+] value.
-    pub const NORMAL: MemoryState = MemoryState(0x037e_bd05);
-    pub const STACK: MemoryState = MemoryState(0x005c_3c0b);
-    pub const THREAD_LOCAL: MemoryState = MemoryState(0x0040_200c);
+    pub const CODE: MemoryState = MemoryState(0x04dc_7e03);
+    /// The data and BSS of the program.
+    pub const CODE_DATA: MemoryState = MemoryState(0x0ffe_bd04);
+    /// The heap.
+    pub const NORMAL: MemoryState = MemoryState(0x077e_bd05);
+    pub const STACK: MemoryState = MemoryState(0x045c_3c0b);
+    pub const THREAD_LOCAL: MemoryState = MemoryState(0x0440_200c);
     pub const INACCESSIBLE: MemoryState = MemoryState(0x0000_0010);
 
     /// The MemoryType that svcQueryMemory gives: bits [7:0].
@@ -227,15 +248,16 @@ impl MemoryMap {
         if ![Permission::NONE, Permission::READ, Permission::READ_WRITE].contains(&permission) {
             return Err(RESULT_INVALID_NEW_MEMORY_PERMISSION);
         }
-        let allowed = self
-            .ranges()
-            .iter()
-            .filter(|range| range.address < end && address < range.address + range.size)
-            .all(|range| {
-                range.state.0 & FLAG_CAN_REPROTECT != 0
-                    && range.attribute & (ATTRIBUTE_LOCKED | ATTRIBUTE_UNCACHED) == 0
-            });
-        if !allowed {
+        // The Switchbrew page names Locked and Uncached. Ryujinx refuses each
+        // attribute other than IpcLocked and DeviceShared, so
+        // PermissionLocked memory keeps its permission.
+        let ignored = ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED;
+        let check = RangeCheck {
+            state: FLAG_CAN_REPROTECT,
+            attribute_mask: ATTRIBUTE_ALL & !ignored,
+            attribute_ignored: ignored,
+        };
+        if !self.check_range(address, end, check) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
         self.split_at(address);
@@ -244,6 +266,82 @@ impl MemoryMap {
             block.permission = permission;
         }
         Ok(())
+    }
+
+    /// svcSetMemoryAttribute: sets the attributes in `mask` to their values
+    /// in `value` for `size` bytes at `address`, or gives the Result code
+    /// of the error. Uncached and PermissionLocked are the attributes that
+    /// it can change, and it cannot clear PermissionLocked.
+    pub fn set_attribute(
+        &mut self,
+        address: u64,
+        size: u64,
+        mask: u32,
+        value: u32,
+    ) -> Result<(), u32> {
+        if !address.is_multiple_of(GRANULE) {
+            return Err(RESULT_INVALID_ADDRESS);
+        }
+        if !size.is_multiple_of(GRANULE) || size == 0 {
+            return Err(RESULT_INVALID_SIZE);
+        }
+        let changeable = ATTRIBUTE_UNCACHED | ATTRIBUTE_PERMISSION_LOCKED;
+        if mask | value != mask || mask & !changeable != 0 {
+            return Err(RESULT_INVALID_COMBINATION);
+        }
+        if mask & ATTRIBUTE_PERMISSION_LOCKED != value & ATTRIBUTE_PERMISSION_LOCKED {
+            return Err(RESULT_INVALID_COMBINATION);
+        }
+        let end = address
+            .checked_add(size)
+            .filter(|&end| address >= self.address_space.start && end <= self.address_space.end())
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let mut state = 0;
+        if mask & ATTRIBUTE_UNCACHED != 0 {
+            state |= FLAG_CAN_CHANGE_ATTRIBUTE;
+        }
+        if mask & ATTRIBUTE_PERMISSION_LOCKED != 0 {
+            state |= FLAG_CAN_PERMISSION_LOCK;
+        }
+        let check = RangeCheck {
+            state,
+            attribute_mask: ATTRIBUTE_LOCKED | ATTRIBUTE_IPC_LOCKED,
+            attribute_ignored: ATTRIBUTE_DEVICE_SHARED | ATTRIBUTE_UNCACHED,
+        };
+        if !self.check_range(address, end, check) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.split_at(address);
+        self.split_at(end);
+        for (_, block) in self.blocks.range_mut(address..end) {
+            block.attribute = (block.attribute & !mask) | (mask & value);
+        }
+        Ok(())
+    }
+
+    /// True if `address..end` has one state and one permission, and:
+    /// - the state has all the flags in `check.state`;
+    /// - no part has an attribute in `check.attribute_mask`;
+    /// - the parts have the same attributes, other than those in
+    ///   `check.attribute_ignored`.
+    ///
+    /// Free memory is a state with no flags.
+    fn check_range(&self, address: u64, end: u64, check: RangeCheck) -> bool {
+        let ranges = self.ranges();
+        let mut parts = ranges
+            .iter()
+            .filter(|range| range.address < end && address < range.address + range.size);
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let same = |part: &MemoryInfo| {
+            part.state == first.state
+                && part.permission == first.permission
+                && part.attribute & check.attribute_mask == 0
+                && part.attribute | check.attribute_ignored
+                    == first.attribute | check.attribute_ignored
+        };
+        first.state.0 & check.state == check.state && same(first) && parts.all(same)
     }
 
     /// Splits the block that holds `address` in two at `address`, if
@@ -293,6 +391,17 @@ impl MemoryMap {
         }
         ranges
     }
+}
+
+/// What `MemoryMap::check_range` checks.
+#[derive(Clone, Copy)]
+struct RangeCheck {
+    /// Flags that the state must have.
+    state: u32,
+    /// Attributes that no part may have.
+    attribute_mask: u32,
+    /// Attributes that may differ between the parts.
+    attribute_ignored: u32,
 }
 
 fn same_kind(a: &MemoryInfo, b: &MemoryInfo) -> bool {
@@ -398,7 +507,7 @@ mod tests {
         let bytes = info.bytes();
         assert_eq!(bytes[0..8], 0x1122_3344_5566_7788_u64.to_le_bytes());
         assert_eq!(bytes[8..0x10], 0x10_0000_u64.to_le_bytes());
-        // MemoryType 5 (Normal, the heap): bits [7:0] of 0x037ebd05.
+        // MemoryType 5 (Normal, the heap): bits [7:0] of 0x077ebd05.
         assert_eq!(bytes[0x10..0x14], [5, 0, 0, 0]);
         assert_eq!(bytes[0x14..0x18], [0x10, 0, 0, 0]);
         assert_eq!(bytes[0x18..0x1c], [3, 0, 0, 0]);
@@ -472,6 +581,84 @@ mod tests {
         // Nothing changed.
         let info = map.query(0x1000_3000).unwrap();
         assert_eq!((info.size, info.permission), (0x3000, rw));
+    }
+
+    #[test]
+    fn set_permission_needs_one_state_and_permission_in_the_range() {
+        let mut map = map();
+        map.set_permission(0x1000_3000, 0x1000, Permission::READ)
+            .unwrap();
+        let rw = Permission::READ_WRITE;
+        assert_eq!(map.set_permission(0x1000_3000, 0x2000, rw), Err(0xd401));
+        map.set_permission(0x1000_4000, 0x2000, Permission::READ)
+            .unwrap();
+    }
+
+    #[test]
+    fn permission_locked_memory_keeps_its_permission() {
+        let mut map = map();
+        let locked = ATTRIBUTE_PERMISSION_LOCKED;
+        map.set_attribute(0x1000_3000, 0x1000, locked, locked)
+            .unwrap();
+        let info = map.query(0x1000_3000).unwrap();
+        assert_eq!((info.size, info.attribute), (0x1000, 0x10));
+        assert_eq!(
+            map.set_permission(0x1000_3000, 0x1000, Permission::READ),
+            Err(0xd401)
+        );
+        // The rest of the data has no attribute.
+        map.set_permission(0x1000_4000, 0x1000, Permission::READ)
+            .unwrap();
+    }
+
+    #[test]
+    fn set_attribute_errors() {
+        let mut map = map();
+        let locked = ATTRIBUTE_PERMISSION_LOCKED;
+        assert_eq!(
+            map.set_attribute(0x1000_3001, 0x1000, locked, locked),
+            Err(0xcc01)
+        );
+        assert_eq!(
+            map.set_attribute(0x1000_3000, 0, locked, locked),
+            Err(0xca01)
+        );
+        // A value bit that is not in the mask, an attribute that cannot
+        // change, and a clear of PermissionLocked.
+        assert_eq!(
+            map.set_attribute(0x1000_3000, 0x1000, 0, locked),
+            Err(0xe801)
+        );
+        assert_eq!(map.set_attribute(0x1000_3000, 0x1000, 1, 1), Err(0xe801));
+        assert_eq!(
+            map.set_attribute(0x1000_3000, 0x1000, locked, 0),
+            Err(0xe801)
+        );
+        assert_eq!(
+            map.set_attribute(0x0fff_f000, 0x1000, locked, locked),
+            Err(0xd401)
+        );
+        // Code has no FlagCanPermissionLock, and the heap no flag for it.
+        assert_eq!(
+            map.set_attribute(0x1000_0000, 0x1000, locked, locked),
+            Err(0xd401)
+        );
+        let mut heap = MemoryMap::new(SPACE);
+        heap.map(
+            0x1000_0000,
+            0x1000,
+            MemoryState::NORMAL,
+            Permission::READ_WRITE,
+        );
+        assert_eq!(
+            heap.set_attribute(0x1000_0000, 0x1000, locked, locked),
+            Err(0xd401)
+        );
+        // Uncached needs FlagCanChangeAttribute, which the heap has.
+        let uncached = ATTRIBUTE_UNCACHED;
+        heap.set_attribute(0x1000_0000, 0x1000, uncached, uncached)
+            .unwrap();
+        assert_eq!(heap.query(0x1000_0000).unwrap().attribute, 0x8);
     }
 
     #[test]

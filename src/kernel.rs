@@ -22,6 +22,10 @@ pub const SVC_EXIT_PROCESS: u16 = 0x07;
 /// X1 the size and W2 the new permission. W0 returns a Result code.
 pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 
+/// svcSetMemoryAttribute (`svc 0x3` in libnx svc.s). X0 is the address,
+/// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
+pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
+
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
 /// returns a Result code, and W1 the PageInfo.
@@ -80,6 +84,11 @@ pub trait UserMemory {
     /// svcSetMemoryPermission for `size` bytes at `va`: changes the
     /// memory map and the page tables, and gives the Result code.
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error>;
+
+    /// svcSetMemoryAttribute for `size` bytes at `va`: changes the
+    /// attributes in `mask` to their values in `value`, and gives the
+    /// Result code.
+    fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -97,6 +106,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
         (**self).set_permission(va, size, permission)
+    }
+
+    fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        (**self).set_attribute(va, size, mask, value)
     }
 }
 
@@ -154,6 +167,16 @@ impl<M: UserMemory> Kernel<M> {
             // The page tables changed: return through the TLB flush stub.
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn set_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let mask = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(3))? as u32;
+        let result = self.memory.set_attribute(address, size, mask, value)?;
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
     }
@@ -243,6 +266,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
                 }
             }
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
+            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             _ => Err(Error::UnimplementedSvc { number }),
@@ -306,6 +330,10 @@ mod tests {
         }
 
         fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
     }

@@ -240,15 +240,14 @@ mod tests {
                 (offset, mapping.size, mapping.access, mapping.state.0)
             })
             .collect();
-        // Memory states from the Switchbrew SVC page: Code, and [4.0.0+]
-        // CodeData.
+        // Memory states: Code, and CodeData (see MemoryState).
         assert_eq!(
             segments,
             [
-                (0, 0x2000, Access::UserReadExecute, 0x00dc_7e03),
-                (0x2000, 0x1000, Access::UserReadOnly, 0x00dc_7e03),
+                (0, 0x2000, Access::UserReadExecute, 0x04dc_7e03),
+                (0x2000, 0x1000, Access::UserReadOnly, 0x04dc_7e03),
                 // 0x1000 bytes of data and 0x1800 bytes of BSS.
-                (0x3000, 0x3000, Access::UserReadWrite, 0x03fe_bd04),
+                (0x3000, 0x3000, Access::UserReadWrite, 0x0ffe_bd04),
             ]
         );
         assert_eq!(image.mappings[0].bytes, bytes[..0x2000]);
@@ -323,8 +322,8 @@ mod tests {
                 )
             })
             .collect();
-        // Memory states from the Switchbrew SVC page: Stack, Normal (the
-        // heap) and ThreadLocal.
+        // Memory states: Stack, Normal (the heap) and ThreadLocal (see
+        // MemoryState).
         assert_eq!(
             rest,
             [
@@ -332,21 +331,21 @@ mod tests {
                     STACK_REGION.start,
                     STACK_SIZE,
                     Access::UserReadWrite,
-                    0x005c_3c0b,
+                    0x045c_3c0b,
                     0
                 ),
                 (
                     HEAP_REGION.start,
                     HEAP_SIZE,
                     Access::UserReadWrite,
-                    0x037e_bd05,
+                    0x077e_bd05,
                     0
                 ),
                 (
                     KERNEL_MAP_REGION.start,
                     0x1000,
                     Access::UserReadWrite,
-                    0x0040_200c,
+                    0x0440_200c,
                     0
                 ),
             ]

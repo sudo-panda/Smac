@@ -179,6 +179,47 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSetMemoryAttribute (0x03): X0 is the address, X1 the size, W2 the
+// mask and W3 the value. PermissionLocked is 0x10, Uncached 0x8.
+guest_program!(
+    lock_permission,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x10",
+    "    mov  x3, #0x10",
+    "    svc  #0x03",
+    "    mov  x20, x0             // the Result",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    mov  x21, x0             // svcSetMemoryPermission now fails",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w22, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x10",
+    "    mov  x3, #0",
+    "    svc  #0x03",
+    "    mov  x23, x0             // PermissionLocked cannot be cleared",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    make_uncached,
+    "    movz x0, #0x800, lsl #16",
+    "    movk x0, #0x3000         // NRO_DATA_VA",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0x8",
+    "    svc  #0x03",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -432,6 +473,24 @@ mod needs_vm {
         // InvalidCurrentMemory, InvalidNewMemoryPermission,
         // InvalidAddress and InvalidSize, from the Switchbrew SVC page.
         assert_eq!(registers.x[19..23], [0xd401, 0xd801, 0xcc01, 0xca01]);
+    }
+
+    #[test]
+    fn set_memory_attribute_locks_the_permission() {
+        let run = run_nro(&nro(super::lock_permission())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, InvalidCurrentMemory, the PermissionLocked
+        // attribute, then InvalidCombination.
+        assert_eq!(registers.x[20..24], [0, 0xd401, 0x10, 0xe801]);
+    }
+
+    #[test]
+    fn set_memory_attribute_with_uncached_is_unsupported() {
+        let run = run_nro(&nro(super::make_uncached())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: svcSetMemoryAttribute with Uncached in the mask 0x8"
+        );
     }
 
     #[test]
