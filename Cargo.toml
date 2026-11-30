@@ -8,3 +8,6 @@ publish = false
 [workspace]
 
 [workspace.dependencies]
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
