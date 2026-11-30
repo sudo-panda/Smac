@@ -285,6 +285,12 @@ impl PageTables {
         self.tables.len() as u64 * GRANULE
     }
 
+    /// The entries of the tables. A new table comes after the table that
+    /// points to it.
+    pub fn entries(&self) -> &[u64] {
+        self.tables.as_flattened()
+    }
+
     /// The tables, in little-endian byte order.
     pub fn bytes(&self) -> Vec<u8> {
         self.tables
@@ -367,6 +373,30 @@ impl PageTables {
             let table = self.level_3_table(page);
             let entry = &mut self.tables[table][index(page, 3)];
             *entry = (*entry & !ACCESS_BITS) | access.bits();
+        }
+        Ok(())
+    }
+
+    /// Removes the mapped pages in `size` bytes at `va`. Each page must be
+    /// mapped. The tables stay.
+    pub fn unmap(&mut self, va: u64, size: u64) -> Result<(), MapError> {
+        let aligned = va.is_multiple_of(GRANULE) && size.is_multiple_of(GRANULE) && size != 0;
+        if !aligned {
+            return Err(MapError::Unaligned { va, ipa: 0, size });
+        }
+        let end = va.checked_add(size).filter(|&end| end <= 1 << VA_BITS);
+        let Some(end) = end else {
+            return Err(MapError::OutOfRange { va, ipa: 0, size });
+        };
+        // Check first, so that a failed unmap changes nothing.
+        for page in (va..end).step_by(GRANULE as usize) {
+            if !self.page_entry(page).is_some_and(|entry| entry != 0) {
+                return Err(MapError::NotMapped { va: page });
+            }
+        }
+        for page in (va..end).step_by(GRANULE as usize) {
+            let table = self.level_3_table(page);
+            self.tables[table][index(page, 3)] = 0;
         }
         Ok(())
     }
@@ -739,6 +769,27 @@ mod tests {
         tables.protect(0x10_0000, 0x1000, Access::ReadOnly).unwrap();
         assert_eq!(access(&tables), Access::ReadOnly);
         assert!(!access(&tables).user_can_read());
+    }
+
+    #[test]
+    fn unmap_removes_the_pages_and_a_new_map_can_use_them() {
+        let mut tables = PageTables::new(0x4000_0000).unwrap();
+        tables
+            .map(0x10_0000, 0x50_0000, 0x2000, Access::UserReadWrite)
+            .unwrap();
+        tables.unmap(0x10_1000, 0x1000).unwrap();
+        assert!(tables.translate(0x10_0000).is_some());
+        assert!(tables.translate(0x10_1000).is_none());
+        assert_eq!(
+            tables.unmap(0x10_0000, 0x2000),
+            Err(MapError::NotMapped { va: 0x10_1000 })
+        );
+        // The failed unmap changed nothing.
+        assert!(tables.translate(0x10_0000).is_some());
+        tables
+            .map(0x10_1000, 0x60_0000, 0x1000, Access::UserReadOnly)
+            .unwrap();
+        assert_eq!(tables.translate(0x10_1000).unwrap().ipa, 0x60_0000);
     }
 
     #[test]

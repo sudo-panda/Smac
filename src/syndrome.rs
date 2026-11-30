@@ -14,6 +14,8 @@ use std::fmt;
 
 /// Exception class of an SVC instruction in AArch64 state.
 pub const EC_SVC64: u8 = 0x15;
+/// A trapped MSR, MRS or System instruction, in AArch64 state.
+pub const EC_SYSTEM_REGISTER: u8 = 0x18;
 /// Exception class of an HVC instruction in AArch64 state.
 pub const EC_HVC64: u8 = 0x16;
 /// Exception class of an instruction abort from a lower exception level.
@@ -72,6 +74,30 @@ impl Syndrome {
     /// `None` if the exception class is not [`EC_HVC64`].
     pub fn hvc_immediate(self) -> Option<u16> {
         (self.exception_class() == EC_HVC64).then_some((self.0 & 0xffff) as u16)
+    }
+
+    /// The access of a trapped MSR or MRS (EC 0x18), or `None` for another
+    /// exception class. The ISS fields: bit 0 the direction (1 for a read),
+    /// bits [4:1] CRm, [9:5] Rt, [13:10] CRn, [16:14] Op1, [19:17] Op2 and
+    /// [21:20] Op0. Source: the Arm Architecture Reference Manual for
+    /// A-profile (DDI 0487 M.d), the ESR_EL1 ISS encoding for an exception
+    /// from MSR, MRS, or System instruction execution in AArch64 state.
+    pub fn system_register_access(self) -> Option<SystemRegisterAccess> {
+        if self.exception_class() != EC_SYSTEM_REGISTER {
+            return None;
+        }
+        let field = |shift: u32, bits: u32| ((self.0 >> shift) & ((1 << bits) - 1)) as u8;
+        Some(SystemRegisterAccess {
+            register: SystemRegister {
+                op0: field(20, 2),
+                op1: field(14, 3),
+                crn: field(10, 4),
+                crm: field(1, 4),
+                op2: field(17, 3),
+            },
+            rt: field(5, 5),
+            read: field(0, 1) == 1,
+        })
     }
 
     /// The 16-bit immediate of an SVC instruction (ISS bits [15:0]), or
@@ -136,9 +162,77 @@ impl Syndrome {
     }
 }
 
+/// A system register: its Op0, Op1, CRn, CRm and Op2 encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemRegister {
+    pub op0: u8,
+    pub op1: u8,
+    pub crn: u8,
+    pub crm: u8,
+    pub op2: u8,
+}
+
+impl SystemRegister {
+    pub const CNTFRQ_EL0: SystemRegister = SystemRegister::new(3, 3, 14, 0, 0);
+    pub const CNTPCT_EL0: SystemRegister = SystemRegister::new(3, 3, 14, 0, 1);
+    pub const CNTVCT_EL0: SystemRegister = SystemRegister::new(3, 3, 14, 0, 2);
+
+    const fn new(op0: u8, op1: u8, crn: u8, crm: u8, op2: u8) -> SystemRegister {
+        SystemRegister {
+            op0,
+            op1,
+            crn,
+            crm,
+            op2,
+        }
+    }
+}
+
+/// The generic name, for example S3_3_C14_C0_1 for CNTPCT_EL0.
+impl fmt::Display for SystemRegister {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SystemRegister {
+            op0,
+            op1,
+            crn,
+            crm,
+            op2,
+        } = self;
+        write!(f, "S{op0}_{op1}_C{crn}_C{crm}_{op2}")
+    }
+}
+
+/// A trapped MSR or MRS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemRegisterAccess {
+    pub register: SystemRegister,
+    /// The general register Rt. 31 is XZR.
+    pub rt: u8,
+    /// True for MRS, a read. False for MSR.
+    pub read: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ESR_EL1 values of EL0 reads that the guest trapped: mrs x19,
+    /// cntpct_el0 and mrs x19, cntvct_el0 (the words from clang -c and
+    /// otool -t encode the same fields).
+    #[test]
+    fn decodes_a_trapped_mrs() {
+        let access = Syndrome(0x6232_fa61).system_register_access().unwrap();
+        assert_eq!(access.register, SystemRegister::CNTPCT_EL0);
+        assert_eq!((access.rt, access.read), (19, true));
+        assert_eq!(access.register.to_string(), "S3_3_C14_C0_1");
+        let access = Syndrome(0x6234_fa61).system_register_access().unwrap();
+        assert_eq!(access.register, SystemRegister::CNTVCT_EL0);
+        // An MSR: the direction bit is 0.
+        let access = Syndrome(0x6234_fa60).system_register_access().unwrap();
+        assert!(!access.read);
+        // Another exception class.
+        assert_eq!(Syndrome(0x5600_0000).system_register_access(), None);
+    }
 
     #[test]
     fn decodes_hvc_class_and_immediate() {

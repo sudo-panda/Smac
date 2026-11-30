@@ -16,6 +16,8 @@ pub struct Reg(sys::hv_reg_t);
 
 impl Reg {
     pub const PC: Reg = Reg(sys::HV_REG_PC);
+    pub const FPCR: Reg = Reg(sys::HV_REG_FPCR);
+    pub const FPSR: Reg = Reg(sys::HV_REG_FPSR);
     pub const CPSR: Reg = Reg(sys::HV_REG_CPSR);
 
     /// The general-purpose register X`n`, for `n` from 0 to 30.
@@ -33,6 +35,8 @@ impl fmt::Debug for Reg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             sys::HV_REG_PC => write!(f, "PC"),
+            sys::HV_REG_FPCR => write!(f, "FPCR"),
+            sys::HV_REG_FPSR => write!(f, "FPSR"),
             sys::HV_REG_CPSR => write!(f, "CPSR"),
             n => write!(f, "X{n}"),
         }
@@ -56,6 +60,7 @@ impl SysReg {
     pub const FAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_FAR_EL1);
     pub const MAIR_EL1: SysReg = SysReg(sys::HV_SYS_REG_MAIR_EL1);
     pub const VBAR_EL1: SysReg = SysReg(sys::HV_SYS_REG_VBAR_EL1);
+    pub const TPIDR_EL0: SysReg = SysReg(sys::HV_SYS_REG_TPIDR_EL0);
     pub const TPIDRRO_EL0: SysReg = SysReg(sys::HV_SYS_REG_TPIDRRO_EL0);
 }
 
@@ -73,6 +78,7 @@ impl fmt::Debug for SysReg {
             sys::HV_SYS_REG_FAR_EL1 => "FAR_EL1",
             sys::HV_SYS_REG_MAIR_EL1 => "MAIR_EL1",
             sys::HV_SYS_REG_VBAR_EL1 => "VBAR_EL1",
+            sys::HV_SYS_REG_TPIDR_EL0 => "TPIDR_EL0",
             sys::HV_SYS_REG_TPIDRRO_EL0 => "TPIDRRO_EL0",
             other => return write!(f, "SysReg({other:#06x})"),
         };
@@ -203,6 +209,35 @@ impl<'vm> Vcpu<'vm> {
         check("hv_vcpu_set_reg", code)
     }
 
+    /// The SIMD and FP register Q`n`, for `n` from 0 to 31, as a
+    /// little-endian 128-bit value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is more than 31.
+    pub fn simd_fp_reg(&self, n: u8) -> Result<u128, Error> {
+        assert!(n <= 31, "the SIMD and FP registers are Q0 to Q31");
+        let mut value = sys::hv_simd_fp_uchar16_t::default();
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send,
+        // and `value` is a 16-byte aligned buffer of 16 bytes.
+        let code = unsafe { sys::hv_vcpu_get_simd_fp_reg(self.id, n.into(), &mut value) };
+        check("hv_vcpu_get_simd_fp_reg", code)?;
+        Ok(u128::from_le_bytes(value.0))
+    }
+
+    /// Sets the SIMD and FP register Q`n`, for `n` from 0 to 31.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is more than 31.
+    pub fn set_simd_fp_reg(&mut self, n: u8, value: u128) -> Result<(), Error> {
+        assert!(n <= 31, "the SIMD and FP registers are Q0 to Q31");
+        let bytes = sys::hv_simd_fp_uchar16_t(value.to_le_bytes());
+        // SAFETY: the vCPU belongs to this thread, because Vcpu is not Send.
+        let code = unsafe { set_simd_fp_reg(self.id, n.into(), &bytes) };
+        check("hv_vcpu_set_simd_fp_reg", code)
+    }
+
     /// Reads a system register.
     pub fn sys_reg(&self, reg: SysReg) -> Result<u64, Error> {
         let mut value = 0;
@@ -242,6 +277,39 @@ impl Drop for Vcpu<'_> {
             eprintln!("smac: {error}");
         }
     }
+}
+
+/// Calls `hv_vcpu_set_simd_fp_reg(vcpu, reg, *value)`. The value argument
+/// is a vector, which the AArch64 procedure call standard passes in V0, and
+/// Rust cannot pass a vector to a foreign function, so this loads Q0 and
+/// calls the function in inline assembly.
+///
+/// # Safety
+///
+/// `vcpu` must be a vCPU of this thread.
+unsafe fn set_simd_fp_reg(
+    vcpu: sys::hv_vcpu_t,
+    reg: sys::hv_simd_fp_reg_t,
+    value: &sys::hv_simd_fp_uchar16_t,
+) -> sys::hv_return_t {
+    let code: u64;
+    // SAFETY: the call follows the C calling convention: X0 is the vCPU,
+    // W1 the register and V0 the value; clobber_abi("C") gives the
+    // compiler the registers that the call can change, X30 with them; SP
+    // stays 16-byte aligned, because the assembly does not change it. The
+    // caller guarantees that the vCPU belongs to this thread.
+    unsafe {
+        std::arch::asm!(
+            "ldr q0, [{value}]",
+            "bl {function}",
+            value = in(reg) value,
+            function = sym sys::hv_vcpu_set_simd_fp_reg_symbol,
+            inout("x0") vcpu => code,
+            in("x1") u64::from(reg),
+            clobber_abi("C"),
+        );
+    }
+    code as sys::hv_return_t
 }
 
 #[cfg(test)]

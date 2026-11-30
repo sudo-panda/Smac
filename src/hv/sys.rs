@@ -50,7 +50,18 @@ pub type hv_reg_t = u32;
 
 pub const HV_REG_X0: hv_reg_t = 0;
 pub const HV_REG_PC: hv_reg_t = 31;
+pub const HV_REG_FPCR: hv_reg_t = 32;
+pub const HV_REG_FPSR: hv_reg_t = 33;
 pub const HV_REG_CPSR: hv_reg_t = 34;
+
+/// `hv_simd_fp_reg_t`: Q0 to Q31 are 0 to 31.
+pub type hv_simd_fp_reg_t = u32;
+
+/// `hv_simd_fp_uchar16_t`: 16 bytes, 16-byte aligned (an
+/// `ext_vector_type(16)` of `uint8_t`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+pub struct hv_simd_fp_uchar16_t(pub [u8; 16]);
 
 /// `hv_sys_reg_t`. Each value is the MRS and MSR encoding of the register.
 pub type hv_sys_reg_t = u16;
@@ -66,6 +77,7 @@ pub const HV_SYS_REG_ESR_EL1: hv_sys_reg_t = 0xc290;
 pub const HV_SYS_REG_FAR_EL1: hv_sys_reg_t = 0xc300;
 pub const HV_SYS_REG_MAIR_EL1: hv_sys_reg_t = 0xc510;
 pub const HV_SYS_REG_VBAR_EL1: hv_sys_reg_t = 0xc600;
+pub const HV_SYS_REG_TPIDR_EL0: hv_sys_reg_t = 0xde82;
 pub const HV_SYS_REG_TPIDRRO_EL0: hv_sys_reg_t = 0xde83;
 
 /// `hv_exit_reason_t`.
@@ -98,6 +110,8 @@ const _: () = assert!(size_of::<hv_vcpu_exit_t>() == 32);
 const _: () = assert!(align_of::<hv_vcpu_exit_t>() == 8);
 const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_t, exception) == 8);
 const _: () = assert!(size_of::<hv_vcpu_exit_exception_t>() == 24);
+const _: () = assert!(size_of::<hv_simd_fp_uchar16_t>() == 16);
+const _: () = assert!(align_of::<hv_simd_fp_uchar16_t>() == 16);
 const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_exception_t, physical_address) == 16);
 
 pub const HV_SUCCESS: hv_return_t = 0;
@@ -138,6 +152,18 @@ unsafe extern "C" {
     pub fn hv_vcpus_exit(vcpus: *mut hv_vcpu_t, vcpu_count: u32) -> hv_return_t;
     pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: *mut u64) -> hv_return_t;
     pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: hv_reg_t, value: u64) -> hv_return_t;
+    pub fn hv_vcpu_get_simd_fp_reg(
+        vcpu: hv_vcpu_t,
+        reg: hv_simd_fp_reg_t,
+        value: *mut hv_simd_fp_uchar16_t,
+    ) -> hv_return_t;
+    /// `hv_vcpu_set_simd_fp_reg(hv_vcpu_t vcpu, hv_simd_fp_reg_t reg,
+    /// hv_simd_fp_uchar16_t value)`. Its value argument is a vector in V0,
+    /// which Rust cannot pass to a foreign function, so Smac calls it from
+    /// inline assembly (`set_simd_fp_reg` in vcpu.rs). The declaration
+    /// gives only the symbol.
+    #[link_name = "hv_vcpu_set_simd_fp_reg"]
+    pub fn hv_vcpu_set_simd_fp_reg_symbol();
     pub fn hv_vcpu_get_sys_reg(vcpu: hv_vcpu_t, reg: hv_sys_reg_t, value: *mut u64) -> hv_return_t;
     pub fn hv_vcpu_set_sys_reg(vcpu: hv_vcpu_t, reg: hv_sys_reg_t, value: u64) -> hv_return_t;
 }

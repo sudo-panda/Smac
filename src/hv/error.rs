@@ -60,6 +60,12 @@ pub enum Error {
     Unimplemented(String),
     /// A service does not implement this command.
     UnimplementedCommand { service: &'static str, command: u32 },
+    /// The run took longer than its time limit.
+    TimeLimit(std::time::Duration),
+    /// A host thread of the run panicked, with this message. The run ends.
+    Panicked(String),
+    /// The host could not start the thread of a core, for this reason.
+    HostThread { core: usize, reason: String },
     /// The stage 1 page tables cannot map process memory.
     Map(MapError),
     /// The program returned to the loader with a Result code that is not
@@ -187,6 +193,16 @@ impl fmt::Display for Error {
             Error::Unimplemented(what) => write!(f, "unimplemented {what}"),
             Error::UnimplementedCommand { service, command } => {
                 write!(f, "unimplemented {service} command {command}")
+            }
+            Error::TimeLimit(limit) => write!(f, "the run took longer than {limit:?}"),
+            Error::Panicked(message) => {
+                write!(f, "a host thread of the run panicked: {message}")
+            }
+            Error::HostThread { core, reason } => {
+                write!(
+                    f,
+                    "the host could not start the thread of core {core}: {reason}"
+                )
             }
             Error::Map(error) => write!(f, "cannot map process memory: {error}"),
             // Module bits [8:0] and description bits [21:9]: R_MODULE and

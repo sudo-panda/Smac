@@ -14,12 +14,13 @@
 use std::collections::BTreeMap;
 
 use crate::loader::MAIN_THREAD_HANDLE;
+use crate::scheduler::ThreadId;
 use crate::service::Session;
 
 /// A kernel object.
 pub enum Object {
-    /// The main thread.
-    Thread,
+    /// A thread.
+    Thread(ThreadId),
     /// The client end of a session. `None` after the server closed the
     /// session.
     Session(Option<Box<dyn Session>>),
@@ -36,12 +37,12 @@ pub struct HandleTable {
 }
 
 impl HandleTable {
-    /// A table with the main thread.
-    pub fn new() -> HandleTable {
+    /// A table with the main thread, `main_thread`.
+    pub fn new(main_thread: ThreadId) -> HandleTable {
         let first = MAIN_THREAD_HANDLE as u32;
         HandleTable {
             next: first + 1,
-            objects: BTreeMap::from([(first, Object::Thread)]),
+            objects: BTreeMap::from([(first, Object::Thread(main_thread))]),
         }
     }
 
@@ -60,15 +61,18 @@ impl HandleTable {
         self.objects.get_mut(&handle)
     }
 
-    /// Removes `handle`. False if the table does not have it.
-    pub fn close(&mut self, handle: u32) -> bool {
-        self.objects.remove(&handle).is_some()
+    /// The thread of `handle`, if `handle` names a thread.
+    pub fn thread(&self, handle: u32) -> Option<ThreadId> {
+        match self.objects.get(&handle) {
+            Some(&Object::Thread(id)) => Some(id),
+            _ => None,
+        }
     }
-}
 
-impl Default for HandleTable {
-    fn default() -> HandleTable {
-        HandleTable::new()
+    /// Removes `handle`, and gives its object. `None` if the table does not
+    /// have it.
+    pub fn close(&mut self, handle: u32) -> Option<Object> {
+        self.objects.remove(&handle)
     }
 }
 
@@ -79,14 +83,20 @@ mod tests {
 
     #[test]
     fn the_main_thread_has_the_first_handle() {
-        let mut table = HandleTable::new();
-        assert!(matches!(table.get_mut(1), Some(Object::Thread)));
+        let mut table = HandleTable::new(ThreadId(1));
+        assert!(matches!(
+            table.get_mut(1),
+            Some(Object::Thread(ThreadId(1)))
+        ));
         assert!(table.get_mut(0).is_none());
+        assert_eq!(table.thread(1), Some(ThreadId(1)));
+        let session = table.add(Object::Session(None)).unwrap();
+        assert_eq!(table.thread(session), None);
     }
 
     #[test]
     fn new_objects_get_the_next_handles() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         let first = table.add(Object::Session(Some(Box::new(Sm::default()))));
         let second = table.add(Object::Session(None));
         assert_eq!((first, second), (Some(2), Some(3)));
@@ -95,10 +105,10 @@ mod tests {
 
     #[test]
     fn close_removes_a_handle_once() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         let handle = table.add(Object::Session(None)).unwrap();
-        assert!(table.close(handle));
-        assert!(!table.close(handle));
+        assert!(table.close(handle).is_some());
+        assert!(table.close(handle).is_none());
         assert!(table.get_mut(handle).is_none());
         // A closed handle is not given again.
         assert_eq!(table.add(Object::Session(None)), Some(handle + 1));
@@ -106,13 +116,13 @@ mod tests {
 
     #[test]
     fn a_full_table_gives_no_handle_until_a_close() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         // The main thread is the first of the 1024 objects.
         for _ in 1..1024 {
             table.add(Object::Session(None)).unwrap();
         }
         assert_eq!(table.add(Object::Session(None)), None);
-        assert!(table.close(2));
+        assert!(table.close(2).is_some());
         assert_eq!(table.add(Object::Session(None)), Some(1025));
     }
 }

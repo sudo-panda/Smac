@@ -10,10 +10,11 @@
 //! all ones, and X30 is the address that the program returns to when it
 //! ends.
 
-use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, STACK_REGION};
+use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, Region, STACK_REGION};
 use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
 use crate::nro::Nro;
+use crate::version::HORIZON_VERSION;
 
 /// Memory that the loader maps: `size` bytes at `va`. The first bytes are
 /// `bytes`, and the rest are zero.
@@ -52,12 +53,28 @@ pub const STACK_SIZE: u64 = 1 << 20;
 /// the heap region.
 pub const HEAP_SIZE: u64 = 256 << 20;
 
-/// The thread-local storage of the main thread, at the start of the kernel
-/// map region. TPIDRRO_EL0 points to it.
-pub const MAIN_THREAD_TLS: u64 = KERNEL_MAP_REGION.start;
+/// The size of a thread-local region (Switchbrew Thread_Local_Region page).
+pub const TLS_SIZE: u64 = 0x200;
 
-/// The handle that the loader gives for the main thread. The kernel has no
-/// handle table yet, and no SVC takes this handle.
+/// The thread-local regions of the process, at the start of the kernel map
+/// region: 256 regions of `TLS_SIZE` bytes. The first one is reserved for
+/// user-mode exception handling (Switchbrew Thread_Local_Region page), so
+/// 255 threads can have one.
+pub const THREAD_LOCAL_AREA: Region = Region {
+    start: KERNEL_MAP_REGION.start,
+    size: 256 * TLS_SIZE,
+};
+
+/// The thread-local region of the main thread: the first one after the
+/// reserved one. TPIDRRO_EL0 points to it.
+pub const MAIN_THREAD_TLS: u64 = THREAD_LOCAL_AREA.start + TLS_SIZE;
+
+/// The priority of the main thread: 0x2c, the priority of the main thread
+/// of the Hydra homebrew loader (homebrew_loader.cpp, HomebrewThread).
+pub const MAIN_THREAD_PRIORITY: u8 = 0x2c;
+
+/// The handle that the loader gives for the main thread: the first handle
+/// of the kernel handle table.
 pub const MAIN_THREAD_HANDLE: u64 = 1;
 
 // Loader config keys and flags, from the Switchbrew Homebrew_ABI page.
@@ -65,6 +82,7 @@ const KEY_END_OF_LIST: u32 = 0;
 const KEY_MAIN_THREAD_HANDLE: u32 = 1;
 const KEY_OVERRIDE_HEAP: u32 = 3;
 const KEY_APPLET_TYPE: u32 = 7;
+const KEY_HOS_VERSION: u32 = 16;
 const FLAG_IS_MANDATORY: u32 = 1 << 0;
 const APPLET_TYPE_APPLICATION: u64 = 0;
 
@@ -137,7 +155,11 @@ pub fn nro_image(nro: &Nro) -> Image {
     for (va, size, state) in [
         (STACK_REGION.start, STACK_SIZE, MemoryState::STACK),
         (HEAP_REGION.start, HEAP_SIZE, MemoryState::NORMAL),
-        (MAIN_THREAD_TLS, GRANULE, MemoryState::THREAD_LOCAL),
+        (
+            THREAD_LOCAL_AREA.start,
+            THREAD_LOCAL_AREA.size,
+            MemoryState::THREAD_LOCAL,
+        ),
     ] {
         mappings.push(Mapping {
             va,
@@ -169,6 +191,13 @@ fn loader_page_bytes(base: u64) -> Vec<u8> {
             KEY_OVERRIDE_HEAP,
             FLAG_IS_MANDATORY,
             [HEAP_REGION.start, HEAP_SIZE],
+        ),
+        // The Horizon version, in the libnx MAKEHOSVERSION form. Value[1] is
+        // 0: the implementation is not Atmosphere.
+        (
+            KEY_HOS_VERSION,
+            0,
+            [HORIZON_VERSION.libnx_value().into(), 0],
         ),
         (
             KEY_END_OF_LIST,
@@ -283,6 +312,8 @@ mod tests {
                 (7, 0, [0, 0]),
                 // OverrideHeap.
                 (3, is_mandatory, [HEAP_REGION.start, HEAP_SIZE]),
+                // HosVersion: 20.0.0.
+                (16, 0, [0x14_0000, 0]),
                 // EndOfList: the loader information text.
                 (0, 0, [info, 4]),
             ]
@@ -302,7 +333,7 @@ mod tests {
                 x1: u64::MAX,
                 x30: page,
                 sp: STACK_REGION.start + STACK_SIZE,
-                tpidrro_el0: KERNEL_MAP_REGION.start,
+                tpidrro_el0: KERNEL_MAP_REGION.start + 0x200,
             }
         );
     }
@@ -343,7 +374,7 @@ mod tests {
                 ),
                 (
                     KERNEL_MAP_REGION.start,
-                    0x1000,
+                    0x2_0000,
                     Access::UserReadWrite,
                     0x0440_200c,
                     0

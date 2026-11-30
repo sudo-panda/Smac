@@ -8,9 +8,13 @@
 //! The SVC numbers and calling conventions come from the libnx source:
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
+use std::io::Read;
+use std::time::{Duration, Instant};
 
+use crate::clock::{COUNTER_FREQUENCY, Clock};
+use crate::context::ThreadContext;
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::{
@@ -18,11 +22,15 @@ use crate::ipc::{
     parse_request, reply_message,
 };
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
-use crate::loader::SVC_RETURN_TO_LOADER;
+use crate::loader::{
+    MAIN_THREAD_PRIORITY, MAIN_THREAD_TLS, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+};
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
+use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Context, Registry, Service, Session};
 use crate::sm::Sm;
+use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
@@ -34,6 +42,12 @@ pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 /// svcSetMemoryAttribute (`svc 0x3` in libnx svc.s). X0 is the address,
 /// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
 pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
+
+/// svcMapMemory and svcUnmapMemory (`svc 0x4` and `svc 0x5` in libnx
+/// svc.s). X0 is the destination, X1 the source and X2 the size. W0
+/// returns a Result code.
+pub const SVC_MAP_MEMORY: u16 = 0x04;
+pub const SVC_UNMAP_MEMORY: u16 = 0x05;
 
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
@@ -54,9 +68,47 @@ pub const SVC_GET_INFO: u16 = 0x29;
 /// nx/include/switch/kernel/svc.h.
 pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
 
+/// The svcGetInfo info type RandomEntropy (Switchbrew SVC page).
+const INFO_TYPE_RANDOM_ENTROPY: u32 = 11;
+
 /// InvalidCombination (module 1, description 116): Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 const RESULT_INVALID_COMBINATION: u32 = 0xe801;
+
+/// svcCreateThread (`svc 0x8` in libnx svc.s). X1 is the entry, X2 the
+/// argument, X3 the stack top, W4 the priority and W5 the processor ID
+/// (Switchbrew SVC page). W0 returns a Result code, and W1 the handle.
+pub const SVC_CREATE_THREAD: u16 = 0x08;
+
+/// svcStartThread (`svc 0x9` in libnx svc.s). W0 is the thread handle. W0
+/// returns a Result code.
+pub const SVC_START_THREAD: u16 = 0x09;
+
+/// svcExitThread (`svc 0xa` in libnx svc.s). No arguments, and no return.
+pub const SVC_EXIT_THREAD: u16 = 0x0a;
+
+/// The pseudo-handle for the current thread: CUR_THREAD_HANDLE in libnx
+/// nx/include/switch/kernel/svc.h.
+pub const CURRENT_THREAD_HANDLE: u32 = 0xffff_8000;
+
+/// The processor ID of svcCreateThread for the default core of the process
+/// (Switchbrew SVC page, CreateThread).
+const DEFAULT_PROCESSOR: i32 = -2;
+
+/// svcWaitSynchronization (`svc 0x18` in libnx svc.s). X1 is the address
+/// of the handles, W2 their number and X3 the timeout in nanoseconds
+/// (Switchbrew SVC page). W0 returns a Result code, and W1 the index of the
+/// handle whose object signaled.
+pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
+
+/// The most handles that svcWaitSynchronization takes (Switchbrew SVC page:
+/// "Works with HandlesNum <= 0x40").
+const WAIT_HANDLE_LIMIT: u32 = 0x40;
+
+/// svcSleepThread (`svc 0xb` in libnx svc.s). X0 is the time in
+/// nanoseconds, or a yield type: 0, -1 or -2 (Switchbrew SVC page). It
+/// has no output.
+pub const SVC_SLEEP_THREAD: u16 = 0x0b;
 
 /// svcCloseHandle (`svc 0x16` in libnx svc.s). W0 is the handle. W0
 /// returns a Result code.
@@ -78,6 +130,20 @@ pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
 pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
 pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
 pub const RESULT_PORT_REMOTE_CLOSED: u32 = 123 << 9 | 1;
+
+/// Kernel Result codes (module 1) from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: ThreadTerminating (59, the
+/// 0x7601 "Thread termination requested" of the Switchbrew SVC page),
+/// InvalidPriority (112), InvalidCpuCore (113), UserCopyFailed (115),
+/// TimedOut (117) and InvalidState (125). The Switchbrew SVC page gives
+/// 0xe601 and 0xea01 for svcWaitSynchronization: an invalid address and a
+/// timeout.
+pub const RESULT_THREAD_TERMINATING: u32 = 59 << 9 | 1;
+pub const RESULT_INVALID_PRIORITY: u32 = 112 << 9 | 1;
+pub const RESULT_INVALID_CPU_CORE: u32 = 113 << 9 | 1;
+pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
+pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
+pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
@@ -139,6 +205,13 @@ pub trait UserMemory {
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
+
+    /// svcMapMemory of `size` bytes from `src` to `dst`: changes the memory
+    /// map and the page tables, and gives the Result code.
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
+
+    /// svcUnmapMemory of `size` bytes mapped from `src` to `dst`.
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -160,6 +233,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         (**self).set_attribute(va, size, mask, value)
+    }
+
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        (**self).map_memory(dst, src, size)
+    }
+
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        (**self).unmap_memory(dst, src, size)
     }
 }
 
@@ -204,8 +285,15 @@ fn svc_name(number: u16) -> Option<&'static str> {
     Some(match number {
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_MAP_MEMORY => "MapMemory",
+        SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
+        SVC_CREATE_THREAD => "CreateThread",
+        SVC_START_THREAD => "StartThread",
+        SVC_EXIT_THREAD => "ExitThread",
+        SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
+        SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
         SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
@@ -232,35 +320,120 @@ fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
     }
 }
 
+/// EL1h with D, A, I and F masked: the state of a vCPU at the EL1 code that
+/// enters a thread.
+const CPSR_EL1H: u64 = 0x3c5;
+
+/// The main thread, which the loader starts.
+pub const MAIN_THREAD: ThreadId = ThreadId(1);
+
+/// The core of the main thread.
+const MAIN_THREAD_CORE: usize = 0;
+
+/// The default core of the process: the core of the main thread.
+const DEFAULT_CORE: usize = MAIN_THREAD_CORE;
+
+/// The kernel data of a thread.
+struct Thread {
+    /// The context of the thread while no core runs it.
+    context: Option<ThreadContext>,
+    /// When a waiting thread wakes, if no object signals first.
+    deadline: Option<Instant>,
+    /// The threads that a thread in svcWaitSynchronization waits for, in
+    /// the order of its handles.
+    waits_for: Option<Vec<ThreadId>>,
+    /// When the thread began its wait, as an order among the waits.
+    wait_order: u64,
+    /// The address of the thread-local region.
+    tls: u64,
+    /// The number of handles that name the thread. The kernel frees a
+    /// thread without handles that exited or never started.
+    handles: u32,
+}
+
+/// What a core does after an SVC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The thread continues.
+    Continue,
+    /// The thread stopped running (it waits, yields or exited), and the
+    /// kernel saved its context: the core runs another thread.
+    Switch,
+    /// The process ended.
+    Stop,
+}
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
+    scheduler: Scheduler,
+    threads: BTreeMap<ThreadId, Thread>,
+    /// The ID of the next thread.
+    next_thread: u64,
+    /// The order of the next wait.
+    next_wait: u64,
+    /// How the run ended: set once, by the first core that ends it.
+    outcome: Option<Result<(), Error>>,
+    /// The context of the thread that ended the process.
+    exit_context: Option<ThreadContext>,
+    /// The cores that must stop their running thread for a thread of a
+    /// higher priority.
+    preempt: Vec<usize>,
+    /// True after a change that a waiting core or the timer must see: a
+    /// thread became runnable, or a thread got a deadline.
+    wakeup: bool,
     handles: HandleTable,
     registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
     trace: Trace,
-    trace_sink: Box<dyn FnMut(&str)>,
+    trace_sink: Box<dyn FnMut(&str) + Send>,
+    clock: Clock,
+    /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
+    /// the first request.
+    entropy: Option<[u64; 4]>,
 }
 
 impl<M: UserMemory> Kernel<M> {
     pub fn new(memory: M) -> Kernel<M> {
+        let mut scheduler = Scheduler::default();
+        scheduler.add(MAIN_THREAD, MAIN_THREAD_PRIORITY, MAIN_THREAD_CORE);
+        scheduler.make_runnable(MAIN_THREAD);
+        scheduler.take_next(MAIN_THREAD_CORE);
+        let main_thread = Thread {
+            context: None,
+            deadline: None,
+            waits_for: None,
+            wait_order: 0,
+            tls: MAIN_THREAD_TLS,
+            handles: 1,
+        };
         Kernel {
             memory,
-            handles: HandleTable::new(),
+            scheduler,
+            threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
+            next_thread: MAIN_THREAD.0 + 1,
+            next_wait: 0,
+            outcome: None,
+            exit_context: None,
+            preempt: Vec::new(),
+            wakeup: false,
+            handles: HandleTable::new(MAIN_THREAD),
             registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
+            clock: Clock::new(),
+            entropy: None,
         }
     }
 
     /// Writes the trace lines that `trace` turns on to `sink` instead of
     /// standard error.
-    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + 'static) {
+    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + Send + 'static) {
         self.trace = trace;
         self.trace_sink = Box::new(sink);
     }
@@ -291,8 +464,8 @@ impl<M: UserMemory> Kernel<M> {
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
     }
 
-    /// True after the process ended: with svcExitProcess, or with a
-    /// return to the loader.
+    /// True after the process ended: with svcExitProcess, with a return to
+    /// the loader, or when its last started thread exited.
     pub fn exited(&self) -> bool {
         self.exited
     }
@@ -320,6 +493,23 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    fn map_or_unmap_memory(&mut self, vcpu: &mut Vcpu<'_>, map: bool) -> Result<Control, Error> {
+        let dst = vcpu.reg(Reg::x(0))?;
+        let src = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?;
+        let result = if map {
+            self.memory.map_memory(dst, src, size)?
+        } else {
+            self.memory.unmap_memory(dst, src, size)?
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     fn query_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let info_address = vcpu.reg(Reg::x(0))?;
         let address = vcpu.reg(Reg::x(2))?;
@@ -334,6 +524,9 @@ impl<M: UserMemory> Kernel<M> {
         let info_type = vcpu.reg(Reg::x(1))? as u32;
         let handle = vcpu.reg(Reg::x(2))? as u32;
         let sub_type = vcpu.reg(Reg::x(3))?;
+        if info_type == INFO_TYPE_RANDOM_ENTROPY {
+            return self.random_entropy(vcpu, handle, sub_type);
+        }
         let Some(info) = process_info(info_type) else {
             return Err(Error::Unimplemented(format!(
                 "svcGetInfo info type {info_type}"
@@ -357,12 +550,419 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    /// A sleep makes the thread wait until its deadline. A yield puts the
+    /// thread behind the runnable threads of its priority on its core.
+    fn sleep_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let nanoseconds = vcpu.reg(Reg::x(0))? as i64;
+        let (state, deadline) = match nanoseconds {
+            1.. => {
+                let deadline = Instant::now() + Duration::from_nanos(nanoseconds as u64);
+                (State::Waiting, Some(deadline))
+            }
+            -2..=0 => (State::Runnable, None),
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "svcSleepThread with {nanoseconds} ns"
+                )));
+            }
+        };
+        let id = self.switch_out(vcpu, core, state)?;
+        self.begin_wait(id, None, deadline);
+        Ok(Next::Switch)
+    }
+
+    /// Creates a thread that is not started. The process allows every core
+    /// and priority: an NRO has no NPDM that limits them. The checks and
+    /// their order are those of Ryujinx (Syscall.cs, CreateThread): the
+    /// core, then the priority.
+    fn create_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let entry = vcpu.reg(Reg::x(1))?;
+        let argument = vcpu.reg(Reg::x(2))?;
+        let stack_top = vcpu.reg(Reg::x(3))?;
+        let priority = vcpu.reg(Reg::x(4))? as u32;
+        let core = match vcpu.reg(Reg::x(5))? as u32 as i32 {
+            DEFAULT_PROCESSOR => DEFAULT_CORE,
+            core => core as u32 as usize,
+        };
+        if core >= CORE_COUNT {
+            return reply(vcpu, RESULT_INVALID_CPU_CORE);
+        }
+        if priority > u32::from(LOWEST_PRIORITY) {
+            return reply(vcpu, RESULT_INVALID_PRIORITY);
+        }
+        let tls = self.free_tls()?;
+        let id = ThreadId(self.next_thread);
+        let Some(handle) = self.handles.add(Object::Thread(id)) else {
+            return reply(vcpu, RESULT_HANDLE_TABLE_FULL);
+        };
+        self.next_thread += 1;
+        // A new thread gets a zeroed thread-local region (Ryujinx
+        // KThread.Initialize).
+        self.memory.write(tls, &[0; TLS_SIZE as usize])?;
+        let thread = Thread {
+            context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
+            deadline: None,
+            waits_for: None,
+            wait_order: 0,
+            tls,
+            handles: 1,
+        };
+        self.threads.insert(id, thread);
+        self.scheduler.add(id, priority as u8, core);
+        vcpu.set_reg(Reg::x(1), handle.into())?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
+    /// A thread-local region that no thread has. The first region is
+    /// reserved.
+    fn free_tls(&self) -> Result<u64, Error> {
+        let count = THREAD_LOCAL_AREA.size / TLS_SIZE;
+        (1..count)
+            .map(|slot| THREAD_LOCAL_AREA.start + slot * TLS_SIZE)
+            .find(|&tls| self.threads.values().all(|thread| thread.tls != tls))
+            .ok_or_else(|| Error::Unsupported(format!("more than {} threads", count - 1)))
+    }
+
+    /// Makes a created thread runnable. As in Ryujinx (KThread.Start), an
+    /// exited thread gives ThreadTerminating, and a thread that runs or
+    /// waits gives InvalidState.
+    fn start_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let result = match self.scheduler.state(id) {
+            Some(State::Created) => {
+                self.make_runnable(id);
+                RESULT_SUCCESS
+            }
+            Some(State::Exited) => RESULT_THREAD_TERMINATING,
+            _ => RESULT_INVALID_STATE,
+        };
+        reply(vcpu, result)
+    }
+
+    /// The thread of `handle` for an SVC from `core`. The pseudo-handle
+    /// `CURRENT_THREAD_HANDLE` names the thread that calls, as in Ryujinx
+    /// (KHandleTable.GetKThread).
+    fn thread_of(&self, handle: u32, core: usize) -> Option<ThreadId> {
+        if handle == CURRENT_THREAD_HANDLE {
+            return self.scheduler.running(core);
+        }
+        self.handles.thread(handle)
+    }
+
+    /// The thread exits. The process ends when no started thread is alive,
+    /// as in yuzu: KThread::Run counts a started thread
+    /// (KProcess::IncrementRunningThreadCount), and KThread::Exit ends the
+    /// process at the last one (KProcess::DecrementRunningThreadCount).
+    fn exit_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let id = self.switch_out(vcpu, core, State::Exited)?;
+        self.signal_exit(id);
+        let thread = self.threads.get_mut(&id).unwrap();
+        let context = thread.context.take();
+        if thread.handles == 0 {
+            self.free_thread(id);
+        }
+        if !self.scheduler.has_live_threads() {
+            self.exited = true;
+            self.exit_context = context;
+            return Ok(Next::Stop);
+        }
+        Ok(Next::Switch)
+    }
+
+    /// Wakes the threads that wait for thread `id`: an exited thread
+    /// signals (Ryujinx KThread.IsSignaled). Each one gets success and the
+    /// index of its first handle of `id`.
+    fn signal_exit(&mut self, id: ThreadId) {
+        let mut woken = Vec::new();
+        for (&waiter, thread) in &mut self.threads {
+            let Some(index) = thread
+                .waits_for
+                .as_ref()
+                .and_then(|threads| threads.iter().position(|&thread| thread == id))
+            else {
+                continue;
+            };
+            let context = thread.context.as_mut().unwrap();
+            context.x[0] = RESULT_SUCCESS.into();
+            context.x[1] = index as u64;
+            thread.waits_for = None;
+            thread.deadline = None;
+            woken.push((thread.wait_order, waiter));
+        }
+        woken.sort();
+        for (_, waiter) in woken {
+            self.make_runnable(waiter);
+        }
+    }
+
+    /// Waits until one of the threads of the handles exits, or until the
+    /// timeout. The checks, their order and the timeout rules are those of
+    /// Ryujinx (Syscall.cs, WaitSynchronization, and KSynchronization.cs,
+    /// WaitFor): a timeout of zero does not wait, and a negative one waits
+    /// with no limit. A handle of an object that does not signal, such as a
+    /// client session, is invalid.
+    fn wait_synchronization(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let count = vcpu.reg(Reg::x(2))? as u32;
+        let timeout = vcpu.reg(Reg::x(3))? as i64;
+        if count > WAIT_HANDLE_LIMIT {
+            return continue_with(vcpu, RESULT_MAXIMUM_EXCEEDED);
+        }
+        let bytes = match read_user_bytes(&self.memory, address, u64::from(count) * 4) {
+            Ok(bytes) => bytes,
+            Err(Error::InvalidUserAddress { .. }) => {
+                return continue_with(vcpu, RESULT_USER_COPY_FAILED);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut threads = Vec::new();
+        let (handles, _) = bytes.as_chunks::<4>();
+        for &handle in handles {
+            match self.handles.thread(u32::from_le_bytes(handle)) {
+                Some(id) => threads.push(id),
+                None => return continue_with(vcpu, RESULT_INVALID_HANDLE),
+            }
+        }
+        let exited = |&id: &ThreadId| self.scheduler.state(id) == Some(State::Exited);
+        if let Some(index) = threads.iter().position(exited) {
+            vcpu.set_reg(Reg::x(1), index as u64)?;
+            return continue_with(vcpu, RESULT_SUCCESS);
+        }
+        // After a timeout, W1 keeps its value: the Switchbrew SVC page says
+        // that the handle index is not updated.
+        if timeout == 0 {
+            return continue_with(vcpu, RESULT_TIMED_OUT);
+        }
+        let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, Some(threads), deadline);
+        Ok(Next::Switch)
+    }
+
+    /// Starts the wait of thread `id`, after `switch_out`: for the threads
+    /// `waits_for` of svcWaitSynchronization, and until `deadline`. Threads
+    /// that wake together wake in the order in which they began to wait,
+    /// as in yuzu (KSynchronizationObject::NotifyAvailable goes through
+    /// its waiting threads in that order).
+    fn begin_wait(
+        &mut self,
+        id: ThreadId,
+        waits_for: Option<Vec<ThreadId>>,
+        deadline: Option<Instant>,
+    ) {
+        let thread = self.threads.get_mut(&id).unwrap();
+        thread.waits_for = waits_for;
+        thread.deadline = deadline;
+        thread.wait_order = self.next_wait;
+        self.next_wait += 1;
+        self.wakeup |= deadline.is_some();
+    }
+
+    /// Frees a thread without handles that exited or never started, and its
+    /// thread-local region.
+    fn free_thread(&mut self, id: ThreadId) {
+        self.threads.remove(&id);
+        self.scheduler.remove(id);
+    }
+
+    /// Saves the context of the thread that `core` runs, and gives the
+    /// thread `state`. Gives the thread.
+    fn switch_out(
+        &mut self,
+        vcpu: &Vcpu<'_>,
+        core: usize,
+        state: State,
+    ) -> Result<ThreadId, Error> {
+        let context = ThreadContext::save(vcpu)?;
+        let id = self.scheduler.stop_running(core, state);
+        self.threads.get_mut(&id).unwrap().context = Some(context);
+        Ok(id)
+    }
+
+    /// Before a run on the cores: the main thread is runnable with
+    /// `context`, and no core runs it.
+    pub fn prepare_main_thread(&mut self, context: ThreadContext) {
+        self.scheduler
+            .stop_running(MAIN_THREAD_CORE, State::Runnable);
+        self.threads.get_mut(&MAIN_THREAD).unwrap().context = Some(context);
+    }
+
+    /// Starts the next thread of `core` on `vcpu`: loads its context, and
+    /// sets the vCPU to enter it through `entry`, an EL1 address with an
+    /// `eret`. False if the core has no runnable thread.
+    pub fn enter_next(
+        &mut self,
+        core: usize,
+        vcpu: &mut Vcpu<'_>,
+        entry: u64,
+    ) -> Result<bool, Error> {
+        let Some(id) = self.scheduler.take_next(core) else {
+            return Ok(false);
+        };
+        let context = self.threads.get_mut(&id).unwrap().context.take();
+        context
+            .expect("a runnable thread has a saved context")
+            .load(vcpu)?;
+        vcpu.set_reg(Reg::PC, entry)?;
+        vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
+        Ok(true)
+    }
+
+    /// Makes the waiting threads whose deadline is `now` or earlier
+    /// runnable, in the order of their deadlines, then of their waits. A
+    /// thread in svcWaitSynchronization gets TimedOut.
+    pub fn wake_due(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (&id, thread) in &mut self.threads {
+            let Some(deadline) = thread.deadline.filter(|&deadline| deadline <= now) else {
+                continue;
+            };
+            thread.deadline = None;
+            if thread.waits_for.take().is_some() {
+                thread.context.as_mut().unwrap().x[0] = RESULT_TIMED_OUT.into();
+            }
+            due.push((deadline, thread.wait_order, id));
+        }
+        due.sort();
+        for (_, _, id) in due {
+            self.make_runnable(id);
+        }
+    }
+
+    /// The earliest deadline of a waiting thread.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.threads
+            .values()
+            .filter_map(|thread| thread.deadline)
+            .min()
+    }
+
+    /// True if a runnable thread of `core` must preempt its running thread.
+    pub fn should_preempt(&self, core: usize) -> bool {
+        self.scheduler.should_preempt(core)
+    }
+
+    /// The cores that must stop their running thread, since the last call.
+    pub fn take_preempt(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.preempt)
+    }
+
+    /// True if a thread became runnable or got a deadline since the last
+    /// call.
+    pub fn take_wakeup(&mut self) -> bool {
+        std::mem::take(&mut self.wakeup)
+    }
+
+    /// Takes the running thread off `core` for a thread of a higher
+    /// priority, with its context `context`.
+    pub fn preempt(&mut self, core: usize, context: ThreadContext) {
+        let id = self.scheduler.preempt(core);
+        self.threads.get_mut(&id).unwrap().context = Some(context);
+    }
+
+    /// The context of the thread that ended the process, at its last SVC.
+    pub fn exit_context(&self) -> Option<&ThreadContext> {
+        self.exit_context.as_ref()
+    }
+
+    /// How the run ended, if it did.
+    pub fn outcome(&self) -> Option<&Result<(), Error>> {
+        self.outcome.as_ref()
+    }
+
+    /// Ends the run with `result`, unless it already ended.
+    pub fn end(&mut self, result: Result<(), Error>) {
+        self.outcome.get_or_insert(result);
+    }
+
+    /// Takes how the run ended.
+    pub fn take_outcome(&mut self) -> Option<Result<(), Error>> {
+        self.outcome.take()
+    }
+
+    fn make_runnable(&mut self, id: ThreadId) {
+        self.wakeup = true;
+        if let Some(core) = self.scheduler.make_runnable(id) {
+            self.preempt.push(core);
+        }
+    }
+
+    /// Handles SVC `number` from the thread that `core` runs.
+    pub fn dispatch(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        number: u16,
+        core: usize,
+    ) -> Result<Next, Error> {
+        let mut args = [0; 8];
+        for (n, arg) in (0..).zip(args.iter_mut()) {
+            *arg = vcpu.reg(Reg::x(n))?;
+        }
+        let call = SvcCall { number, args };
+        if self.trace.svc {
+            (self.trace_sink)(&svc_trace_line(&call));
+        }
+        self.record(call);
+        let control = match number {
+            SVC_EXIT_PROCESS => {
+                self.exited = true;
+                Control::Stop
+            }
+            SVC_RETURN_TO_LOADER => {
+                self.exited = true;
+                // The homebrew ABI: W0 is a Result code. Zero is success.
+                match vcpu.reg(Reg::x(0))? as u32 {
+                    0 => Control::Stop,
+                    result => return Err(Error::ProgramFailed { result }),
+                }
+            }
+            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
+            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
+            SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
+            SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false)?,
+            SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
+            SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
+            SVC_GET_INFO => self.get_info(vcpu)?,
+            SVC_CREATE_THREAD => self.create_thread(vcpu)?,
+            SVC_START_THREAD => self.start_thread(vcpu, core)?,
+            SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
+            SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
+            SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
+            SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
+            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
+            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
+            _ => return Err(Error::UnimplementedSvc { number }),
+        };
+        Ok(match control {
+            Control::Continue => Next::Continue,
+            Control::Stop => {
+                self.exit_context = Some(ThreadContext::save(vcpu)?);
+                Next::Stop
+            }
+        })
+    }
+
     fn close_handle(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
-        let result = if self.handles.close(handle) {
-            RESULT_SUCCESS
-        } else {
-            RESULT_INVALID_HANDLE
+        let result = match self.handles.close(handle) {
+            None => RESULT_INVALID_HANDLE,
+            Some(Object::Thread(id)) => {
+                let thread = self.threads.get_mut(&id).unwrap();
+                thread.handles -= 1;
+                // Not started, or exited.
+                let alive = !matches!(
+                    self.scheduler.state(id),
+                    Some(State::Created | State::Exited)
+                );
+                if thread.handles == 0 && !alive {
+                    self.free_thread(id);
+                }
+                RESULT_SUCCESS
+            }
+            Some(Object::Session(_)) => RESULT_SUCCESS,
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -463,6 +1063,35 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    /// svcGetInfo RandomEntropy (11, Switchbrew SVC page): a handle of 0
+    /// and a sub-type from 0 to 3, with the checks of Ryujinx (Syscall.cs,
+    /// GetInfo). Horizon gives each process random entropy to seed its
+    /// random number generators, so the kernel reads 32 random bytes from
+    /// the host at the first request, and gives the same values after.
+    fn random_entropy(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        handle: u32,
+        sub_type: u64,
+    ) -> Result<Control, Error> {
+        let (result, value) = if handle != 0 {
+            (RESULT_INVALID_HANDLE, None)
+        } else if sub_type > 3 {
+            (RESULT_INVALID_COMBINATION, None)
+        } else {
+            let entropy = match self.entropy {
+                Some(entropy) => entropy,
+                None => *self.entropy.insert(host_random()?),
+            };
+            (RESULT_SUCCESS, Some(entropy[sub_type as usize]))
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        if let Some(value) = value {
+            vcpu.set_reg(Reg::x(1), value)?;
+        }
+        Ok(Control::Continue)
+    }
+
     fn output_debug_string(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
@@ -487,6 +1116,17 @@ fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> 
             service.service_name()
         ))),
     }
+}
+
+/// Four random u64 values from the host's /dev/urandom.
+fn host_random() -> Result<[u64; 4], Error> {
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| Error::Unsupported(format!("cannot read /dev/urandom: {error}")))?;
+    Ok(std::array::from_fn(|i| {
+        u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
+    }))
 }
 
 /// The kernel as services see it.
@@ -553,6 +1193,18 @@ fn debug_text(memory: &impl UserMemory, address: u64, size: u64) -> Result<Strin
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Writes `result` to W0, and the thread continues.
+fn reply(vcpu: &mut Vcpu<'_>, result: u32) -> Result<Control, Error> {
+    vcpu.set_reg(Reg::x(0), result.into())?;
+    Ok(Control::Continue)
+}
+
+/// Writes `result` to W0, and the thread continues.
+fn continue_with(vcpu: &mut Vcpu<'_>, result: u32) -> Result<Next, Error> {
+    vcpu.set_reg(Reg::x(0), result.into())?;
+    Ok(Next::Continue)
+}
+
 /// Reads `size` bytes at the guest virtual address `address`, in pieces of
 /// `READ_CHUNK` bytes.
 fn read_user_bytes(memory: &impl UserMemory, address: u64, size: u64) -> Result<Vec<u8>, Error> {
@@ -578,39 +1230,47 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         Err(Error::UnimplementedHostCall { immediate })
     }
 
+    /// The SVCs of a process that runs on one vCPU, as the main thread on
+    /// core 0. An SVC that switches threads needs the cores of
+    /// `smac::cores`.
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
-        let mut args = [0; 8];
-        for (n, arg) in (0..).zip(args.iter_mut()) {
-            *arg = vcpu.reg(Reg::x(n))?;
+        match self.dispatch(vcpu, number, MAIN_THREAD_CORE)? {
+            Next::Continue => Ok(Control::Continue),
+            Next::Stop => Ok(Control::Stop),
+            Next::Switch => Err(Error::Unsupported(format!(
+                "SVC {number:#04x} switches threads, which needs smac::cores::run"
+            ))),
         }
-        let call = SvcCall { number, args };
-        if self.trace.svc {
-            (self.trace_sink)(&svc_trace_line(&call));
+    }
+
+    /// The counter registers: CNTFRQ_EL0 gives `COUNTER_FREQUENCY`, and
+    /// CNTPCT_EL0 and CNTVCT_EL0 give the clock of the process. Other
+    /// accesses are unimplemented.
+    fn system_register_trap(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        access: SystemRegisterAccess,
+    ) -> Result<Option<Control>, Error> {
+        let value = match access.register {
+            _ if !access.read => None,
+            SystemRegister::CNTFRQ_EL0 => Some(COUNTER_FREQUENCY),
+            SystemRegister::CNTPCT_EL0 | SystemRegister::CNTVCT_EL0 => Some(self.clock.ticks()),
+            _ => None,
+        };
+        let Some(value) = value else {
+            let direction = if access.read { "read" } else { "write" };
+            return Err(Error::Unimplemented(format!(
+                "EL0 {direction} of system register {}",
+                access.register
+            )));
+        };
+        // Rt 31 is XZR: the value goes nowhere.
+        if access.rt != 31 {
+            vcpu.set_reg(Reg::x(access.rt), value)?;
         }
-        self.record(call);
-        match number {
-            SVC_EXIT_PROCESS => {
-                self.exited = true;
-                Ok(Control::Stop)
-            }
-            SVC_RETURN_TO_LOADER => {
-                self.exited = true;
-                // The homebrew ABI: W0 is a Result code. Zero is success.
-                match vcpu.reg(Reg::x(0))? as u32 {
-                    0 => Ok(Control::Stop),
-                    result => Err(Error::ProgramFailed { result }),
-                }
-            }
-            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
-            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
-            SVC_QUERY_MEMORY => self.query_memory(vcpu),
-            SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
-            SVC_GET_INFO => self.get_info(vcpu),
-            SVC_CLOSE_HANDLE => self.close_handle(vcpu),
-            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu),
-            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
-            _ => Err(Error::UnimplementedSvc { number }),
-        }
+        let next = vcpu.sys_reg(SysReg::ELR_EL1)? + 4;
+        vcpu.set_sys_reg(SysReg::ELR_EL1, next)?;
+        Ok(Some(Control::Continue))
     }
 }
 
@@ -666,7 +1326,8 @@ mod tests {
         }
 
         fn query(&self, _va: u64) -> MemoryInfo {
-            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE).query(0)
+            let regions = crate::memory_map::Regions::PROCESS;
+            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE, regions).query(0)
         }
 
         fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
@@ -676,10 +1337,66 @@ mod tests {
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
+
+        fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unmap_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
     }
 
     fn pattern(size: usize) -> Vec<u8> {
         (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Adds thread `id` to `kernel`, waiting on core 1 with priority 44,
+    /// until `deadline`, as its wait number `wait_order`.
+    fn add_waiting_thread(
+        kernel: &mut Kernel<FakeMemory>,
+        id: u64,
+        deadline: Instant,
+        wait_order: u64,
+    ) {
+        let id = ThreadId(id);
+        kernel.scheduler.add(id, /* priority= */ 44, /* core= */ 1);
+        kernel.scheduler.make_runnable(id);
+        kernel.scheduler.take_next(1);
+        kernel.scheduler.stop_running(1, State::Waiting);
+        let thread = Thread {
+            context: Some(ThreadContext::new(
+                /* entry= */ 0, /* argument= */ 0, /* stack_top= */ 0,
+                /* tls= */ 0,
+            )),
+            deadline: Some(deadline),
+            waits_for: None,
+            wait_order,
+            tls: 0,
+            handles: 1,
+        };
+        kernel.threads.insert(id, thread);
+    }
+
+    /// Threads that are due in one pass wake in the order of their
+    /// deadlines, then of their waits, not of their IDs.
+    #[test]
+    fn due_threads_wake_in_the_order_of_deadlines_then_waits() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let start = Instant::now();
+        let later = start + Duration::from_millis(1);
+        add_waiting_thread(&mut kernel, 2, later, 5);
+        add_waiting_thread(&mut kernel, 3, start, 9);
+        add_waiting_thread(&mut kernel, 4, start, 7);
+        kernel.wake_due(later);
+        let order: Vec<_> = (0..3)
+            .map(|_| {
+                let id = kernel.scheduler.take_next(1).unwrap();
+                kernel.scheduler.stop_running(1, State::Exited);
+                id.0
+            })
+            .collect();
+        assert_eq!(order, [4, 3, 2]);
     }
 
     #[test]

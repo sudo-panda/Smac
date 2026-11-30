@@ -3,16 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A process in the VM: the guest memory of an image, its stage 1 page
-//! tables, and the vCPU of its main thread.
+//! tables, and the setup of the vCPU of each core.
 
-use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::{Mutex, MutexGuard};
 
+use crate::context::ThreadContext;
 use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm};
 use crate::kernel::{RESULT_SUCCESS, UserMemory};
 use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
-use crate::memory_map::{ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission};
+use crate::memory_map::{
+    ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
+};
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::{boot, vectors};
 
@@ -32,10 +35,27 @@ const TLB_FLUSH_OFFSET: u64 = BOOT_OFFSET + 0x10;
 /// The EL1 address of the TLB flush stub: `tlbi vmalle1is`, `dsb ish`,
 /// `isb`, `eret`. After an SVC that changes the stage 1 tables, the kernel
 /// returns to EL0 here instead of at the `eret` of the vector, so that the
-/// TLB holds no old entries. Clang assembled the same words.
+/// TLB holds no old entries. A core also enters each thread here
+/// (`Kernel::enter_next`). Clang assembled the same words.
 pub const TLB_FLUSH_RETURN: u64 = KERNEL_CODE + TLB_FLUSH_OFFSET;
 
 const TLB_FLUSH_WORDS: [u32; 4] = [0xd508_831f, 0xd503_3b9f, 0xd503_3fdf, 0xd69f_03e0];
+
+/// The addresses of the TLB flush code that enters a thread. ELR_EL1 and
+/// SPSR_EL1 hold the state of the thread there.
+pub const TLB_FLUSH_CODE: Range<u64> = TLB_FLUSH_RETURN..TLB_FLUSH_RETURN + 16;
+
+/// The address of the `eret` of the vector entry for a synchronous
+/// exception from EL0, where the vCPU continues after the host handled the
+/// exception. ELR_EL1 and SPSR_EL1 hold the state of the thread there.
+pub const EXCEPTION_RETURN: u64 =
+    KERNEL_CODE + vectors::LOWER_EL_AARCH64_SYNCHRONOUS as u64 * vectors::ENTRY_SIZE + 4;
+
+/// The size of the guest memory for the page tables: room for 4096
+/// tables. New mappings, for example of svcMapMemory, can add tables. The
+/// memory is read-only for the guest, so the host gets each page only when
+/// it writes a table there.
+const TABLE_MEMORY_SIZE: usize = 16 << 20;
 
 /// EL1h with D, A, I and F masked: the state of the vCPU at the boot stub.
 const CPSR_EL1H: u64 = 0x3c5;
@@ -78,9 +98,9 @@ impl<'vm> Process<'vm> {
             block.write(ipa, &mapping.bytes)?;
             blocks.push(block);
         }
-        let table_size = block_size(tables.size()) as usize;
-        let mut table_memory = GuestMemory::new(vm, tables.root(), table_size, Permissions::READ)?;
-        table_memory.write(tables.root(), &tables.bytes())?;
+        let mut table_memory =
+            GuestMemory::new(vm, tables.root(), TABLE_MEMORY_SIZE, Permissions::READ)?;
+        write_tables(&mut table_memory, &tables)?;
         Ok(Process {
             vm,
             memory: ProcessMemory::new(tables, table_memory, blocks, memory_map(image)),
@@ -93,9 +113,9 @@ impl<'vm> Process<'vm> {
         &self.memory
     }
 
-    /// Creates the vCPU of the main thread on this thread. It starts at EL1
-    /// on the boot stub, which enters EL0 with the entry state of the
-    /// image.
+    /// Creates the vCPU of a core on this thread: the MMU registers, the
+    /// vector table, FP and SIMD on, and the vCPU at EL1 at the boot stub.
+    /// It runs no thread yet: `Kernel::enter_next` loads one.
     ///
     /// The vCPU borrows the process, because its page tables and vector
     /// table are in the memory of the process. This use does not compile:
@@ -107,12 +127,12 @@ impl<'vm> Process<'vm> {
     /// use smac::process::Process;
     /// fn run(vm: &Vm, nro: &Nro) {
     ///     let process = Process::new(vm, &nro_image(nro)).unwrap();
-    ///     let vcpu = process.main_thread().unwrap();
+    ///     let vcpu = process.core_vcpu().unwrap();
     ///     drop(process);
     ///     let _ = vcpu;
     /// }
     /// ```
-    pub fn main_thread(&self) -> Result<Vcpu<'_>, Error> {
+    pub fn core_vcpu(&self) -> Result<Vcpu<'_>, Error> {
         let mut vcpu = Vcpu::new(self.vm)?;
         vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
         vcpu.set_sys_reg(SysReg::TCR_EL1, mmu::TCR_EL1)?;
@@ -122,21 +142,49 @@ impl<'vm> Process<'vm> {
         vcpu.set_sys_reg(SysReg::CPACR_EL1, CPACR_EL1_FP_ENABLED)?;
         vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
         vcpu.set_reg(Reg::PC, KERNEL_CODE + BOOT_OFFSET)?;
-        vcpu.set_sys_reg(SysReg::ELR_EL1, self.entry.pc)?;
-        vcpu.set_sys_reg(SysReg::SPSR_EL1, boot::SPSR_EL0T)?;
-        vcpu.set_reg(Reg::x(0), self.entry.x0)?;
-        vcpu.set_reg(Reg::x(1), self.entry.x1)?;
-        vcpu.set_reg(Reg::x(30), self.entry.x30)?;
-        vcpu.set_sys_reg(SysReg::SP_EL0, self.entry.sp)?;
-        vcpu.set_sys_reg(SysReg::TPIDRRO_EL0, self.entry.tpidrro_el0)?;
         Ok(vcpu)
     }
+
+    /// The context of the main thread when it starts: the entry state of
+    /// the image.
+    pub fn main_context(&self) -> ThreadContext {
+        let entry = self.entry;
+        let mut context = ThreadContext::new(entry.pc, entry.x0, entry.sp, entry.tpidrro_el0);
+        context.x[1] = entry.x1;
+        context.x[30] = entry.x30;
+        context
+    }
+}
+
+/// Locks `mutex`. A panic of another thread with the lock is a panic here
+/// too.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .expect("another thread panicked with the process memory locked")
+}
+
+/// Writes the changes of `tables` to their guest memory. Other cores walk
+/// the tables while the guest runs, so each descriptor changes with one
+/// 64-bit store, from the highest address to the lowest: a new table comes
+/// after the table that points to it, so it gets its entries before the
+/// descriptor that points to it.
+fn write_tables(memory: &mut GuestMemory<'_>, tables: &PageTables) -> Result<(), Error> {
+    if tables.size() > memory.size() as u64 {
+        return Err(Error::Unsupported(format!(
+            "page tables of {:#x} bytes, more than the {:#x} bytes of their memory",
+            tables.size(),
+            memory.size()
+        )));
+    }
+    memory.update_words(tables.root(), tables.entries())?;
+    Ok(())
 }
 
 /// The memory map of the image, with the state of each mapping and the
 /// permission that its access gives EL0.
 fn memory_map(image: &Image) -> MemoryMap {
-    let mut map = MemoryMap::new(ADDRESS_SPACE);
+    let mut map = MemoryMap::new(ADDRESS_SPACE, Regions::PROCESS);
     for mapping in &image.mappings {
         let permission = Permission::of_access(mapping.access);
         map.map(mapping.va, mapping.size, mapping.state, permission);
@@ -184,14 +232,15 @@ fn permissions(access: Access) -> Permissions {
 /// one of the blocks. The memory map has the state of each page for the
 /// kernel.
 ///
-/// The kernel and the vCPU share the process, so the parts that SVCs
-/// change are in `RefCell`s.
+/// The kernel and the vCPUs share the process, so the parts that SVCs
+/// change are in `Mutex`es. The locks are taken in one order: the map,
+/// then the tables, then the blocks or the table memory.
 pub struct ProcessMemory<'vm> {
-    tables: RefCell<PageTables>,
+    tables: Mutex<PageTables>,
     /// The guest memory that holds the tables, at `tables.root()`.
-    table_memory: RefCell<GuestMemory<'vm>>,
-    blocks: RefCell<Vec<GuestMemory<'vm>>>,
-    map: RefCell<MemoryMap>,
+    table_memory: Mutex<GuestMemory<'vm>>,
+    blocks: Mutex<Vec<GuestMemory<'vm>>>,
+    map: Mutex<MemoryMap>,
 }
 
 impl<'vm> ProcessMemory<'vm> {
@@ -202,16 +251,16 @@ impl<'vm> ProcessMemory<'vm> {
         map: MemoryMap,
     ) -> ProcessMemory<'vm> {
         ProcessMemory {
-            tables: RefCell::new(tables),
-            table_memory: RefCell::new(table_memory),
-            blocks: RefCell::new(blocks),
-            map: RefCell::new(map),
+            tables: Mutex::new(tables),
+            table_memory: Mutex::new(table_memory),
+            blocks: Mutex::new(blocks),
+            map: Mutex::new(map),
         }
     }
 
     /// The IPA of the level 1 table, for TTBR0_EL1.
     pub fn table_root(&self) -> u64 {
-        self.tables.borrow().root()
+        lock(&self.tables).root()
     }
 
     /// Calls `copy` with the IPA, the block and the range in the buffer for
@@ -226,8 +275,8 @@ impl<'vm> ProcessMemory<'vm> {
         invalid: Error,
         mut copy: impl FnMut(u64, &mut GuestMemory<'vm>, Range<usize>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let tables = self.tables.borrow();
-        let mut blocks = self.blocks.borrow_mut();
+        let tables = lock(&self.tables);
+        let mut blocks = lock(&self.blocks);
         let mut done = 0;
         while done < len {
             let address = va.checked_add(done as u64).ok_or(invalid.clone())?;
@@ -282,21 +331,59 @@ impl UserMemory for ProcessMemory<'_> {
     }
 
     fn query(&self, va: u64) -> MemoryInfo {
-        self.map.borrow().query(va)
+        lock(&self.map).query(va)
     }
 
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
-        if let Err(result) = self.map.borrow_mut().set_permission(va, size, permission) {
+        if let Err(result) = lock(&self.map).set_permission(va, size, permission) {
             return Ok(result);
         }
         let access = permission
             .user_access()
             .expect("the memory map accepts only permissions with an access");
-        let mut tables = self.tables.borrow_mut();
+        let mut tables = lock(&self.tables);
         tables.protect(va, size, access).map_err(Error::Map)?;
-        self.table_memory
-            .borrow_mut()
-            .write(tables.root(), &tables.bytes())?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        if let Err(result) = lock(&self.map).map_memory(dst, src, size) {
+            return Ok(result);
+        }
+        // The destination pages are the source pages, at another address.
+        let mut tables = lock(&self.tables);
+        for offset in (0..size).step_by(GRANULE as usize) {
+            let source = tables
+                .translate(src + offset)
+                .expect("the memory map has the source pages");
+            tables
+                .map(dst + offset, source.ipa, GRANULE, Access::UserReadWrite)
+                .map_err(Error::Map)?;
+        }
+        let none = Permission::NONE.user_access().expect("--- has an access");
+        tables.protect(src, size, none).map_err(Error::Map)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        let same_pages = || {
+            let tables = lock(&self.tables);
+            let ipa = |va| tables.translate(va).map(|translation| translation.ipa);
+            (0..size)
+                .step_by(GRANULE as usize)
+                .all(|offset| ipa(dst + offset) == ipa(src + offset))
+        };
+        if let Err(result) = lock(&self.map).unmap_memory(dst, src, size, same_pages) {
+            return Ok(result);
+        }
+        let mut tables = lock(&self.tables);
+        tables.unmap(dst, size).map_err(Error::Map)?;
+        tables
+            .protect(src, size, Access::UserReadWrite)
+            .map_err(Error::Map)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
     }
 
@@ -308,7 +395,7 @@ impl UserMemory for ProcessMemory<'_> {
                 "svcSetMemoryAttribute with Uncached in the mask {mask:#x}"
             )));
         }
-        let mut map = self.map.borrow_mut();
+        let mut map = lock(&self.map);
         Ok(match map.set_attribute(va, size, mask, value) {
             Ok(()) => RESULT_SUCCESS,
             Err(result) => result,
@@ -319,6 +406,23 @@ impl UserMemory for ProcessMemory<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel and the vCPUs of other host threads share the process.
+    #[test]
+    fn process_memory_can_be_shared_between_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<ProcessMemory<'_>>();
+        shared::<GuestMemory<'_>>();
+        shared::<Process<'_>>();
+    }
+
+    #[test]
+    fn exception_return_is_the_eret_of_the_el0_vector_entry() {
+        let bytes = kernel_code().bytes;
+        assert_eq!(EXCEPTION_RETURN, KERNEL_CODE + 0x404);
+        // eret, from clang -c and otool -t.
+        assert_eq!(bytes[0x404..0x408], 0xd69f_03e0_u32.to_le_bytes());
+    }
 
     #[test]
     fn kernel_code_page_has_the_tlb_flush_stub() {
