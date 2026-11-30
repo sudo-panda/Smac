@@ -661,7 +661,8 @@ mod needs_vm {
                 u64::MAX,
                 entry.x30,
                 entry.sp,
-                KERNEL_MAP_REGION.start,
+                // The first thread-local region after the reserved one.
+                KERNEL_MAP_REGION.start + 0x200,
                 1
             ]
         );
@@ -705,7 +706,7 @@ mod needs_vm {
                 HEAP_REGION.start,
                 heap_end,
                 0x5a,
-                KERNEL_MAP_REGION.start,
+                KERNEL_MAP_REGION.start + 0x200,
             ]
         );
     }

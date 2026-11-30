@@ -10,7 +10,7 @@
 //! all ones, and X30 is the address that the program returns to when it
 //! ends.
 
-use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, STACK_REGION};
+use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, Region, STACK_REGION};
 use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
 use crate::nro::Nro;
@@ -53,9 +53,21 @@ pub const STACK_SIZE: u64 = 1 << 20;
 /// the heap region.
 pub const HEAP_SIZE: u64 = 256 << 20;
 
-/// The thread-local storage of the main thread, at the start of the kernel
-/// map region. TPIDRRO_EL0 points to it.
-pub const MAIN_THREAD_TLS: u64 = KERNEL_MAP_REGION.start;
+/// The size of a thread-local region (Switchbrew Thread_Local_Region page).
+pub const TLS_SIZE: u64 = 0x200;
+
+/// The thread-local regions of the process, at the start of the kernel map
+/// region: 256 regions of `TLS_SIZE` bytes. The first one is reserved for
+/// user-mode exception handling (Switchbrew Thread_Local_Region page), so
+/// 255 threads can have one.
+pub const THREAD_LOCAL_AREA: Region = Region {
+    start: KERNEL_MAP_REGION.start,
+    size: 256 * TLS_SIZE,
+};
+
+/// The thread-local region of the main thread: the first one after the
+/// reserved one. TPIDRRO_EL0 points to it.
+pub const MAIN_THREAD_TLS: u64 = THREAD_LOCAL_AREA.start + TLS_SIZE;
 
 /// The handle that the loader gives for the main thread. The kernel has no
 /// handle table yet, and no SVC takes this handle.
@@ -139,7 +151,11 @@ pub fn nro_image(nro: &Nro) -> Image {
     for (va, size, state) in [
         (STACK_REGION.start, STACK_SIZE, MemoryState::STACK),
         (HEAP_REGION.start, HEAP_SIZE, MemoryState::NORMAL),
-        (MAIN_THREAD_TLS, GRANULE, MemoryState::THREAD_LOCAL),
+        (
+            THREAD_LOCAL_AREA.start,
+            THREAD_LOCAL_AREA.size,
+            MemoryState::THREAD_LOCAL,
+        ),
     ] {
         mappings.push(Mapping {
             va,
@@ -313,7 +329,7 @@ mod tests {
                 x1: u64::MAX,
                 x30: page,
                 sp: STACK_REGION.start + STACK_SIZE,
-                tpidrro_el0: KERNEL_MAP_REGION.start,
+                tpidrro_el0: KERNEL_MAP_REGION.start + 0x200,
             }
         );
     }
@@ -354,7 +370,7 @@ mod tests {
                 ),
                 (
                     KERNEL_MAP_REGION.start,
-                    0x1000,
+                    0x2_0000,
                     Access::UserReadWrite,
                     0x0440_200c,
                     0
