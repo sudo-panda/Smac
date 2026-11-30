@@ -3,9 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The EL0 state of a guest thread. The kernel saves it from a vCPU and
-//! loads it into a vCPU when it switches threads. The vCPU is then at EL1
-//! in the vector table, after an exception from EL0: ELR_EL1 holds the
-//! address where the thread continues, and SPSR_EL1 its PSTATE.
+//! loads it into a vCPU when it switches threads. After an exception from
+//! EL0, the vCPU is at EL1: ELR_EL1 holds the address where the thread
+//! continues, and SPSR_EL1 its PSTATE (`save`). A core that stops a thread
+//! at EL0 for a preemption finds them in PC and CPSR (`save_at_el0`).
+//! `load` writes them to ELR_EL1 and SPSR_EL1, for the `eret` that enters
+//! the thread.
 
 use crate::boot::SPSR_EL0T;
 use crate::hv::{Error, Reg, SysReg, Vcpu};
@@ -16,9 +19,9 @@ pub struct ThreadContext {
     pub x: [u64; 31],
     /// SP_EL0.
     pub sp: u64,
-    /// ELR_EL1: where the thread continues at EL0.
+    /// Where the thread continues at EL0.
     pub pc: u64,
-    /// SPSR_EL1: the PSTATE of the thread at EL0.
+    /// The PSTATE of the thread at EL0.
     pub pstate: u64,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
@@ -69,6 +72,15 @@ impl ThreadContext {
             fpsr: vcpu.reg(Reg::FPSR)?,
             q,
         })
+    }
+
+    /// Reads the context of a thread that `vcpu` runs at EL0: PC and CPSR
+    /// hold its address and PSTATE, not ELR_EL1 and SPSR_EL1.
+    pub fn save_at_el0(vcpu: &Vcpu<'_>) -> Result<ThreadContext, Error> {
+        let mut context = ThreadContext::save(vcpu)?;
+        context.pc = vcpu.reg(Reg::PC)?;
+        context.pstate = vcpu.reg(Reg::CPSR)?;
+        Ok(context)
     }
 
     /// Writes the context into `vcpu`. The next `eret` at EL1 enters the

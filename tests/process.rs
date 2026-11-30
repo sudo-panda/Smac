@@ -832,6 +832,125 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// The main thread starts a thread of a higher priority on its own core.
+// The thread sets a flag and exits before svcStartThread returns.
+guest_program!(
+    start_a_thread_of_a_higher_priority,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 1f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    ldr  x20, [x19]",
+    "    svc  #0x07",
+    "1:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// Thread L (core 1, priority 0x3f) counts its starts, sets the Z flag,
+// marks that it runs, then spins at EL0 until thread H sets a flag. The
+// main thread waits until L runs, then starts H (core 1, priority 0x20)
+// and waits for L to exit. H runs only if it preempts L. L then writes the
+// flag of H, its count of starts and its Z flag.
+guest_program!(
+    preempt_a_spinning_thread,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x21, x1",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    adr  x1, 4f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    str  w21, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    ldp  x22, x23, [x19, #16]",
+    "    ldr  x24, [x19, #32]",
+    "    svc  #0x07",
+    "2:  ldr  x9, [x0, #24]       // L",
+    "    add  x9, x9, #1",
+    "    str  x9, [x0, #24]",
+    "    cmp  x9, x9              // Z = 1",
+    "    mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    add  x10, x0, #8",
+    "3:  ldar x9, [x10]",
+    "    cbz  x9, 3b",
+    "    cset x11, eq",
+    "    str  x9, [x0, #16]",
+    "    str  x11, [x0, #32]",
+    "    svc  #0x0a",
+    "4:  mov  x9, #2             // H",
+    "    add  x10, x0, #8",
+    "    stlr x9, [x10]",
+    "    svc  #0x0a",
+);
+
+// Thread S (core 1, priority 0x20) sleeps for 20 ms, then sets a flag.
+// Threads of priority 0x3f on cores 1 to 5 and the main thread on core 0
+// spin until the flag is set, so no core waits when S wakes. The main
+// thread starts them in much less than 20 ms.
+guest_program!(
+    wake_a_thread_on_a_busy_core,
+    "    movz x19, #0x20, lsl #32",
+    "    adr  x1, 3f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    mov  x20, #1",
+    "1:  adr  x1, 4f",
+    "    mov  x2, x19",
+    "    add  x9, x20, #1",
+    "    add  x3, x19, x9, lsl #16 // stack top: heap + (core + 1) * 0x10000",
+    "    mov  w4, #0x3f",
+    "    mov  w5, w20",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    add  x20, x20, #1",
+    "    cmp  x20, #6",
+    "    b.ne 1b",
+    "2:  ldar x9, [x19]",
+    "    cbz  x9, 2b",
+    "    mov  x21, x9",
+    "    svc  #0x07",
+    "3:  mov  x20, x0            // S",
+    "    movz x0, #0x2d00",
+    "    movk x0, #0x131, lsl #16 // 20 ms",
+    "    svc  #0x0b",
+    "    mov  x9, #1",
+    "    stlr x9, [x20]",
+    "    svc  #0x0a",
+    "4:  ldar x9, [x0]",
+    "    cbz  x9, 4b",
+    "    svc  #0x0a",
+);
+
 // The main thread creates a thread, does not start it, and exits with
 // svcExitThread.
 guest_program!(
@@ -1567,6 +1686,33 @@ mod needs_vm {
         // 1 ms is 31250 ticks at 31.25 MHz.
         assert!(x[25] - x[24] >= 31_250, "{} ticks", x[25] - x[24]);
         assert_eq!(x[26], 0xea01);
+    }
+
+    /// A thread that becomes runnable with a higher priority than the
+    /// thread of its core runs at once: here at the svcStartThread of the
+    /// main thread on that core.
+    #[test]
+    fn a_thread_of_a_higher_priority_preempts_at_once() {
+        let run = run_nro(&nro(super::start_a_thread_of_a_higher_priority())).unwrap();
+        assert_eq!(run.result.unwrap().x[20], 1);
+    }
+
+    /// Another core stops the vCPU of a thread that spins at EL0, for a
+    /// thread of a higher priority. The thread continues later where it
+    /// stopped, with its flags: it started once, and Z is still 1.
+    #[test]
+    fn a_thread_of_a_higher_priority_preempts_a_spinning_thread() {
+        let run = run_nro(&nro(super::preempt_a_spinning_thread())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!([x[20], x[22], x[23], x[24]], [0, 2, 1, 1]);
+    }
+
+    /// The timer of the run wakes a sleeping thread while each core runs a
+    /// thread, and the thread preempts the thread of its core.
+    #[test]
+    fn a_sleeping_thread_wakes_while_every_core_runs() {
+        let run = run_nro(&nro(super::wake_a_thread_on_a_busy_core())).unwrap();
+        assert_eq!(run.result.unwrap().x[21], 1);
     }
 
     /// The process ends when its last started thread exits. A thread

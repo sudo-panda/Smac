@@ -379,6 +379,9 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
+    /// True after a change that a waiting core or the timer must see: a
+    /// thread became runnable, or a thread got a deadline.
+    wakeup: bool,
     handles: HandleTable,
     registry: Registry,
     debug_output: VecDeque<String>,
@@ -415,6 +418,7 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
+            wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
             registry: Registry::default(),
             debug_output: VecDeque::new(),
@@ -754,6 +758,7 @@ impl<M: UserMemory> Kernel<M> {
         thread.deadline = deadline;
         thread.wait_order = self.next_wait;
         self.next_wait += 1;
+        self.wakeup |= deadline.is_some();
     }
 
     /// Frees a thread without handles that exited or never started, and its
@@ -845,6 +850,19 @@ impl<M: UserMemory> Kernel<M> {
         std::mem::take(&mut self.preempt)
     }
 
+    /// True if a thread became runnable or got a deadline since the last
+    /// call.
+    pub fn take_wakeup(&mut self) -> bool {
+        std::mem::take(&mut self.wakeup)
+    }
+
+    /// Takes the running thread off `core` for a thread of a higher
+    /// priority, with its context `context`.
+    pub fn preempt(&mut self, core: usize, context: ThreadContext) {
+        let id = self.scheduler.preempt(core);
+        self.threads.get_mut(&id).unwrap().context = Some(context);
+    }
+
     /// The context of the thread that ended the process, at its last SVC.
     pub fn exit_context(&self) -> Option<&ThreadContext> {
         self.exit_context.as_ref()
@@ -866,6 +884,7 @@ impl<M: UserMemory> Kernel<M> {
     }
 
     fn make_runnable(&mut self, id: ThreadId) {
+        self.wakeup = true;
         if let Some(core) = self.scheduler.make_runnable(id) {
             self.preempt.push(core);
         }

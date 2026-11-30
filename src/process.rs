@@ -41,6 +41,16 @@ pub const TLB_FLUSH_RETURN: u64 = KERNEL_CODE + TLB_FLUSH_OFFSET;
 
 const TLB_FLUSH_WORDS: [u32; 4] = [0xd508_831f, 0xd503_3b9f, 0xd503_3fdf, 0xd69f_03e0];
 
+/// The addresses of the TLB flush code that enters a thread. ELR_EL1 and
+/// SPSR_EL1 hold the state of the thread there.
+pub const TLB_FLUSH_CODE: Range<u64> = TLB_FLUSH_RETURN..TLB_FLUSH_RETURN + 16;
+
+/// The address of the `eret` of the vector entry for a synchronous
+/// exception from EL0, where the vCPU continues after the host handled the
+/// exception. ELR_EL1 and SPSR_EL1 hold the state of the thread there.
+pub const EXCEPTION_RETURN: u64 =
+    KERNEL_CODE + vectors::LOWER_EL_AARCH64_SYNCHRONOUS as u64 * vectors::ENTRY_SIZE + 4;
+
 /// The size of the guest memory for the page tables: room for 4096
 /// tables. New mappings, for example of svcMapMemory, can add tables. The
 /// memory is read-only for the guest, so the host gets each page only when
@@ -404,6 +414,14 @@ mod tests {
         shared::<ProcessMemory<'_>>();
         shared::<GuestMemory<'_>>();
         shared::<Process<'_>>();
+    }
+
+    #[test]
+    fn exception_return_is_the_eret_of_the_el0_vector_entry() {
+        let bytes = kernel_code().bytes;
+        assert_eq!(EXCEPTION_RETURN, KERNEL_CODE + 0x404);
+        // eret, from clang -c and otool -t.
+        assert_eq!(bytes[0x404..0x408], 0xd69f_03e0_u32.to_le_bytes());
     }
 
     #[test]

@@ -8,7 +8,15 @@
 //! priority (Switchbrew SVC page, SetThreadPriority). Each thread runs on
 //! one core. A core runs the runnable thread of the highest priority on
 //! it, and threads of one priority run in the order in which they became
-//! runnable.
+//! runnable. A thread that a thread of a higher priority preempts keeps its
+//! place, as in yuzu: a running thread is runnable there, and its priority
+//! queue changes only when a thread stops or starts being runnable
+//! (KScheduler::OnThreadStateChanged). A yield puts a running thread behind
+//! the others of its priority.
+//!
+//! Horizon also moves the first thread of priority 59 (63 on core 3) to
+//! the back of its queue every 10 ms (yuzu GlobalSchedulerContext::
+//! PreemptThreads and KScheduler::RotateScheduledQueue). Smac does not.
 
 use std::collections::BTreeMap;
 
@@ -157,6 +165,15 @@ impl Scheduler {
         })
     }
 
+    /// Takes the running thread off `core` for a thread of a higher
+    /// priority. It stays runnable, before the other runnable threads of
+    /// its priority. Gives the thread.
+    pub fn preempt(&mut self, core: usize) -> ThreadId {
+        let id = self.running[core].take().expect("the core runs a thread");
+        self.threads.get_mut(&id).unwrap().state = State::Runnable;
+        id
+    }
+
     /// The runnable thread of `core` with the highest priority, then the
     /// longest in the queue.
     fn best(&self, core: usize) -> Option<ThreadId> {
@@ -236,6 +253,19 @@ mod tests {
         // A core with no thread runs the new one when it asks.
         scheduler.stop_running(0, State::Runnable);
         assert_eq!(scheduler.take_next(0), Some(ThreadId(3)));
+    }
+
+    #[test]
+    fn a_preempted_thread_runs_before_the_others_of_its_priority() {
+        let mut scheduler = started(&[(1, 44, 0), (2, 44, 0)]);
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
+        scheduler.add(ThreadId(3), /* priority= */ 20, /* core= */ 0);
+        scheduler.make_runnable(ThreadId(3));
+        assert_eq!(scheduler.preempt(0), ThreadId(1));
+        assert_eq!(scheduler.state(ThreadId(1)), Some(State::Runnable));
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(3)));
+        scheduler.stop_running(0, State::Exited);
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
     }
 
     #[test]

@@ -11,10 +11,12 @@ mod common;
 
 mod needs_vm {
     use smac::context::ThreadContext;
+    use smac::cores::preemption_context;
     use smac::hv::{
         Control, Error, Exit, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg,
         Vcpu, Vm, run_until_stop,
     };
+    use smac::process::{EXCEPTION_RETURN, TLB_FLUSH_RETURN};
     use smac::syndrome::EC_HVC64;
 
     use super::common::{guest_program, one_vm, resident_bytes};
@@ -378,6 +380,34 @@ mod needs_vm {
         context.fpsr = 1;
         context.load(&mut vcpu).unwrap();
         assert_eq!(ThreadContext::save(&vcpu).unwrap(), context);
+    }
+
+    /// Where a core can take a thread off its vCPU for a preemption: at
+    /// EL0 with PC and CPSR, and at EL1 with ELR_EL1 and SPSR_EL1 at the
+    /// `eret` after an exception from EL0 or in the TLB flush code. At the
+    /// `hvc` of the vector entry, before the host handled the exception,
+    /// it cannot.
+    #[test]
+    fn preemption_context_depends_on_where_the_vcpu_is() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let mut vcpu = Vcpu::new(&vm).unwrap();
+        // EL0t with the Z and C flags.
+        let el0_flags = 0x6000_0000;
+        vcpu.set_sys_reg(SysReg::ELR_EL1, 0x2000).unwrap();
+        vcpu.set_sys_reg(SysReg::SPSR_EL1, 1 << 31).unwrap();
+        vcpu.set_reg(Reg::PC, 0x1000).unwrap();
+        vcpu.set_reg(Reg::CPSR, el0_flags).unwrap();
+        let context = preemption_context(&vcpu).unwrap().unwrap();
+        assert_eq!((context.pc, context.pstate), (0x1000, el0_flags));
+        vcpu.set_reg(Reg::CPSR, CPSR_EL1H).unwrap();
+        for pc in [EXCEPTION_RETURN, TLB_FLUSH_RETURN, TLB_FLUSH_RETURN + 12] {
+            vcpu.set_reg(Reg::PC, pc).unwrap();
+            let context = preemption_context(&vcpu).unwrap().unwrap();
+            assert_eq!((context.pc, context.pstate), (0x2000, 1 << 31), "{pc:#x}");
+        }
+        vcpu.set_reg(Reg::PC, EXCEPTION_RETURN - 4).unwrap();
+        assert_eq!(preemption_context(&vcpu).unwrap(), None);
     }
 
     #[test]

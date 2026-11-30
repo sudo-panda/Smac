@@ -5,11 +5,20 @@
 //! The guest cores: a host thread with a vCPU for each core. The cores
 //! share the kernel, and its scheduler gives each core its threads.
 //!
-//! A core runs a thread until an SVC switches threads. Then it runs the
-//! next thread of the core, or waits until a thread becomes runnable or a
-//! sleeping thread wakes. The run ends when the process exits, when a
-//! core has an error, when a host thread of the run panics, or at the time
-//! limit. Then each core stops its vCPU.
+//! A core runs a thread until an SVC switches threads, or until a thread
+//! of a higher priority preempts it. Then it runs the next thread of the
+//! core, or waits until a thread becomes runnable. The host thread of the
+//! run is the timer: it wakes the waiting threads at their deadlines. The
+//! run ends when the process exits, when a core has an error, when a host
+//! thread of the run panics, or at the time limit. Then each core stops its
+//! vCPU.
+//!
+//! A preemption stops the vCPU of a core with `Canceler::cancel`. The core
+//! takes the thread off when the vCPU is at a place where the kernel knows
+//! the state of the thread (`preemption_context`). Elsewhere, at the `hvc`
+//! of a vector entry, the thread continues to the exit of the exception,
+//! and the core checks again after it handles the exception: an SVC or a
+//! counter read.
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
@@ -17,17 +26,24 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::hv::{Canceler, Control, Error, HostCallHandler, Vcpu, run_until_stop};
+use crate::context::ThreadContext;
+use crate::hv::{Canceler, Control, Error, HostCallHandler, Reg, Vcpu, run_until_stop};
 use crate::kernel::{Kernel, Next, UserMemory};
-use crate::process::{Process, TLB_FLUSH_RETURN};
+use crate::process::{EXCEPTION_RETURN, Process, TLB_FLUSH_CODE, TLB_FLUSH_RETURN};
 use crate::scheduler::CORE_COUNT;
 use crate::syndrome::SystemRegisterAccess;
+
+/// The bits of CPSR that give the exception level and stack pointer: M[4:0].
+const MODE_MASK: u64 = 0x1f;
+
+/// M[4:0] for EL0 in AArch64 (EL0t).
+const MODE_EL0T: u64 = 0;
 
 /// What the cores share.
 struct Shared<M> {
     kernel: Mutex<Kernel<M>>,
-    /// Signals a change that can end a wait: a thread became runnable, or
-    /// the run ended.
+    /// Signals a change that can end a wait: a thread became runnable or
+    /// got a deadline, or the run ended.
     changed: Condvar,
     /// The cancelers of the vCPUs that run. A core removes its canceler
     /// before its vCPU is destroyed.
@@ -58,7 +74,7 @@ pub fn run<M: UserMemory + Send>(
             });
         }
         let timer = catch_panic(|| {
-            wait_for_the_end(&shared, limit);
+            keep_time(&shared, limit);
             Ok(())
         });
         if let Err(error) = timer {
@@ -75,27 +91,55 @@ pub fn run<M: UserMemory + Send>(
     (kernel, result)
 }
 
-/// Waits until the run ends, and ends it at `limit`.
-fn wait_for_the_end<M: UserMemory>(shared: &Shared<M>, limit: Option<Duration>) {
-    let deadline = limit.map(|limit| Instant::now() + limit);
+/// The timer of the run: wakes the waiting threads at their deadlines, and
+/// ends the run at `limit`. Returns when the run ends.
+fn keep_time<M: UserMemory>(shared: &Shared<M>, limit: Option<Duration>) {
+    let end_at = limit.map(|limit| Instant::now() + limit);
     let mut kernel = lock(&shared.kernel);
     while kernel.outcome().is_none() {
-        kernel = match deadline {
+        let now = Instant::now();
+        if let (Some(limit), Some(end_at)) = (limit, end_at)
+            && now >= end_at
+        {
+            drop(kernel);
+            end(shared, Err(Error::TimeLimit(limit)));
+            return;
+        }
+        kernel.wake_due(now);
+        signal(shared, &mut kernel, None);
+        let next = end_at.into_iter().chain(kernel.next_deadline()).min();
+        kernel = match next {
             None => shared.changed.wait(kernel).expect("a core panicked"),
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    drop(kernel);
-                    end(shared, Err(Error::TimeLimit(limit.unwrap())));
-                    return;
-                }
+            Some(next) => {
+                let timeout = next.saturating_duration_since(now);
                 let (kernel, _) = shared
                     .changed
-                    .wait_timeout(kernel, deadline - now)
+                    .wait_timeout(kernel, timeout)
                     .expect("a core panicked");
                 kernel
             }
         };
+    }
+}
+
+/// Wakes the waiting cores and the timer after a change, and stops the
+/// vCPUs of the cores that must stop their thread, other than `current`.
+fn signal<M: UserMemory>(shared: &Shared<M>, kernel: &mut Kernel<M>, current: Option<usize>) {
+    if kernel.take_wakeup() {
+        shared.changed.notify_all();
+    }
+    let cores = kernel.take_preempt();
+    if cores.is_empty() {
+        return;
+    }
+    let cancelers = lock(&shared.cancelers);
+    for core in cores.into_iter().filter(|&core| Some(core) != current) {
+        if let Some(canceler) = &cancelers[core] {
+            // A canceler of a vCPU that exists can fail only if
+            // Hypervisor.framework fails, and the core then runs its
+            // thread until its next exit.
+            let _ = canceler.cancel();
+        }
     }
 }
 
@@ -173,6 +217,27 @@ impl Drop for Registration<'_> {
     }
 }
 
+/// The context of the thread that `vcpu` runs, if the core can take the
+/// thread off here:
+///
+/// - At EL0, PC and CPSR hold the state of the thread.
+/// - At EL1, at the `eret` after the host handled an exception from EL0,
+///   or in the TLB flush code that enters a thread, ELR_EL1 and SPSR_EL1
+///   hold it.
+///
+/// `None` at other EL1 addresses, such as the `hvc` of a vector entry
+/// before the host handled the exception: there the thread must continue.
+pub fn preemption_context(vcpu: &Vcpu<'_>) -> Result<Option<ThreadContext>, Error> {
+    if vcpu.reg(Reg::CPSR)? & MODE_MASK == MODE_EL0T {
+        return ThreadContext::save_at_el0(vcpu).map(Some);
+    }
+    let pc = vcpu.reg(Reg::PC)?;
+    if pc == EXCEPTION_RETURN || TLB_FLUSH_CODE.contains(&pc) {
+        return ThreadContext::save(vcpu).map(Some);
+    }
+    Ok(None)
+}
+
 /// The handler of one core.
 struct CoreHandler<'a, M> {
     shared: &'a Shared<M>,
@@ -188,38 +253,27 @@ impl<M: UserMemory> CoreHandler<'_, M> {
             if kernel.outcome().is_some() {
                 return Ok(Control::Stop);
             }
-            let now = Instant::now();
-            kernel.wake_due(now);
-            self.preempt(&mut kernel);
             if kernel.enter_next(self.core, vcpu, TLB_FLUSH_RETURN)? {
                 return Ok(Control::Continue);
             }
-            kernel = match kernel.next_deadline() {
-                None => self.shared.changed.wait(kernel).expect("a core panicked"),
-                Some(deadline) => {
-                    let timeout = deadline.saturating_duration_since(now);
-                    let (kernel, _) = self
-                        .shared
-                        .changed
-                        .wait_timeout(kernel, timeout)
-                        .expect("a core panicked");
-                    kernel
-                }
-            };
+            kernel = self.shared.changed.wait(kernel).expect("a core panicked");
         }
     }
 
-    /// Signals the waiting cores, and stops the vCPUs of the other cores
-    /// that must stop their thread.
-    fn preempt(&self, kernel: &mut MutexGuard<'_, Kernel<M>>) {
-        let cores = kernel.take_preempt();
-        self.shared.changed.notify_all();
-        let cancelers = lock(&self.shared.cancelers);
-        for core in cores.into_iter().filter(|&core| core != self.core) {
-            if let Some(canceler) = &cancelers[core] {
-                let _ = canceler.cancel();
-            }
+    /// If a runnable thread of a higher priority must preempt the thread of
+    /// the core, and the core can take the thread off here, enters the
+    /// next thread. Otherwise the thread continues.
+    fn switch_if_preempted(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let mut kernel = lock(&self.shared.kernel);
+        if !kernel.should_preempt(self.core) {
+            return Ok(Control::Continue);
         }
+        let Some(context) = preemption_context(vcpu)? else {
+            return Ok(Control::Continue);
+        };
+        kernel.preempt(self.core, context);
+        drop(kernel);
+        self.enter_next(vcpu)
     }
 }
 
@@ -231,10 +285,10 @@ impl<M: UserMemory> HostCallHandler for CoreHandler<'_, M> {
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
         let mut kernel = lock(&self.shared.kernel);
         let next = kernel.dispatch(vcpu, number, self.core)?;
-        self.preempt(&mut kernel);
+        signal(self.shared, &mut kernel, Some(self.core));
         drop(kernel);
         match next {
-            Next::Continue => Ok(Control::Continue),
+            Next::Continue => self.switch_if_preempted(vcpu),
             Next::Switch => self.enter_next(vcpu),
             Next::Stop => {
                 end(self.shared, Ok(()));
@@ -248,16 +302,20 @@ impl<M: UserMemory> HostCallHandler for CoreHandler<'_, M> {
         vcpu: &mut Vcpu<'_>,
         access: SystemRegisterAccess,
     ) -> Result<Option<Control>, Error> {
-        lock(&self.shared.kernel).system_register_trap(vcpu, access)
+        let control = lock(&self.shared.kernel).system_register_trap(vcpu, access)?;
+        match control {
+            Some(Control::Continue) => self.switch_if_preempted(vcpu).map(Some),
+            control => Ok(control),
+        }
     }
 
-    /// The run ended: `end` stopped the vCPU.
-    fn canceled(&mut self, _vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+    /// A stop of the vCPU: the run ended, or a thread of a higher priority
+    /// must preempt the thread of the core.
+    fn canceled(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         if lock(&self.shared.kernel).outcome().is_some() {
             return Ok(Control::Stop);
         }
-        // Another stop, from a preemption request: the thread continues.
-        Ok(Control::Continue)
+        self.switch_if_preempted(vcpu)
     }
 }
 
