@@ -1,0 +1,73 @@
+# Smac
+
+Smac is a Nintendo Switch 2 emulator for macOS on Apple silicon, written in
+Rust. It is in early development and does not run games yet.
+
+Guest ARM64 code runs natively in a Hypervisor.framework VM. There is no JIT.
+Rust code replaces the Horizon kernel and the system services (HLE). Smac
+needs no firmware.
+
+## Games
+
+You must supply your own games. Dump them from your own console, then decrypt
+and extract them with your own tools. Smac loads only a decrypted, extracted
+dump: a loose ExeFS folder (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk*`)
+with a `romfs/` folder next to it. Smac does not decrypt anything and does
+not use keys or firmware. It rejects encrypted containers (NCA, NSP, XCI).
+
+## Build
+
+You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode
+command line tools. `rust-toolchain.toml` selects the Rust toolchain, and
+rustup installs it on the first build. Run Cargo in this folder, so that
+Cargo finds `.cargo/config.toml`.
+
+```sh
+git config core.hooksPath .githooks
+cargo build
+cargo test
+```
+
+Hypervisor.framework requires the `com.apple.security.hypervisor`
+entitlement. `cargo run` and `cargo test` sign each binary with
+`entitlements.plist` before it runs (see `.cargo/config.toml` and
+`scripts/sign-and-run.sh`).
+
+A test that needs a VM has `needs_vm` in its function name or in the name of
+a module that contains it, for example `mod needs_vm`. The name of a file in
+`tests/` does not count, because it is not part of the test name. On a Mac
+without Hypervisor.framework support, for example a GitHub Actions runner,
+skip these tests:
+
+```sh
+cargo test -- --skip needs_vm
+```
+
+## The clean rule
+
+This repository must stay clean. This rule has priority over all other rules.
+
+- The repository contains no game files, no data extracted from games, no
+  keys and no firmware. This includes tests, fixtures, docs, comments, commit
+  messages and pull request text.
+- The repository contains no Nintendo code and no code decompiled or
+  disassembled from Nintendo software. Smac is implemented from public
+  documentation (the [Switchbrew wiki](https://switchbrew.org), the
+  [libnx](https://github.com/switchbrew/libnx) source) and from behavior
+  that tests show.
+- Tests use only guest programs that we write and homebrew that we build
+  from source.
+- Logs, traces and dumps from commercial games do not go into the repository,
+  issues or pull requests.
+
+The pre-commit hook in `.githooks/` rejects key files, game containers, GPU
+captures, `exefs/` and `romfs/` folders outside `tests/homebrew/`, files
+larger than 5 MiB, and lines that look like key entries. It cannot see into
+compressed files. CI runs the same hook on the whole tree. The hook is a
+second check, not the only check.
+
+## License
+
+Smac is licensed under the Mozilla Public License, version 2.0. See
+[LICENSE](LICENSE). If you contribute to Smac, you license your
+contribution under the same license.
