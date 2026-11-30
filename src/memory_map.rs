@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::layout::Region;
+use crate::layout::{ALIAS_REGION, HEAP_REGION, Region, STACK_REGION};
 use crate::mmu::{Access, GRANULE};
 
 /// Horizon kernel Result codes that the memory SVCs give, from the
@@ -25,6 +25,9 @@ pub const RESULT_INVALID_NEW_MEMORY_PERMISSION: u32 = 0xd801;
 /// InvalidCombination (module 1, description 116), from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 pub const RESULT_INVALID_COMBINATION: u32 = 0xe801;
+/// InvalidMemRange (module 1, description 110), from Ryujinx
+/// src/Ryujinx.Horizon.Common/KernelResult.cs.
+pub const RESULT_INVALID_MEMORY_REGION: u32 = 0xdc01;
 
 /// MemoryAttribute bits. Bits 5 and 6 are [S2] GPU attributes.
 pub const ATTRIBUTE_LOCKED: u32 = 1 << 0;
@@ -36,6 +39,8 @@ const ATTRIBUTE_ALL: u32 = 0x7f;
 
 /// MemoryState bit 8: svcSetMemoryPermission can change the permission.
 const FLAG_CAN_REPROTECT: u32 = 1 << 8;
+/// MemoryState bit 15: svcMapMemory can map the memory to another place.
+const FLAG_CAN_ALIAS: u32 = 1 << 15;
 /// MemoryState bit 24: svcSetMemoryAttribute can change Uncached.
 const FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
 /// MemoryState bit 27 ([17.0.0+]): svcSetMemoryAttribute can set
@@ -163,19 +168,38 @@ impl Block {
     }
 }
 
+/// The regions of an address space that the memory SVCs check.
+#[derive(Clone, Copy, Debug)]
+pub struct Regions {
+    pub alias: Region,
+    pub heap: Region,
+    pub stack: Region,
+}
+
+impl Regions {
+    /// The regions of a process (smac::layout).
+    pub const PROCESS: Regions = Regions {
+        alias: ALIAS_REGION,
+        heap: HEAP_REGION,
+        stack: STACK_REGION,
+    };
+}
+
 /// The memory map of the addresses in one address space. Addresses that
 /// no mapping covers are free.
 #[derive(Clone, Debug)]
 pub struct MemoryMap {
     address_space: Region,
+    regions: Regions,
     /// Mapped blocks by start address. They do not overlap.
     blocks: BTreeMap<u64, Block>,
 }
 
 impl MemoryMap {
-    pub fn new(address_space: Region) -> MemoryMap {
+    pub fn new(address_space: Region, regions: Regions) -> MemoryMap {
         MemoryMap {
             address_space,
+            regions,
             blocks: BTreeMap::new(),
         }
     }
@@ -297,9 +321,11 @@ impl MemoryMap {
         // between the parts: the default ignore mask of Eden
         // (DefaultMemoryIgnoreAttr) and the mask of Ryujinx.
         let check = RangeCheck {
+            state_mask: FLAG_CAN_REPROTECT,
             state: FLAG_CAN_REPROTECT,
             attribute_mask: ATTRIBUTE_ALL,
             attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
+            ..RangeCheck::ANY
         };
         if !self.check_range(address, end, check) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
@@ -344,9 +370,11 @@ impl MemoryMap {
         // and may differ between the parts. No other attribute is allowed.
         let ignored = changeable | ATTRIBUTE_DEVICE_SHARED;
         let check = RangeCheck {
+            state_mask: state,
             state,
             attribute_mask: ATTRIBUTE_ALL & !ignored,
             attribute_ignored: ignored,
+            ..RangeCheck::ANY
         };
         if !self.check_range(address, end, check) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
@@ -357,29 +385,149 @@ impl MemoryMap {
         Ok(())
     }
 
+    /// svcMapMemory: maps the `size` bytes at `src` to `dst` in the stack
+    /// region, or gives the Result code of the error. The source becomes
+    /// `---` with the Locked attribute (Switchbrew SVC page: MapMemory), and
+    /// the destination is Stack memory with read and write permission. The
+    /// checks are those of Ryujinx (Syscall.cs and KPageTableBase.cs, Map).
+    pub fn map_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), u32> {
+        let (dst_end, src_end) = self.check_map_arguments(dst, src, size)?;
+        let source = RangeCheck {
+            state_mask: FLAG_CAN_ALIAS,
+            state: FLAG_CAN_ALIAS,
+            permission_mask: PERMISSION_ALL,
+            permission: Permission::READ_WRITE.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: 0,
+            attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
+        };
+        let free = RangeCheck {
+            state_mask: u32::MAX,
+            state: MemoryState::FREE.0,
+            permission_mask: PERMISSION_ALL,
+            permission: Permission::NONE.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: 0,
+            attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
+        };
+        if !self.check_range(src, src_end, source) || !self.check_range(dst, dst_end, free) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.change(src, src_end, |block| {
+            block.permission = Permission::NONE;
+            block.attribute |= ATTRIBUTE_LOCKED;
+        });
+        self.map(dst, size, MemoryState::STACK, Permission::READ_WRITE);
+        Ok(())
+    }
+
+    /// svcUnmapMemory: undoes a svcMapMemory of `size` bytes from `src` to
+    /// `dst`, or gives the Result code of the error. `same_pages` tells if
+    /// the destination pages are the source pages; it runs after the
+    /// state checks. The checks are those of Ryujinx (Syscall.cs, and
+    /// KPageTableBase.cs and KPageTable.cs, Unmap and UnmapMemory).
+    pub fn unmap_memory(
+        &mut self,
+        dst: u64,
+        src: u64,
+        size: u64,
+        same_pages: impl FnOnce() -> bool,
+    ) -> Result<(), u32> {
+        let (dst_end, src_end) = self.check_map_arguments(dst, src, size)?;
+        let source = RangeCheck {
+            state_mask: FLAG_CAN_ALIAS,
+            state: FLAG_CAN_ALIAS,
+            permission_mask: PERMISSION_ALL,
+            permission: Permission::NONE.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: ATTRIBUTE_LOCKED,
+            attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
+        };
+        let stack = RangeCheck {
+            state_mask: u32::MAX,
+            state: MemoryState::STACK.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute_ignored: ATTRIBUTE_IPC_LOCKED | ATTRIBUTE_DEVICE_SHARED,
+            ..RangeCheck::ANY
+        };
+        if !self.check_range(src, src_end, source) || !self.check_range(dst, dst_end, stack) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        if !same_pages() {
+            return Err(RESULT_INVALID_MEMORY_REGION);
+        }
+        self.change(src, src_end, |block| {
+            block.permission = Permission::READ_WRITE;
+            block.attribute &= !ATTRIBUTE_LOCKED;
+        });
+        self.split_at(dst);
+        self.split_at(dst_end);
+        let starts: Vec<u64> = self
+            .blocks
+            .range(dst..dst_end)
+            .map(|(start, _)| *start)
+            .collect();
+        for start in starts {
+            self.blocks.remove(&start);
+        }
+        Ok(())
+    }
+
+    /// The argument checks of svcMapMemory and svcUnmapMemory, in the order
+    /// of Ryujinx (Syscall.cs): aligned addresses, an aligned size that is
+    /// not zero, ranges that do not wrap, a source in the address space,
+    /// and a destination in the stack region and outside the heap and
+    /// alias regions. Gives the ends of the ranges.
+    fn check_map_arguments(&self, dst: u64, src: u64, size: u64) -> Result<(u64, u64), u32> {
+        if !(dst | src).is_multiple_of(GRANULE) {
+            return Err(RESULT_INVALID_ADDRESS);
+        }
+        if !size.is_multiple_of(GRANULE) || size == 0 {
+            return Err(RESULT_INVALID_SIZE);
+        }
+        let (Some(dst_end), Some(src_end)) = (dst.checked_add(size), src.checked_add(size)) else {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        };
+        if !self.contains(src, src_end) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        let Regions { alias, heap, stack } = self.regions;
+        let overlaps = |region: Region| dst < region.end() && region.start < dst_end;
+        if dst < stack.start || dst_end > stack.end() || overlaps(heap) || overlaps(alias) {
+            return Err(RESULT_INVALID_MEMORY_REGION);
+        }
+        Ok((dst_end, src_end))
+    }
+
     /// True if `address..end` is in the address space.
     fn contains(&self, address: u64, end: u64) -> bool {
         address >= self.address_space.start && end <= self.address_space.end() && address < end
     }
 
     /// True if `address..end` has one state and one permission, and:
-    /// - the state has all the flags in `check.state`;
-    /// - no part has an attribute in `check.attribute_mask`;
+    /// - the state, masked with `check.state_mask`, is `check.state`;
+    /// - the permission, masked with `check.permission_mask`, is
+    ///   `check.permission`;
+    /// - in each part, the attributes masked with `check.attribute_mask`
+    ///   are `check.attribute`;
     /// - the parts have the same attributes, other than those in
     ///   `check.attribute_ignored`.
     ///
-    /// Free memory is a state with no flags.
+    /// These are the checks of Ryujinx CheckRange (KPageTableBase.cs). Free
+    /// memory is a state with no flags.
     fn check_range(&self, address: u64, end: u64, check: RangeCheck) -> bool {
         let parts = self.parts(address, end);
         let first = parts[0];
         let same = |part: &MemoryInfo| {
             part.state == first.state
                 && part.permission == first.permission
-                && part.attribute & check.attribute_mask == 0
+                && part.attribute & check.attribute_mask == check.attribute
                 && part.attribute | check.attribute_ignored
                     == first.attribute | check.attribute_ignored
         };
-        first.state.0 & check.state == check.state && parts.iter().all(same)
+        first.state.0 & check.state_mask == check.state
+            && first.permission.0 & check.permission_mask == check.permission
+            && parts.iter().all(same)
     }
 
     /// The blocks and free gaps that overlap `address..end`, in address
@@ -477,13 +625,32 @@ fn check_address_and_size(address: u64, size: u64) -> Result<u64, u32> {
 /// What `MemoryMap::check_range` checks.
 #[derive(Clone, Copy)]
 struct RangeCheck {
-    /// Flags that the state must have.
+    state_mask: u32,
     state: u32,
-    /// Attributes that no part may have.
+    permission_mask: u32,
+    permission: u32,
     attribute_mask: u32,
-    /// Attributes that may be set and may differ between the parts.
+    attribute: u32,
+    /// Attributes that may differ between the parts.
     attribute_ignored: u32,
 }
+
+impl RangeCheck {
+    /// A check that each range passes, if it has one state and one
+    /// permission.
+    const ANY: RangeCheck = RangeCheck {
+        state_mask: 0,
+        state: 0,
+        permission_mask: 0,
+        permission: 0,
+        attribute_mask: 0,
+        attribute: 0,
+        attribute_ignored: 0,
+    };
+}
+
+/// The bits of a user memory permission: read, write and execute.
+const PERMISSION_ALL: u32 = 0b111;
 
 fn same_kind(a: &MemoryInfo, b: &MemoryInfo) -> bool {
     (a.state, a.permission, a.attribute) == (b.state, b.permission, b.attribute)
@@ -498,10 +665,26 @@ mod tests {
         size: 0x1000_0000,
     };
 
+    /// The stack region holds the stack mappings of `map()`.
+    const REGIONS: Regions = Regions {
+        alias: Region {
+            start: 0x1c00_0000,
+            size: 0x100_0000,
+        },
+        heap: Region {
+            start: 0x1d00_0000,
+            size: 0x100_0000,
+        },
+        stack: Region {
+            start: 0x1800_0000,
+            size: 0x100_0000,
+        },
+    };
+
     /// Code r-x and r--, CodeData rw-, then two stack mappings, one after
     /// the other.
     fn map() -> MemoryMap {
-        let mut map = MemoryMap::new(SPACE);
+        let mut map = MemoryMap::new(SPACE, REGIONS);
         map.map(
             0x1000_0000,
             0x2000,
@@ -726,7 +909,7 @@ mod tests {
             .unwrap();
         // CodeData next to a Normal block with the same permission: two
         // states.
-        let mut two_states = MemoryMap::new(SPACE);
+        let mut two_states = MemoryMap::new(SPACE, REGIONS);
         two_states.map(0x1000_0000, 0x1000, MemoryState::CODE_DATA, rw);
         two_states.map(0x1000_1000, 0x1000, MemoryState::NORMAL, rw);
         assert_eq!(
@@ -765,9 +948,8 @@ mod tests {
         second.head = false;
         map.blocks.insert(0x1000_4000, second);
         let check = |ignored| RangeCheck {
-            state: 0,
-            attribute_mask: 0,
             attribute_ignored: ignored,
+            ..RangeCheck::ANY
         };
         assert!(!map.check_range(0x1000_3000, 0x1000_6000, check(0)));
         assert!(map.check_range(0x1000_3000, 0x1000_6000, check(ATTRIBUTE_UNCACHED)));
@@ -822,7 +1004,7 @@ mod tests {
             map.set_attribute(0x1000_0000, 0x1000, locked, locked),
             Err(0xd401)
         );
-        let mut heap = MemoryMap::new(SPACE);
+        let mut heap = MemoryMap::new(SPACE, REGIONS);
         heap.map(
             0x1000_0000,
             0x1000,
@@ -849,7 +1031,7 @@ mod tests {
 
     #[test]
     fn set_attribute_sets_and_clears_uncached() {
-        let mut heap = MemoryMap::new(SPACE);
+        let mut heap = MemoryMap::new(SPACE, REGIONS);
         heap.map(
             0x1000_0000,
             0x2000,
@@ -878,6 +1060,88 @@ mod tests {
             .unwrap();
         assert_eq!(range(&map, 0x1000_3000), (0x1000_3000, 0x2000));
         assert_eq!(map.query(0x1000_3000).attribute, 0x10);
+    }
+
+    /// A map with heap pages to map into the stack region.
+    fn heap_map() -> MemoryMap {
+        let mut map = map();
+        let heap = REGIONS.heap.start;
+        map.map(heap, 0x4000, MemoryState::NORMAL, Permission::READ_WRITE);
+        map
+    }
+
+    #[test]
+    fn map_memory_locks_the_source_and_maps_stack_memory() {
+        let mut map = heap_map();
+        let (heap, stack) = (REGIONS.heap.start, REGIONS.stack.start + 0x10_0000);
+        map.map_memory(stack, heap, 0x2000).unwrap();
+        let source = map.query(heap);
+        assert_eq!((source.address, source.size), (heap, 0x2000));
+        assert_eq!((source.permission, source.attribute), (Permission::NONE, 1));
+        let destination = map.query(stack);
+        assert_eq!((destination.address, destination.size), (stack, 0x2000));
+        assert_eq!(destination.state, MemoryState::STACK);
+        assert_eq!(destination.permission, Permission::READ_WRITE);
+        // Back.
+        map.unmap_memory(stack, heap, 0x2000, /* same_pages= */ || true)
+            .unwrap();
+        assert_eq!(range(&map, heap), (heap, 0x4000));
+        assert_eq!(map.query(heap).attribute, 0);
+        assert_eq!(map.query(stack).state, MemoryState::FREE);
+    }
+
+    /// The checks of Ryujinx, with its Result codes.
+    #[test]
+    fn map_memory_errors() {
+        let mut map = heap_map();
+        let heap = REGIONS.heap.start;
+        let stack = REGIONS.stack.start + 0x10_0000;
+        assert_eq!(map.map_memory(stack + 1, heap, 0x1000), Err(0xcc01));
+        assert_eq!(map.map_memory(stack, heap, 0), Err(0xca01));
+        assert_eq!(map.map_memory(stack, u64::MAX - 0xfff, 0x2000), Err(0xd401));
+        assert_eq!(map.map_memory(stack, 0x0fff_f000, 0x1000), Err(0xd401));
+        // The destination is not all in the stack region, or is in the
+        // heap or alias region.
+        let stack_end = REGIONS.stack.end();
+        assert_eq!(
+            map.map_memory(stack_end - 0x1000, heap, 0x2000),
+            Err(0xdc01)
+        );
+        assert_eq!(map.map_memory(heap + 0x8000, heap, 0x1000), Err(0xdc01));
+        assert_eq!(
+            map.map_memory(REGIONS.alias.start, heap, 0x1000),
+            Err(0xdc01)
+        );
+        // Code cannot be mapped (no FlagCanAlias), and the destination must
+        // be free: the stack mappings of `map()` are there.
+        assert_eq!(map.map_memory(stack, 0x1000_0000, 0x1000), Err(0xd401));
+        assert_eq!(
+            map.map_memory(REGIONS.stack.start, heap, 0x1000),
+            Err(0xd401)
+        );
+        // The source must be read and write.
+        map.map_memory(stack, heap, 0x1000).unwrap();
+        assert_eq!(map.map_memory(stack + 0x1000, heap, 0x1000), Err(0xd401));
+    }
+
+    #[test]
+    fn unmap_memory_errors() {
+        let mut map = heap_map();
+        let heap = REGIONS.heap.start;
+        let stack = REGIONS.stack.start + 0x10_0000;
+        // Nothing is mapped yet.
+        assert_eq!(
+            map.unmap_memory(stack, heap, 0x1000, /* same_pages= */ || true),
+            Err(0xd401)
+        );
+        map.map_memory(stack, heap, 0x1000).unwrap();
+        // Other pages: InvalidMemRange, and nothing changes.
+        assert_eq!(
+            map.unmap_memory(stack, heap, 0x1000, /* same_pages= */ || false),
+            Err(0xdc01)
+        );
+        assert_eq!(map.query(stack).state, MemoryState::STACK);
+        assert_eq!(map.query(heap).attribute, 1);
     }
 
     #[test]

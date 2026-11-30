@@ -39,6 +39,12 @@ pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 /// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
 pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
 
+/// svcMapMemory and svcUnmapMemory (`svc 0x4` and `svc 0x5` in libnx
+/// svc.s). X0 is the destination, X1 the source and X2 the size. W0
+/// returns a Result code.
+pub const SVC_MAP_MEMORY: u16 = 0x04;
+pub const SVC_UNMAP_MEMORY: u16 = 0x05;
+
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
 /// returns a Result code, and W1 the PageInfo.
@@ -151,6 +157,13 @@ pub trait UserMemory {
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
+
+    /// svcMapMemory of `size` bytes from `src` to `dst`: changes the memory
+    /// map and the page tables, and gives the Result code.
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
+
+    /// svcUnmapMemory of `size` bytes mapped from `src` to `dst`.
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -172,6 +185,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         (**self).set_attribute(va, size, mask, value)
+    }
+
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        (**self).map_memory(dst, src, size)
+    }
+
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        (**self).unmap_memory(dst, src, size)
     }
 }
 
@@ -216,6 +237,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
     Some(match number {
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_MAP_MEMORY => "MapMemory",
+        SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_SLEEP_THREAD => "SleepThread",
@@ -335,6 +358,23 @@ impl<M: UserMemory> Kernel<M> {
         let mask = vcpu.reg(Reg::x(2))? as u32;
         let value = vcpu.reg(Reg::x(3))? as u32;
         let result = self.memory.set_attribute(address, size, mask, value)?;
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    fn map_or_unmap_memory(&mut self, vcpu: &mut Vcpu<'_>, map: bool) -> Result<Control, Error> {
+        let dst = vcpu.reg(Reg::x(0))?;
+        let src = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?;
+        let result = if map {
+            self.memory.map_memory(dst, src, size)?
+        } else {
+            self.memory.unmap_memory(dst, src, size)?
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
     }
@@ -681,6 +721,8 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
             }
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
+            SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true),
+            SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false),
             SVC_QUERY_MEMORY => self.query_memory(vcpu),
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
             SVC_GET_INFO => self.get_info(vcpu),
@@ -775,7 +817,8 @@ mod tests {
         }
 
         fn query(&self, _va: u64) -> MemoryInfo {
-            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE).query(0)
+            let regions = crate::memory_map::Regions::PROCESS;
+            crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE, regions).query(0)
         }
 
         fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
@@ -783,6 +826,14 @@ mod tests {
         }
 
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unmap_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
     }

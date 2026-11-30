@@ -12,7 +12,9 @@ use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, V
 use crate::kernel::{RESULT_SUCCESS, UserMemory};
 use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
-use crate::memory_map::{ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission};
+use crate::memory_map::{
+    ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
+};
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::{boot, vectors};
 
@@ -36,6 +38,12 @@ const TLB_FLUSH_OFFSET: u64 = BOOT_OFFSET + 0x10;
 pub const TLB_FLUSH_RETURN: u64 = KERNEL_CODE + TLB_FLUSH_OFFSET;
 
 const TLB_FLUSH_WORDS: [u32; 4] = [0xd508_831f, 0xd503_3b9f, 0xd503_3fdf, 0xd69f_03e0];
+
+/// The size of the guest memory for the page tables: room for 4096
+/// tables. New mappings, for example of svcMapMemory, can add tables. The
+/// memory is read-only for the guest, so the host gets each page only when
+/// it writes a table there.
+const TABLE_MEMORY_SIZE: usize = 16 << 20;
 
 /// EL1h with D, A, I and F masked: the state of the vCPU at the boot stub.
 const CPSR_EL1H: u64 = 0x3c5;
@@ -78,9 +86,9 @@ impl<'vm> Process<'vm> {
             block.write(ipa, &mapping.bytes)?;
             blocks.push(block);
         }
-        let table_size = block_size(tables.size()) as usize;
-        let mut table_memory = GuestMemory::new(vm, tables.root(), table_size, Permissions::READ)?;
-        table_memory.write(tables.root(), &tables.bytes())?;
+        let mut table_memory =
+            GuestMemory::new(vm, tables.root(), TABLE_MEMORY_SIZE, Permissions::READ)?;
+        write_tables(&mut table_memory, &tables)?;
         Ok(Process {
             vm,
             memory: ProcessMemory::new(tables, table_memory, blocks, memory_map(image)),
@@ -133,10 +141,22 @@ impl<'vm> Process<'vm> {
     }
 }
 
+/// Writes `tables` to their guest memory.
+fn write_tables(memory: &mut GuestMemory<'_>, tables: &PageTables) -> Result<(), Error> {
+    if tables.size() > memory.size() as u64 {
+        return Err(Error::Unsupported(format!(
+            "page tables of {:#x} bytes, more than the {:#x} bytes of their memory",
+            tables.size(),
+            memory.size()
+        )));
+    }
+    memory.write(tables.root(), &tables.bytes())
+}
+
 /// The memory map of the image, with the state of each mapping and the
 /// permission that its access gives EL0.
 fn memory_map(image: &Image) -> MemoryMap {
-    let mut map = MemoryMap::new(ADDRESS_SPACE);
+    let mut map = MemoryMap::new(ADDRESS_SPACE, Regions::PROCESS);
     for mapping in &image.mappings {
         let permission = Permission::of_access(mapping.access);
         map.map(mapping.va, mapping.size, mapping.state, permission);
@@ -294,9 +314,51 @@ impl UserMemory for ProcessMemory<'_> {
             .expect("the memory map accepts only permissions with an access");
         let mut tables = self.tables.borrow_mut();
         tables.protect(va, size, access).map_err(Error::Map)?;
-        self.table_memory
+        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        if let Err(result) = self.map.borrow_mut().map_memory(dst, src, size) {
+            return Ok(result);
+        }
+        // The destination pages are the source pages, at another address.
+        let mut tables = self.tables.borrow_mut();
+        for offset in (0..size).step_by(GRANULE as usize) {
+            let source = tables
+                .translate(src + offset)
+                .expect("the memory map has the source pages");
+            tables
+                .map(dst + offset, source.ipa, GRANULE, Access::UserReadWrite)
+                .map_err(Error::Map)?;
+        }
+        let none = Permission::NONE.user_access().expect("--- has an access");
+        tables.protect(src, size, none).map_err(Error::Map)?;
+        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
+        let same_pages = || {
+            let tables = self.tables.borrow();
+            let ipa = |va| tables.translate(va).map(|translation| translation.ipa);
+            (0..size)
+                .step_by(GRANULE as usize)
+                .all(|offset| ipa(dst + offset) == ipa(src + offset))
+        };
+        if let Err(result) = self
+            .map
             .borrow_mut()
-            .write(tables.root(), &tables.bytes())?;
+            .unmap_memory(dst, src, size, same_pages)
+        {
+            return Ok(result);
+        }
+        let mut tables = self.tables.borrow_mut();
+        tables.unmap(dst, size).map_err(Error::Map)?;
+        tables
+            .protect(src, size, Access::UserReadWrite)
+            .map_err(Error::Map)?;
+        write_tables(&mut self.table_memory.borrow_mut(), &tables)?;
         Ok(RESULT_SUCCESS)
     }
 

@@ -500,6 +500,54 @@ guest_program!(
 
 guest_program!(read_a_timer_control_register, "    mrs  x0, cntp_ctl_el0");
 
+// svcMapMemory (0x4) and svcUnmapMemory (0x5): X0 is the destination, X1
+// the source, X2 the size. Heap pages A and B at 0x2000000000 and
+// 0x2000001000 go to 0x2201000000 and 0x2201001000 in the stack region,
+// after the main thread stack.
+guest_program!(
+    map_heap_to_the_stack_region,
+    "    movz x19, #0x20, lsl #32 // heap page A",
+    "    add  x25, x19, #0x1000   // heap page B",
+    "    movz x20, #0x22, lsl #32",
+    "    movk x20, #0x0100, lsl #16 // stack region + 16 MiB",
+    "    add  x26, x20, #0x1000",
+    "    mov  x0, x20",
+    "    mov  x1, x19",
+    "    mov  x2, #0x1000",
+    "    svc  #0x04",
+    "    mov  x21, x0",
+    "    mov  x0, x26",
+    "    mov  x1, x25",
+    "    mov  x2, #0x1000",
+    "    svc  #0x04",
+    "    mov  x9, #0x5a",
+    "    str  x9, [x20]           // through the new address",
+    "    mov  x0, x20",
+    "    mov  x1, x25             // page B is not the source of x20",
+    "    mov  x2, #0x1000",
+    "    svc  #0x05",
+    "    mov  x22, x0",
+    "    mov  x0, x20",
+    "    mov  x1, x19",
+    "    mov  x2, #0x1000",
+    "    svc  #0x05",
+    "    mov  x23, x0",
+    "    ldr  x24, [x19]          // the source has the data",
+    "    svc  #0x07",
+);
+
+guest_program!(
+    read_a_mapped_source,
+    "    movz x19, #0x20, lsl #32",
+    "    ldr  x9, [x19]           // the TLB now has the source as readable",
+    "    movz x0, #0x22, lsl #32",
+    "    movk x0, #0x0100, lsl #16",
+    "    mov  x1, x19",
+    "    mov  x2, #0x1000",
+    "    svc  #0x04",
+    "    ldr  x9, [x19]           // a permission fault: the source is ---",
+);
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -1016,6 +1064,30 @@ mod needs_vm {
             run.result.unwrap_err().to_string(),
             "unimplemented EL0 read of system register S3_3_C14_C2_1"
         );
+    }
+
+    /// Results: map 0 (twice), unmap with the wrong source InvalidMemRange
+    /// (0xdc01, Ryujinx), unmap 0, and the data that went through the new
+    /// address.
+    #[test]
+    fn map_memory_maps_heap_pages_into_the_stack_region() {
+        let run = run_nro(&nro(super::map_heap_to_the_stack_region())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[21..25], [0, 0xdc01, 0, 0x5a]);
+    }
+
+    /// The first read puts the source in the TLB as readable. The read
+    /// after svcMapMemory faults, so the TLB entry is gone.
+    #[test]
+    fn el0_cannot_read_the_source_of_a_mapping() {
+        let (entry, syndrome, address) =
+            exception(run_nro(&nro(super::read_a_mapped_source())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert_eq!(address, HEAP_REGION.start);
     }
 
     #[test]
