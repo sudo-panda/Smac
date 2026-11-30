@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Rejects a commit that adds keys, game containers, game folders or large
+# files to the repository. This hook is a second check of the clean rule in
+# README.md, not the only check.
+#
+# Enable it once per clone: git config core.hooksPath .githooks
+
+set -euo pipefail
+
+# Compare bytes, not characters. With a UTF-8 locale, tr fails on a path
+# that is not valid UTF-8.
+export LC_ALL=C
+
+max_bytes=$((5 * 1024 * 1024))
+
+if against=$(git rev-parse --verify --quiet HEAD); then
+	:
+else
+	# The first commit has no HEAD. Compare with the empty tree.
+	against=$(git hash-object -t tree /dev/null)
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/smac-pre-commit.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+failed=0
+reject() {
+	printf 'pre-commit: %s: %s\n' "$1" "$2" >&2
+	failed=1
+}
+
+# One record for each added, modified or type-changed path in the index:
+# ":<old mode> <new mode> <old object> <new object> <status>" NUL "<path>" NUL.
+# A rename shows as an added path. --ignore-submodules=none also lists
+# submodules that .gitmodules marks "ignore = all".
+git diff-index --cached --raw -z --no-renames --ignore-submodules=none \
+	--diff-filter=AMT "$against" >"$work/changes"
+
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+	read -r _ new_mode _ new_object _ <<<"$meta"
+	lower_path=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
+
+	case "$lower_path" in
+	*.keys | *.nca | *.nsp | *.nsz | *.xci | *.xcz | *.rdc)
+		reject "$path" "this file type is not allowed (keys, game containers, GPU captures)"
+		;;
+	esac
+
+	# A submodule or a symbolic link can have the folder name as its path.
+	case "$path" in
+	tests/homebrew/*) ;;
+	*)
+		case "$lower_path" in
+		exefs | exefs/* | */exefs | */exefs/* | romfs | romfs/* | */romfs | */romfs/*)
+			reject "$path" "exefs/ and romfs/ folders are allowed only under tests/homebrew/"
+			;;
+		esac
+		;;
+	esac
+
+	# Mode 160000 is a submodule commit, not a file in this repository.
+	if [ "$new_mode" = 160000 ]; then
+		continue
+	fi
+
+	size=$(git cat-file -s "$new_object")
+	if [ "$size" -gt "$max_bytes" ]; then
+		reject "$path" "the file has $size bytes; the limit is $max_bytes bytes (5 MiB)"
+		continue
+	fi
+
+	# A key file entry is a name, "=", and 32 or more hex digits, for example
+	# "header_key = " and then the key. tr removes NUL bytes, so that a key
+	# in binary or UTF-16 content is found too. The message gives the line
+	# numbers but not the lines, so that a key does not go into the terminal
+	# log.
+	git cat-file blob "$new_object" >"$work/blob"
+	key_lines=$(tr -d '\000' <"$work/blob" | awk '
+		BEGIN {
+			re = "[A-Za-z0-9_]+[ \t]*=[ \t]*"
+			for (i = 0; i < 32; i++) re = re "[0-9A-Fa-f]"
+		}
+		$0 ~ re { lines = lines (lines == "" ? "" : ",") NR }
+		END { if (lines != "") print lines }
+	')
+	if [ -n "$key_lines" ]; then
+		reject "$path" "line $key_lines looks like a key entry (name = 32 or more hex digits)"
+	fi
+done <"$work/changes"
+
+if [ "$failed" -ne 0 ]; then
+	printf 'pre-commit: commit rejected. Smac must not contain keys or game data.\n' >&2
+	exit 1
+fi

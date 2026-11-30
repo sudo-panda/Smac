@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Apple silicon macOS: the Cargo runner signs with codesign, and the
+    # entitlement test runs only on aarch64 macOS.
+    runs-on: macos-latest
+    steps:
+      # Plain git instead of a checkout action, so that the workflow has no
+      # third-party dependency and no version outside the pins files.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git init --quiet .
+          git -c "http.extraHeader=Authorization: basic $auth" fetch --quiet \
+            --depth 1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --quiet FETCH_HEAD
+
+      # The pre-commit hook compares the index with HEAD. On an orphan branch
+      # HEAD has no commit, so the hook checks every file in the tree.
+      - name: Clean rule
+        run: |
+          git checkout --quiet --orphan clean-rule-check
+          .githooks/pre-commit
+          git checkout --quiet --detach "$GITHUB_SHA"
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # GitHub-hosted Apple silicon runners are VMs without nested
+      # virtualization, so hv_vm_create fails there with HV_UNSUPPORTED. On
+      # these runners kern.hv_support is 0 or does not exist.
+      - name: Test
+        run: |
+          hv_support=$(sysctl -n kern.hv_support 2>/dev/null || echo 0)
+          echo "kern.hv_support = $hv_support"
+          if [ "$hv_support" = 1 ]; then
+            cargo test --locked --workspace
+          else
+            echo "::notice title=VM tests skipped::This runner has no Hypervisor.framework support (kern.hv_support = $hv_support). Tests with needs_vm in their name do not run."
+            cargo test --locked --workspace -- --skip needs_vm
+          fi

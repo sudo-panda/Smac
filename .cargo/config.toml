@@ -1,0 +1,5 @@
+# Sign each binary that cargo runs (cargo run, cargo test) with the
+# hypervisor entitlement. A relative path here is relative to the folder
+# that contains .cargo/.
+[target.aarch64-apple-darwin]
+runner = "scripts/sign-and-run.sh"

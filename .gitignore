@@ -1,0 +1,17 @@
+target/
+.DS_Store
+
+# Keys, game containers and GPU captures never go into the repository.
+*.keys
+*.nca
+*.nsp
+*.nsz
+*.xci
+*.xcz
+*.rdc
+
+# Game folders are allowed only for test homebrew that we build from source.
+exefs/
+romfs/
+!/tests/homebrew/**/exefs/
+!/tests/homebrew/**/romfs/
