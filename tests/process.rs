@@ -161,6 +161,29 @@ guest_program!(
 );
 
 guest_program!(
+    read_only_then_read_write_then_none,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #1",
+    "    svc  #0x02",
+    "    ldr  x9, [x19]           // the TLB now has the page as read-only",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #3",
+    "    svc  #0x02",
+    "    mov  x20, x0",
+    "    str  x19, [x19]          // writable again",
+    "    ldr  x21, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0",
+    "    svc  #0x02",
+    "    ldr  x9, [x19]           // a permission fault: no access",
+);
+
+guest_program!(
     set_permission_errors,
     "    movz x9, #0x800, lsl #16 // CODE_START: the text",
     "    mov  x0, x9",
@@ -313,6 +336,14 @@ guest_program!(
     "    mov  x0, x19",
     "    svc  #0x21",
     "    mov  x20, x0",
+    "    mov  w10, #4             // then a CMIF request: type 4, 8 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // command 0",
     "    mov  x0, x19",
     "    svc  #0x21",
     "    mov  x21, x0             // the session stays closed",
@@ -351,6 +382,61 @@ guest_program!(
     "3:  mov  x19, x0",
     "    svc  #0x07",
     "2:  .asciz \"sm:\"",
+);
+
+// A CMIF control message to sm:: HIPC type 5, 8 raw words, and the CMIF
+// header at offset 16 with the method ID in W11.
+guest_program!(
+    query_pointer_buffer_size,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mov  x19, x1",
+    "    mov  w11, #3             // QueryPointerBufferSize",
+    "    bl   2f",
+    "    mov  x20, x0             // the Result of svcSendSyncRequest",
+    "    ldr  w21, [x9, #16]      // \"SFCO\"",
+    "    ldr  w22, [x9, #24]      // the CMIF Result",
+    "    ldrh w23, [x9, #32]      // the u16 output",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    mov  w10, #5",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16",
+    "    str  w10, [x9, #16]",
+    "    str  w11, [x9, #24]",
+    "    mov  x0, x19",
+    "    mov  x12, x30",
+    "    svc  #0x21",
+    "    ret  x12",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    unimplemented_control_command,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #5",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // ConvertCurrentObjectToDomain",
+    "    mov  x0, x1",
+    "    svc  #0x21",
+    "1:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    connect_with_an_11_byte_name,
+    "    adr  x1, 1f",
+    "    svc  #0x1f",
+    "1:  .asciz \"elevenchars\"",
 );
 
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
@@ -732,6 +818,75 @@ mod needs_vm {
         let run = run_nro(&nro(super::fill_the_handle_table())).unwrap();
         let registers = run.result.unwrap();
         assert_eq!(registers.x[19..21], [0xd201, 1023]);
+    }
+
+    /// After read-only, the TLB has the page as read-only. Back to read and
+    /// write, a write works. With no access, a read faults.
+    #[test]
+    fn set_memory_permission_back_to_read_write_and_to_none() {
+        let (entry, syndrome, address) =
+            exception(run_nro(&nro(super::read_only_then_read_write_then_none())).unwrap());
+        assert_eq!(entry, LOWER_EL_AARCH64_SYNCHRONOUS);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(!syndrome.is_write());
+        assert_eq!(address, NRO_DATA_VA);
+    }
+
+    /// The reply: ResultSuccess, "SFCO", CMIF Result 0, and the u16 size,
+    /// 0x8000 for sm: (the default of the service framework).
+    #[test]
+    fn query_pointer_buffer_size_gives_the_size_of_the_service() {
+        let run = run_nro(&nro(super::query_pointer_buffer_size())).unwrap();
+        let registers = run.result.unwrap();
+        let sfco = u32::from_le_bytes(*b"SFCO").into();
+        assert_eq!(registers.x[20..24], [0, sfco, 0, 0x8000]);
+    }
+
+    #[test]
+    fn other_control_commands_are_unimplemented() {
+        let run = run_nro(&nro(super::unimplemented_control_command())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented sm: control command 0"
+        );
+    }
+
+    #[test]
+    fn kernel_traces_only_ipc_messages() {
+        let trace = Trace {
+            svc: false,
+            ipc: true,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines, ["ipc sm: close"]);
+    }
+
+    #[test]
+    fn kernel_traces_only_svcs() {
+        let trace = Trace {
+            svc: true,
+            ipc: false,
+        };
+        let (run, lines) = run_nro_with_trace(&nro(super::close_session()), trace).unwrap();
+        run.result.unwrap();
+        assert_eq!(lines.len(), 5);
+        assert!(
+            lines.iter().all(|line| line.starts_with("svc ")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn port_name_of_11_bytes_is_looked_up() {
+        let run = run_nro(&nro(super::connect_with_an_11_byte_name())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented named port elevenchars"
+        );
     }
 
     #[test]

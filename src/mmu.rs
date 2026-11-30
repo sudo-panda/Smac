@@ -723,6 +723,25 @@ mod tests {
     }
 
     #[test]
+    fn protect_back_to_read_and_write_and_to_no_access() {
+        let mut tables = PageTables::new(0x4000_0000).unwrap();
+        tables
+            .map(0x10_0000, 0x50_0000, 0x1000, Access::UserReadWrite)
+            .unwrap();
+        let access = |tables: &PageTables| tables.translate(0x10_0000).unwrap().access;
+        tables
+            .protect(0x10_0000, 0x1000, Access::UserReadOnly)
+            .unwrap();
+        tables
+            .protect(0x10_0000, 0x1000, Access::UserReadWrite)
+            .unwrap();
+        assert_eq!(access(&tables), Access::UserReadWrite);
+        tables.protect(0x10_0000, 0x1000, Access::ReadOnly).unwrap();
+        assert_eq!(access(&tables), Access::ReadOnly);
+        assert!(!access(&tables).user_can_read());
+    }
+
+    #[test]
     fn protect_of_an_unmapped_page_changes_nothing() {
         let mut tables = PageTables::new(0x4000_0000).unwrap();
         tables
