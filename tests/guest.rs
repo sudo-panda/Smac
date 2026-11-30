@@ -168,6 +168,17 @@ guest_program!(
     "    hvc  #0",
 );
 
+// Programs for run_el0_guest.
+
+guest_program!(el0_breakpoint, "brk #5");
+
+guest_program!(
+    el0_store_to_el1_page,
+    "    movz x1, #0x4002, lsl #16  // the vector table page",
+    "    str  x0, [x1]",
+    "    brk  #6",
+);
+
 guest_program!(
     named_label_loop,
     "    movz x0, #3",
@@ -248,13 +259,15 @@ mod needs_vm {
 
     use super::common::{
         CODE_VA, CPSR_EL1H, DATA_VA, DEADLINE, LOAD_IPA, NO_MEMORY_VA, NoHostCalls, REMAPPED_IPA,
-        REMAPPED_VA, Registers, UNMAPPED_VA, run_guest, run_guest_with_mmu,
+        REMAPPED_VA, Registers, UNMAPPED_VA, VECTORS_IPA, run_el0_guest, run_guest,
+        run_guest_with_mmu,
     };
     use super::{
-        add_through_host, adrp_and_adr, breakpoint, counting_loop, el1_registers,
-        load_from_unmapped_ipa, mmu_jump_to_data, mmu_load_from_unmapped_va, mmu_reads_and_writes,
-        mmu_store_to_code, mmu_store_to_remapped_va, mmu_store_without_memory,
-        store_to_unmapped_ipa, sum_of_table, unaligned_load, wait_10_seconds,
+        add_through_host, adrp_and_adr, breakpoint, counting_loop, el0_breakpoint,
+        el0_store_to_el1_page, el1_registers, load_from_unmapped_ipa, mmu_jump_to_data,
+        mmu_load_from_unmapped_va, mmu_reads_and_writes, mmu_store_to_code,
+        mmu_store_to_remapped_va, mmu_store_without_memory, store_to_unmapped_ipa, sum_of_table,
+        unaligned_load, wait_10_seconds,
     };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
@@ -419,6 +432,10 @@ mod needs_vm {
     /// SP_ELx (offset 0x200): the guests run in EL1h.
     const EL1H_SYNCHRONOUS: u16 = 4;
 
+    /// The vector entry for a synchronous exception from EL0 in AArch64
+    /// (offset 0x400).
+    const EL0_SYNCHRONOUS: u16 = 8;
+
     #[test]
     fn breakpoint_is_a_guest_exception() {
         let (entry, syndrome, _, pc) = guest_exception(breakpoint());
@@ -547,5 +564,29 @@ mod needs_vm {
                 .contains("write at address 0x48001010, IPA 0x49000010"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn el0_breakpoint_goes_to_the_lower_el_vector() {
+        let (entry, syndrome, _, pc) =
+            exception_from(run_el0_guest(el0_breakpoint(), &mut NoHostCalls));
+        assert_eq!(entry, EL0_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), 0x3c);
+        assert_eq!(syndrome.0 & 0xffff, 5);
+        assert_eq!(pc, CODE_VA);
+    }
+
+    #[test]
+    fn el0_cannot_write_an_el1_page() {
+        let (entry, syndrome, address, pc) =
+            exception_from(run_el0_guest(el0_store_to_el1_page(), &mut NoHostCalls));
+        assert_eq!(entry, EL0_SYNCHRONOUS);
+        assert_eq!(syndrome.exception_class(), EC_DATA_ABORT_LOWER);
+        assert_eq!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Permission { level: 3 })
+        );
+        assert!(syndrome.is_write());
+        assert_eq!((address, pc), (VECTORS_IPA, CODE_VA + 4));
     }
 }

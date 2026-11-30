@@ -16,7 +16,7 @@ use smac::hv::{
     run_until_stop,
 };
 use smac::mmu::{self, Access, PageTables};
-use smac::vectors;
+use smac::{boot, vectors};
 
 /// The IPA where `run_guest` loads a program.
 pub const LOAD_IPA: u64 = 0x4000_0000;
@@ -51,25 +51,38 @@ pub struct Registers {
     pub cpsr: u64,
 }
 
-/// The stage 1 tables of `run_guest_with_mmu`.
-fn stage_1_tables() -> PageTables {
+/// The address of the boot stub (`smac::boot`), in the page of the vector
+/// table.
+pub const BOOT_VA: u64 = VECTORS_IPA + 0x800;
+
+/// How `run` starts a guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// EL1h with the MMU off.
+    MmuOff,
+    /// EL1h with the MMU on.
+    El1,
+    /// EL0 with the MMU on, through the boot stub.
+    El0,
+}
+
+/// The stage 1 tables of `run_guest_with_mmu` and `run_el0_guest`. For EL0,
+/// the code and data pages are user pages.
+fn stage_1_tables(mode: Mode) -> PageTables {
+    let (code, data) = if mode == Mode::El0 {
+        (Access::UserReadExecute, Access::UserReadWrite)
+    } else {
+        (Access::ReadExecute, Access::ReadWrite)
+    };
     let page = mmu::GRANULE;
     let mut tables = PageTables::new(TABLES_IPA).unwrap();
-    tables
-        .map_identity(CODE_VA, page, Access::ReadExecute)
-        .unwrap();
-    tables
-        .map_identity(DATA_VA, 2 * page, Access::ReadWrite)
-        .unwrap();
+    tables.map_identity(CODE_VA, page, code).unwrap();
+    tables.map_identity(DATA_VA, 2 * page, data).unwrap();
     tables
         .map_identity(VECTORS_IPA, page, Access::ReadExecute)
         .unwrap();
-    tables
-        .map_identity(NO_MEMORY_VA, page, Access::ReadWrite)
-        .unwrap();
-    tables
-        .map(REMAPPED_VA, REMAPPED_IPA, page, Access::ReadWrite)
-        .unwrap();
+    tables.map_identity(NO_MEMORY_VA, page, data).unwrap();
+    tables.map(REMAPPED_VA, REMAPPED_IPA, page, data).unwrap();
     assert!(tables.size() <= PAGE_SIZE as u64);
     tables
 }
@@ -119,7 +132,20 @@ pub fn run_guest_with_mmu(
     program: &[u8],
     handler: &mut impl HostCallHandler,
 ) -> Result<Registers, Error> {
-    run(program, handler, /* mmu= */ true)
+    run(program, handler, Mode::El1)
+}
+
+/// Like `run_guest_with_mmu`, but the program runs at EL0: the code page
+/// is an EL0 read and execute page, and the data pages are EL0 read and
+/// write pages. The vCPU starts at EL1 at `BOOT_VA`, and the boot stub
+/// enters EL0 at `CODE_VA`. An EL0 program cannot make host calls (HVC at
+/// EL0 is undefined), so the run ends when the handler returns
+/// `Control::Stop` or with an error.
+pub fn run_el0_guest(
+    program: &[u8],
+    handler: &mut impl HostCallHandler,
+) -> Result<Registers, Error> {
+    run(program, handler, Mode::El0)
 }
 
 /// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
@@ -130,10 +156,10 @@ pub fn run_guest_with_mmu(
 /// `DEADLINE` ends with `Error::UnexpectedExit` and `Exit::Canceled`. Takes
 /// the `one_vm` lock.
 pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
-    run(program, handler, /* mmu= */ false)
+    run(program, handler, Mode::MmuOff)
 }
 
-fn run(program: &[u8], handler: &mut impl HostCallHandler, mmu: bool) -> Result<Registers, Error> {
+fn run(program: &[u8], handler: &mut impl HostCallHandler, mode: Mode) -> Result<Registers, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
@@ -142,16 +168,23 @@ fn run(program: &[u8], handler: &mut impl HostCallHandler, mmu: bool) -> Result<
     let execute = Permissions::READ | Permissions::EXECUTE;
     let mut vector_memory = GuestMemory::new(&vm, VECTORS_IPA, PAGE_SIZE, execute)?;
     vector_memory.write(VECTORS_IPA, &vectors::table())?;
+    vector_memory.write(BOOT_VA, &boot::stub())?;
     let mut vcpu = Vcpu::new(&vm)?;
-    vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
     vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
-    let _table_memory = if mmu {
+    if mode == Mode::El0 {
+        vcpu.set_reg(Reg::PC, BOOT_VA)?;
+        vcpu.set_reg(Reg::x(0), CODE_VA)?;
+        vcpu.set_reg(Reg::x(1), boot::SPSR_EL0T)?;
+    } else {
+        vcpu.set_reg(Reg::PC, LOAD_IPA)?;
+    }
+    let _table_memory = if mode != Mode::MmuOff {
         assert!(
             program.len() <= 0x1000,
             "the program does not fit in the code page"
         );
-        let tables = stage_1_tables();
+        let tables = stage_1_tables(mode);
         let mut table_memory = GuestMemory::new(&vm, TABLES_IPA, PAGE_SIZE, Permissions::READ)?;
         table_memory.write(TABLES_IPA, &tables.bytes())?;
         vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
