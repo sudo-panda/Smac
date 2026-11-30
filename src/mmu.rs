@@ -55,6 +55,57 @@ const PRIVILEGED_EXECUTE_NEVER: u64 = 1 << 53;
 /// UXN, bit 54: EL0 cannot execute.
 const UNPRIVILEGED_EXECUTE_NEVER: u64 = 1 << 54;
 
+/// MAIR_EL1: Attr0 = 0xff, Normal memory, Inner and Outer Write-Back
+/// Non-transient, Read-Allocate and Write-Allocate. Every descriptor uses
+/// AttrIndx 0.
+pub const MAIR_EL1: u64 = 0xff;
+
+/// TCR_EL1 for these tables. Walks through TTBR0_EL1 cover `VA_BITS` bits
+/// with the 4 KiB granule and read the tables as Inner Shareable Write-Back
+/// memory. TTBR1_EL1 is not used.
+pub const TCR_EL1: u64 = T0SZ
+    | IRGN0_WRITE_BACK
+    | ORGN0_WRITE_BACK
+    | SH0_INNER_SHAREABLE
+    | TG0_4_KIB
+    | EPD1
+    | TG1_4_KIB
+    | IPS;
+
+/// T0SZ, bits [5:0]: the TTBR0 region is 2^(64 - T0SZ) bytes.
+const T0SZ: u64 = 64 - VA_BITS as u64;
+/// IRGN0 = 0b01, bits [9:8], and ORGN0 = 0b01, bits [11:10]: Write-Back
+/// Read-Allocate Write-Allocate walks.
+const IRGN0_WRITE_BACK: u64 = 0b01 << 8;
+const ORGN0_WRITE_BACK: u64 = 0b01 << 10;
+/// SH0 = 0b11, bits [13:12]: Inner Shareable walks.
+const SH0_INNER_SHAREABLE: u64 = 0b11 << 12;
+/// TG0 = 0b00, bits [15:14]: 4 KiB granule.
+const TG0_4_KIB: u64 = 0b00 << 14;
+/// EPD1, bit 23: no walks through TTBR1_EL1.
+const EPD1: u64 = 1 << 23;
+/// TG1 = 0b10, bits [31:30]: 4 KiB granule. TG1 encodes 4 KiB with 0b10,
+/// not 0b00, and a reserved value gives an IMPLEMENTATION DEFINED size.
+const TG1_4_KIB: u64 = 0b10 << 30;
+/// IPS, bits [34:32]: the IPA size, `IPA_BITS`.
+const IPS: u64 = match IPA_BITS {
+    32 => 0b000,
+    36 => 0b001,
+    40 => 0b010,
+    _ => panic!("no IPS encoding for this IPA size"),
+} << 32;
+
+/// SCTLR_EL1 with the stage 1 MMU (M), the data cache (C) and the
+/// instruction cache (I) on, and alignment checks off. Bits 11, 20, 22, 23,
+/// 28 and 29 are RES1 in Armv8.0; later features name them (EOS, TSCXT,
+/// EIS, SPAN, nTLSMD, LSMAOE), and 1 keeps the Armv8.0 behavior.
+pub const SCTLR_EL1: u64 = SCTLR_RES1_ARMV8_0 | SCTLR_M | SCTLR_C | SCTLR_I;
+
+const SCTLR_RES1_ARMV8_0: u64 = 0x30d0_0800;
+const SCTLR_M: u64 = 1 << 0;
+const SCTLR_C: u64 = 1 << 2;
+const SCTLR_I: u64 = 1 << 12;
+
 /// What EL1 can do with a page. EL0 has no access. EL1 can always read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -482,6 +533,19 @@ mod tests {
         for (error, message) in messages {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn register_values() {
+        assert_eq!(MAIR_EL1 & 0xff, 0xff);
+        assert_eq!(TCR_EL1 & 0x3f, 25, "T0SZ");
+        assert_eq!((TCR_EL1 >> 14) & 0b11, 0b00, "TG0");
+        assert_eq!((TCR_EL1 >> 23) & 1, 1, "EPD1");
+        assert_eq!((TCR_EL1 >> 30) & 0b11, 0b10, "TG1");
+        assert_eq!((TCR_EL1 >> 32) & 0b111, 0b001, "IPS");
+        assert_eq!(TCR_EL1, 0x1_8080_3519);
+        assert_eq!(SCTLR_EL1, 0x30d0_1805);
+        assert_eq!(SCTLR_EL1 & 0b10, 0, "A");
     }
 
     #[test]

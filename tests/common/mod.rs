@@ -15,6 +15,7 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
+use smac::mmu::{self, Access, PageTables};
 use smac::vectors;
 
 /// The IPA where `run_guest` loads a program.
@@ -50,6 +51,29 @@ pub struct Registers {
     pub cpsr: u64,
 }
 
+/// The stage 1 tables of `run_guest_with_mmu`.
+fn stage_1_tables() -> PageTables {
+    let page = mmu::GRANULE;
+    let mut tables = PageTables::new(TABLES_IPA).unwrap();
+    tables
+        .map_identity(CODE_VA, page, Access::ReadExecute)
+        .unwrap();
+    tables
+        .map_identity(DATA_VA, 2 * page, Access::ReadWrite)
+        .unwrap();
+    tables
+        .map_identity(VECTORS_IPA, page, Access::ReadExecute)
+        .unwrap();
+    tables
+        .map_identity(NO_MEMORY_VA, page, Access::ReadWrite)
+        .unwrap();
+    tables
+        .map(REMAPPED_VA, REMAPPED_IPA, page, Access::ReadWrite)
+        .unwrap();
+    assert!(tables.size() <= PAGE_SIZE as u64);
+    tables
+}
+
 /// A host call handler that knows no host calls.
 pub struct NoHostCalls;
 
@@ -71,6 +95,33 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
     }
 }
 
+// The memory of `run_guest_with_mmu`. The stage 1 tables map each of these
+// virtual addresses to the same IPA, except `REMAPPED_VA`.
+
+/// The code page: read and execute. The program must fit in 4 KiB.
+pub const CODE_VA: u64 = LOAD_IPA;
+/// Two data pages: read and write.
+pub const DATA_VA: u64 = LOAD_IPA + 0x1000;
+/// A page of guest memory that the stage 1 tables do not map.
+pub const UNMAPPED_VA: u64 = LOAD_IPA + 0x3000;
+/// A read and write page in the stage 1 tables with no guest memory behind
+/// it, so an access is a stage 2 fault.
+pub const NO_MEMORY_VA: u64 = 0x4800_0000;
+/// A read and write page that the stage 1 tables map to `REMAPPED_IPA`,
+/// which has no guest memory.
+pub const REMAPPED_VA: u64 = 0x4800_1000;
+pub const REMAPPED_IPA: u64 = 0x4900_0000;
+/// The IPA of the stage 1 tables. The guest can only read this memory.
+pub const TABLES_IPA: u64 = 0x4003_0000;
+
+/// Like `run_guest`, but with the stage 1 MMU on from the first instruction.
+pub fn run_guest_with_mmu(
+    program: &[u8],
+    handler: &mut impl HostCallHandler,
+) -> Result<Registers, Error> {
+    run(program, handler, /* mmu= */ true)
+}
+
 /// Boots `program` in one read, write and execute page at `LOAD_IPA`, in
 /// EL1h with the MMU off, and runs it until `hvc #0`. Other host calls go to
 /// `handler`. Returns the registers at the `hvc #0`. An exception that the
@@ -79,6 +130,10 @@ impl<H: HostCallHandler> HostCallHandler for StopAtHvc0<'_, H> {
 /// `DEADLINE` ends with `Error::UnexpectedExit` and `Exit::Canceled`. Takes
 /// the `one_vm` lock.
 pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<Registers, Error> {
+    run(program, handler, /* mmu= */ false)
+}
+
+fn run(program: &[u8], handler: &mut impl HostCallHandler, mmu: bool) -> Result<Registers, Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let permissions = Permissions::READ | Permissions::WRITE | Permissions::EXECUTE;
@@ -91,6 +146,22 @@ pub fn run_guest(program: &[u8], handler: &mut impl HostCallHandler) -> Result<R
     vcpu.set_reg(Reg::PC, LOAD_IPA)?;
     vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
     vcpu.set_sys_reg(SysReg::VBAR_EL1, VECTORS_IPA)?;
+    let _table_memory = if mmu {
+        assert!(
+            program.len() <= 0x1000,
+            "the program does not fit in the code page"
+        );
+        let tables = stage_1_tables();
+        let mut table_memory = GuestMemory::new(&vm, TABLES_IPA, PAGE_SIZE, Permissions::READ)?;
+        table_memory.write(TABLES_IPA, &tables.bytes())?;
+        vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
+        vcpu.set_sys_reg(SysReg::TCR_EL1, mmu::TCR_EL1)?;
+        vcpu.set_sys_reg(SysReg::TTBR0_EL1, tables.root())?;
+        vcpu.set_sys_reg(SysReg::SCTLR_EL1, mmu::SCTLR_EL1)?;
+        Some(table_memory)
+    } else {
+        None
+    };
     let canceler = vcpu.canceler();
     let (finished, wait_for_finish) = mpsc::channel::<()>();
     thread::scope(|scope| {
