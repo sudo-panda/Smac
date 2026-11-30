@@ -174,6 +174,9 @@ guest_program!(el0_breakpoint, "brk #5");
 
 guest_program!(el0_counter_read, "mrs x0, cntpct_el0");
 
+// svcSleepThread (0xb) for 1 ns.
+guest_program!(el0_sleep, "    mov  x0, #1", "    svc  #0x0b");
+
 // Horizon has no SVC 0: the Switchbrew SVC table starts at 0x01.
 guest_program!(el0_unknown_svc, "svc #0x00");
 
@@ -832,6 +835,17 @@ mod needs_vm {
         );
         assert!(process.debug_output.is_empty());
         assert!(!process.exited);
+    }
+
+    /// The kernel on one vCPU, without the cores of smac::cores, cannot
+    /// switch threads.
+    #[test]
+    fn kernel_on_one_vcpu_cannot_switch_threads() {
+        let process = run_el0_process(super::el0_sleep()).unwrap();
+        assert_eq!(
+            process.result.unwrap_err().to_string(),
+            "unsupported: SVC 0x0b switches threads, which needs smac::cores::run"
+        );
     }
 
     #[test]

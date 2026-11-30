@@ -548,6 +548,8 @@ guest_program!(
     "    ldr  x9, [x19]           // a permission fault: the source is ---",
 );
 
+guest_program!(loop_forever, "1:  b    1b");
+
 guest_program!(store_to_text, "    adr  x9, .", "    str  x9, [x9]");
 
 guest_program!(
@@ -623,13 +625,16 @@ mod needs_vm {
 
     use super::common::{
         NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
-        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with_trace,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with, run_nro_with_trace,
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
         return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
-    use smac::kernel::Trace;
+    use smac::cores;
+    use smac::kernel::{Kernel, Trace};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     /// The entry, syndrome and address of the guest exception that ends
     /// `run`.
@@ -1089,6 +1094,45 @@ mod needs_vm {
             Some(FaultStatus::Permission { level: 3 })
         );
         assert_eq!(address, HEAP_REGION.start);
+    }
+
+    /// The cores stop a thread that runs past the time limit.
+    #[test]
+    fn a_run_ends_at_its_time_limit() {
+        let limit = Duration::from_millis(100);
+        let (run, _) = run_nro_with(&nro(super::loop_forever()), Trace::default(), limit).unwrap();
+        assert_eq!(run.result.unwrap_err(), Error::TimeLimit(limit));
+        assert!(run.duration >= limit && run.duration < Duration::from_secs(1));
+    }
+
+    /// A panic on a host thread of the run ends the run with an error that
+    /// gives the panic, and does not leave the other cores to run or wait.
+    /// Here the trace sink panics at the first SVC, in the kernel, on core
+    /// 0. The run has no time limit.
+    #[test]
+    fn a_panic_on_a_core_ends_the_run() {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _lock = one_vm();
+            let vm = Vm::new().unwrap();
+            let image = loader::nro_image(&Nro::parse(&nro(return_to_the_loader())).unwrap());
+            let process = Process::new(&vm, &image).unwrap();
+            let mut kernel = Kernel::new(process.memory());
+            let trace = Trace {
+                svc: true,
+                ipc: false,
+            };
+            kernel.set_trace(trace, |_| panic!("the trace sink panics"));
+            let (_, result) = cores::run(&process, kernel, None);
+            sender.send(result).unwrap();
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the run did not end in 10 s");
+        assert_eq!(
+            result.unwrap_err(),
+            Error::Panicked("the trace sink panics".into())
+        );
     }
 
     #[test]

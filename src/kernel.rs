@@ -8,12 +8,13 @@
 //! The SVC numbers and calling conventions come from the libnx source:
 //! nx/source/kernel/svc.s and nx/include/switch/kernel/svc.h.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::clock::{COUNTER_FREQUENCY, Clock};
+use crate::context::ThreadContext;
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::{
@@ -21,9 +22,10 @@ use crate::ipc::{
     parse_request, reply_message,
 };
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
-use crate::loader::SVC_RETURN_TO_LOADER;
+use crate::loader::{MAIN_THREAD_PRIORITY, SVC_RETURN_TO_LOADER};
 use crate::memory_map::{MemoryInfo, Permission};
 use crate::process::TLB_FLUSH_RETURN;
+use crate::scheduler::{Scheduler, State, ThreadId};
 use crate::service::{Context, Registry, Service, Session};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
@@ -268,16 +270,55 @@ fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
     }
 }
 
+/// EL1h with D, A, I and F masked: the state of a vCPU at the EL1 code that
+/// enters a thread.
+const CPSR_EL1H: u64 = 0x3c5;
+
+/// The main thread, which the loader starts.
+pub const MAIN_THREAD: ThreadId = ThreadId(1);
+
+/// The core of the main thread.
+const MAIN_THREAD_CORE: usize = 0;
+
+/// The kernel data of a thread.
+struct Thread {
+    /// The context of the thread while no core runs it.
+    context: Option<ThreadContext>,
+    /// When a sleeping thread wakes.
+    deadline: Option<Instant>,
+}
+
+/// What a core does after an SVC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The thread continues.
+    Continue,
+    /// The thread stopped running (it waits, yields or exited), and the
+    /// kernel saved its context: the core runs another thread.
+    Switch,
+    /// The process ended.
+    Stop,
+}
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
+    scheduler: Scheduler,
+    threads: BTreeMap<ThreadId, Thread>,
+    /// How the run ended: set once, by the first core that ends it.
+    outcome: Option<Result<(), Error>>,
+    /// The context of the thread that ended the process.
+    exit_context: Option<ThreadContext>,
+    /// The cores that must stop their running thread for a thread of a
+    /// higher priority.
+    preempt: Vec<usize>,
     handles: HandleTable,
     registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
     trace: Trace,
-    trace_sink: Box<dyn FnMut(&str)>,
+    trace_sink: Box<dyn FnMut(&str) + Send>,
     clock: Clock,
     /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
     /// the first request.
@@ -286,9 +327,22 @@ pub struct Kernel<M> {
 
 impl<M: UserMemory> Kernel<M> {
     pub fn new(memory: M) -> Kernel<M> {
+        let mut scheduler = Scheduler::default();
+        scheduler.add(MAIN_THREAD, MAIN_THREAD_PRIORITY, MAIN_THREAD_CORE);
+        scheduler.make_runnable(MAIN_THREAD);
+        scheduler.take_next(MAIN_THREAD_CORE);
+        let main_thread = Thread {
+            context: None,
+            deadline: None,
+        };
         Kernel {
             memory,
-            handles: HandleTable::new(),
+            scheduler,
+            threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
+            outcome: None,
+            exit_context: None,
+            preempt: Vec::new(),
+            handles: HandleTable::new(MAIN_THREAD),
             registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
@@ -302,7 +356,7 @@ impl<M: UserMemory> Kernel<M> {
 
     /// Writes the trace lines that `trace` turns on to `sink` instead of
     /// standard error.
-    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + 'static) {
+    pub fn set_trace(&mut self, trace: Trace, sink: impl FnMut(&str) + Send + 'static) {
         self.trace = trace;
         self.trace_sink = Box::new(sink);
     }
@@ -419,20 +473,178 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
-    /// The process has one thread, so a yield returns at once, and a sleep
-    /// blocks the host thread.
-    fn sleep_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+    /// A sleep makes the thread wait until its deadline. A yield puts the
+    /// thread behind the runnable threads of its priority on its core.
+    fn sleep_thread(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let nanoseconds = vcpu.reg(Reg::x(0))? as i64;
-        match nanoseconds {
-            1.. => std::thread::sleep(Duration::from_nanos(nanoseconds as u64)),
-            -2..=0 => {}
+        let (state, deadline) = match nanoseconds {
+            1.. => {
+                let deadline = Instant::now() + Duration::from_nanos(nanoseconds as u64);
+                (State::Waiting, Some(deadline))
+            }
+            -2..=0 => (State::Runnable, None),
             _ => {
                 return Err(Error::Unsupported(format!(
                     "svcSleepThread with {nanoseconds} ns"
                 )));
             }
+        };
+        let id = self.switch_out(vcpu, core, state)?;
+        self.threads.get_mut(&id).unwrap().deadline = deadline;
+        Ok(Next::Switch)
+    }
+
+    /// Saves the context of the thread that `core` runs, and gives the
+    /// thread `state`. Gives the thread.
+    fn switch_out(
+        &mut self,
+        vcpu: &Vcpu<'_>,
+        core: usize,
+        state: State,
+    ) -> Result<ThreadId, Error> {
+        let context = ThreadContext::save(vcpu)?;
+        let id = self.scheduler.stop_running(core, state);
+        self.threads.get_mut(&id).unwrap().context = Some(context);
+        Ok(id)
+    }
+
+    /// Before a run on the cores: the main thread is runnable with
+    /// `context`, and no core runs it.
+    pub fn prepare_main_thread(&mut self, context: ThreadContext) {
+        self.scheduler
+            .stop_running(MAIN_THREAD_CORE, State::Runnable);
+        self.threads.get_mut(&MAIN_THREAD).unwrap().context = Some(context);
+    }
+
+    /// Starts the next thread of `core` on `vcpu`: loads its context, and
+    /// sets the vCPU to enter it through `entry`, an EL1 address with an
+    /// `eret`. False if the core has no runnable thread.
+    pub fn enter_next(
+        &mut self,
+        core: usize,
+        vcpu: &mut Vcpu<'_>,
+        entry: u64,
+    ) -> Result<bool, Error> {
+        let Some(id) = self.scheduler.take_next(core) else {
+            return Ok(false);
+        };
+        let context = self.threads.get_mut(&id).unwrap().context.take();
+        context
+            .expect("a runnable thread has a saved context")
+            .load(vcpu)?;
+        vcpu.set_reg(Reg::PC, entry)?;
+        vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
+        Ok(true)
+    }
+
+    /// Makes the sleeping threads whose deadline is `now` or earlier
+    /// runnable.
+    pub fn wake_sleepers(&mut self, now: Instant) {
+        let due: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in due {
+            self.threads.get_mut(&id).unwrap().deadline = None;
+            self.make_runnable(id);
         }
-        Ok(Control::Continue)
+    }
+
+    /// The earliest deadline of a sleeping thread.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.threads
+            .values()
+            .filter_map(|thread| thread.deadline)
+            .min()
+    }
+
+    /// True if a runnable thread of `core` must preempt its running thread.
+    pub fn should_preempt(&self, core: usize) -> bool {
+        self.scheduler.should_preempt(core)
+    }
+
+    /// The cores that must stop their running thread, since the last call.
+    pub fn take_preempt(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.preempt)
+    }
+
+    /// The context of the thread that ended the process, at its last SVC.
+    pub fn exit_context(&self) -> Option<&ThreadContext> {
+        self.exit_context.as_ref()
+    }
+
+    /// How the run ended, if it did.
+    pub fn outcome(&self) -> Option<&Result<(), Error>> {
+        self.outcome.as_ref()
+    }
+
+    /// Ends the run with `result`, unless it already ended.
+    pub fn end(&mut self, result: Result<(), Error>) {
+        self.outcome.get_or_insert(result);
+    }
+
+    /// Takes how the run ended.
+    pub fn take_outcome(&mut self) -> Option<Result<(), Error>> {
+        self.outcome.take()
+    }
+
+    fn make_runnable(&mut self, id: ThreadId) {
+        if let Some(core) = self.scheduler.make_runnable(id) {
+            self.preempt.push(core);
+        }
+    }
+
+    /// Handles SVC `number` from the thread that `core` runs.
+    pub fn dispatch(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        number: u16,
+        core: usize,
+    ) -> Result<Next, Error> {
+        let mut args = [0; 8];
+        for (n, arg) in (0..).zip(args.iter_mut()) {
+            *arg = vcpu.reg(Reg::x(n))?;
+        }
+        let call = SvcCall { number, args };
+        if self.trace.svc {
+            (self.trace_sink)(&svc_trace_line(&call));
+        }
+        self.record(call);
+        let control = match number {
+            SVC_EXIT_PROCESS => {
+                self.exited = true;
+                Control::Stop
+            }
+            SVC_RETURN_TO_LOADER => {
+                self.exited = true;
+                // The homebrew ABI: W0 is a Result code. Zero is success.
+                match vcpu.reg(Reg::x(0))? as u32 {
+                    0 => Control::Stop,
+                    result => return Err(Error::ProgramFailed { result }),
+                }
+            }
+            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
+            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
+            SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
+            SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false)?,
+            SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
+            SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
+            SVC_GET_INFO => self.get_info(vcpu)?,
+            SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
+            SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
+            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
+            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
+            _ => return Err(Error::UnimplementedSvc { number }),
+        };
+        Ok(match control {
+            Control::Continue => Next::Continue,
+            Control::Stop => {
+                self.exit_context = Some(ThreadContext::save(vcpu)?);
+                Next::Stop
+            }
+        })
     }
 
     fn close_handle(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
@@ -696,41 +908,16 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         Err(Error::UnimplementedHostCall { immediate })
     }
 
+    /// The SVCs of a process that runs on one vCPU, as the main thread on
+    /// core 0. An SVC that switches threads needs the cores of
+    /// `smac::cores`.
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
-        let mut args = [0; 8];
-        for (n, arg) in (0..).zip(args.iter_mut()) {
-            *arg = vcpu.reg(Reg::x(n))?;
-        }
-        let call = SvcCall { number, args };
-        if self.trace.svc {
-            (self.trace_sink)(&svc_trace_line(&call));
-        }
-        self.record(call);
-        match number {
-            SVC_EXIT_PROCESS => {
-                self.exited = true;
-                Ok(Control::Stop)
-            }
-            SVC_RETURN_TO_LOADER => {
-                self.exited = true;
-                // The homebrew ABI: W0 is a Result code. Zero is success.
-                match vcpu.reg(Reg::x(0))? as u32 {
-                    0 => Ok(Control::Stop),
-                    result => Err(Error::ProgramFailed { result }),
-                }
-            }
-            SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu),
-            SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu),
-            SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true),
-            SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false),
-            SVC_QUERY_MEMORY => self.query_memory(vcpu),
-            SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu),
-            SVC_GET_INFO => self.get_info(vcpu),
-            SVC_SLEEP_THREAD => self.sleep_thread(vcpu),
-            SVC_CLOSE_HANDLE => self.close_handle(vcpu),
-            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu),
-            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu),
-            _ => Err(Error::UnimplementedSvc { number }),
+        match self.dispatch(vcpu, number, MAIN_THREAD_CORE)? {
+            Next::Continue => Ok(Control::Continue),
+            Next::Stop => Ok(Control::Stop),
+            Next::Switch => Err(Error::Unsupported(format!(
+                "SVC {number:#04x} switches threads, which needs smac::cores::run"
+            ))),
         }
     }
 

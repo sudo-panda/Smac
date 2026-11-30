@@ -8,13 +8,13 @@
 
 pub mod homebrew;
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use smac::context::ThreadContext;
+use smac::cores;
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
@@ -41,9 +41,10 @@ pub const VECTORS_IPA: u64 = 0x4002_0000;
 /// EL1h with D, A, I and F masked: the state that `run_guest` starts in.
 pub const CPSR_EL1H: u64 = 0x3c5;
 
-/// The longest time that `run_guest` lets a guest run. A test guest needs a
-/// few milliseconds, so a guest that runs longer is in a loop, for example an
-/// exception in the vector table that causes the same exception again.
+/// The longest time that `run_guest` lets a guest run, and the time limit
+/// of `run_nro`. A test guest needs a few milliseconds, so a guest that
+/// runs longer is in a loop, for example an exception in the vector table
+/// that causes the same exception again.
 pub const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Hypervisor.framework allows one VM for each process, and the tests of a
@@ -201,6 +202,8 @@ pub struct Run {
     pub exited: bool,
     /// The SVCs that the kernel received, oldest first.
     pub svc_history: Vec<SvcCall>,
+    /// How long the guest ran.
+    pub duration: Duration,
 }
 
 /// Like `run_el0_guest`, with the HLE kernel (`smac::kernel`) as the
@@ -220,12 +223,14 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     let map = MemoryMap::new(ADDRESS_SPACE, Regions::PROCESS);
     let memory = ProcessMemory::new(tables.unwrap(), table_memory.unwrap(), vec![ram], map);
     let mut kernel = Kernel::new(memory);
+    let start = Instant::now();
     let result = execute(&mut vcpu, &mut kernel);
     Ok(Run {
         result,
         debug_output: kernel.debug_output().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
+        duration: start.elapsed(),
     })
 }
 
@@ -287,8 +292,9 @@ pub fn nro(program: &[u8]) -> Vec<u8> {
 }
 
 /// Loads the NRO `bytes` with `smac::loader` and `smac::process`, and runs
-/// its main thread with the HLE kernel and the watchdog. The kernel has the
-/// test service `AddOne`. Takes the `one_vm` lock.
+/// it on the cores of `smac::cores` with the HLE kernel, with `DEADLINE` as
+/// the time limit. The kernel has the test service `AddOne`. Takes the
+/// `one_vm` lock.
 pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
     run_nro_with_trace(bytes, Trace::default()).map(|(run, _)| run)
 }
@@ -318,26 +324,47 @@ impl Service for AddOne {
 }
 
 /// Like `run_nro`, with the kernel trace `trace`. Gives the trace lines.
+/// The process runs on the cores of `smac::cores`, with `DEADLINE` as the
+/// time limit. The registers of the result are those of the thread that
+/// ended the process, at its last SVC.
 pub fn run_nro_with_trace(bytes: &[u8], trace: Trace) -> Result<(Run, Vec<String>), Error> {
+    run_nro_with(bytes, trace, DEADLINE)
+}
+
+/// Like `run_nro_with_trace`, with the time limit `limit`.
+pub fn run_nro_with(
+    bytes: &[u8],
+    trace: Trace,
+    limit: Duration,
+) -> Result<(Run, Vec<String>), Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
     let process = Process::new(&vm, &image)?;
-    let mut vcpu = process.main_thread()?;
     let mut kernel = Kernel::new(process.memory());
     kernel.registry_mut().register::<AddOne>();
-    let lines = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&lines);
-    kernel.set_trace(trace, move |line| sink.borrow_mut().push(line.to_string()));
-    let result = execute(&mut vcpu, &mut kernel);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    kernel.set_trace(trace, move |line| {
+        sink.lock().unwrap().push(line.to_string())
+    });
+    let start = Instant::now();
+    let (kernel, result) = cores::run(&process, kernel, Some(limit));
+    let duration = start.elapsed();
+    let registers = |context: &ThreadContext| Registers {
+        x: context.x,
+        pc: context.pc,
+        cpsr: context.pstate,
+    };
     let run = Run {
-        result,
+        result: result.map(|()| registers(kernel.exit_context().expect("the process exited"))),
         debug_output: kernel.debug_output().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
+        duration,
     };
     drop(kernel);
-    let lines = Rc::try_unwrap(lines).unwrap().into_inner();
+    let lines = Arc::try_unwrap(lines).unwrap().into_inner().unwrap();
     Ok((run, lines))
 }
 

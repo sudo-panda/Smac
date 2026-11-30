@@ -14,12 +14,13 @@
 use std::collections::BTreeMap;
 
 use crate::loader::MAIN_THREAD_HANDLE;
+use crate::scheduler::ThreadId;
 use crate::service::Session;
 
 /// A kernel object.
 pub enum Object {
-    /// The main thread.
-    Thread,
+    /// A thread.
+    Thread(ThreadId),
     /// The client end of a session. `None` after the server closed the
     /// session.
     Session(Option<Box<dyn Session>>),
@@ -36,12 +37,12 @@ pub struct HandleTable {
 }
 
 impl HandleTable {
-    /// A table with the main thread.
-    pub fn new() -> HandleTable {
+    /// A table with the main thread, `main_thread`.
+    pub fn new(main_thread: ThreadId) -> HandleTable {
         let first = MAIN_THREAD_HANDLE as u32;
         HandleTable {
             next: first + 1,
-            objects: BTreeMap::from([(first, Object::Thread)]),
+            objects: BTreeMap::from([(first, Object::Thread(main_thread))]),
         }
     }
 
@@ -66,12 +67,6 @@ impl HandleTable {
     }
 }
 
-impl Default for HandleTable {
-    fn default() -> HandleTable {
-        HandleTable::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,14 +74,17 @@ mod tests {
 
     #[test]
     fn the_main_thread_has_the_first_handle() {
-        let mut table = HandleTable::new();
-        assert!(matches!(table.get_mut(1), Some(Object::Thread)));
+        let mut table = HandleTable::new(ThreadId(1));
+        assert!(matches!(
+            table.get_mut(1),
+            Some(Object::Thread(ThreadId(1)))
+        ));
         assert!(table.get_mut(0).is_none());
     }
 
     #[test]
     fn new_objects_get_the_next_handles() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         let first = table.add(Object::Session(Some(Box::new(Sm::default()))));
         let second = table.add(Object::Session(None));
         assert_eq!((first, second), (Some(2), Some(3)));
@@ -95,7 +93,7 @@ mod tests {
 
     #[test]
     fn close_removes_a_handle_once() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         let handle = table.add(Object::Session(None)).unwrap();
         assert!(table.close(handle));
         assert!(!table.close(handle));
@@ -106,7 +104,7 @@ mod tests {
 
     #[test]
     fn a_full_table_gives_no_handle_until_a_close() {
-        let mut table = HandleTable::new();
+        let mut table = HandleTable::new(ThreadId(1));
         // The main thread is the first of the 1024 objects.
         for _ in 1..1024 {
             table.add(Object::Session(None)).unwrap();

@@ -48,3 +48,6 @@ pub mod clock;
 pub mod context;
 
 pub mod scheduler;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod cores;

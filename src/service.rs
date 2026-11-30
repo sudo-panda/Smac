@@ -22,7 +22,7 @@ pub struct Command<S> {
 }
 
 /// An HLE service.
-pub trait Service: Sized + 'static {
+pub trait Service: Sized + Send + 'static {
     /// The name that sm: knows the service by, for example "set:sys".
     const NAME: &'static str;
     /// The commands that the service implements.
@@ -34,8 +34,9 @@ pub trait Service: Sized + 'static {
     const POINTER_BUFFER_SIZE: u16 = 0x8000;
 }
 
-/// An open session to a service, as the kernel uses it.
-pub trait Session {
+/// An open session to a service, as the kernel uses it. The cores of the
+/// guest share the kernel, so a session can move between host threads.
+pub trait Session: Send {
     fn service_name(&self) -> &'static str;
 
     /// The name of command `id`, if the service implements it.

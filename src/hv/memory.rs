@@ -5,6 +5,7 @@
 use std::marker::PhantomData;
 use std::ops::BitOr;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::check;
 use super::{Error, Vm, sys};
@@ -40,7 +41,8 @@ impl BitOr for Permissions {
 /// memory is zero. Drop unmaps the memory, then frees it.
 ///
 /// The memory comes from hv_vm_allocate, not from a Rust allocation, and
-/// this type accesses it only with volatile reads and writes. The guest can
+/// this type accesses it only with volatile reads and writes, and with
+/// atomic 64-bit words in `update_words`. The guest can
 /// change it at any time while a vCPU runs, so the bytes that `read` gives
 /// are a snapshot that the caller must check.
 ///
@@ -123,6 +125,42 @@ impl<'vm> GuestMemory<'vm> {
         Ok(())
     }
 
+    /// Writes the 64-bit words `words` at `ipa`, in memory that other vCPUs
+    /// read while the guest runs, such as page tables. It writes only the
+    /// words that change, from the highest address to the lowest, each
+    /// with one single-copy atomic 64-bit store: a reader sees each word
+    /// old or new, never a mix. Gives the indices of the words that it
+    /// wrote, in the order of the writes.
+    pub fn update_words(&mut self, ipa: u64, words: &[u64]) -> Result<Vec<usize>, Error> {
+        let len = std::mem::size_of_val(words);
+        let offset = self.offset(ipa, len)?;
+        if !ipa.is_multiple_of(8) {
+            return Err(Error::Unsupported(format!(
+                "64-bit words at the unaligned IPA {ipa:#x}"
+            )));
+        }
+        // SAFETY: offset() checked that the range is inside the allocation.
+        // The allocation is page aligned and `ipa` is 8-byte aligned, so the
+        // words are aligned.
+        let target = unsafe { self.atomic_words(offset, words.len()) };
+        Ok(update_words(target, words))
+    }
+
+    /// The `len` 64-bit words at `offset` in the memory, as atomics. The
+    /// slice borrows `self` mutably, so the host accesses the words only
+    /// through it while it lives.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + len * 8` must be inside the memory, and `offset`
+    /// must be a multiple of 8.
+    unsafe fn atomic_words(&mut self, offset: usize, len: usize) -> &[AtomicU64] {
+        // SAFETY: the caller guarantees that the words are in the
+        // allocation and aligned. AtomicU64 has the size and alignment of
+        // u64. The guest reads the memory outside the Rust memory model.
+        unsafe { std::slice::from_raw_parts(self.host.as_ptr().add(offset).cast(), len) }
+    }
+
     /// Copies guest memory at `ipa` into `bytes`.
     pub fn read(&self, ipa: u64, bytes: &mut [u8]) -> Result<(), Error> {
         let offset = self.offset(ipa, bytes.len())?;
@@ -136,12 +174,14 @@ impl<'vm> GuestMemory<'vm> {
     }
 }
 
-// SAFETY: GuestMemory owns host memory that the VM maps. No Rust reference
-// to its bytes exists: `read` and `write` copy with volatile accesses, which
-// can run at the same time as guest accesses from any vCPU. A host access
-// from another thread is the same kind of access, so the value can move to
-// and be shared with other threads. `write` takes `&mut self`, so two host
-// writes through one GuestMemory do not run at the same time.
+// SAFETY: GuestMemory owns host memory that the VM maps. `read` and `write`
+// copy with volatile accesses, which can run at the same time as guest
+// accesses from any vCPU. The only Rust references to its bytes are the
+// atomic words of `update_words`, which live inside a `&mut self` call. A
+// host access from another thread is the same kind of access, so the value
+// can move to and be shared with other threads. `write` and `update_words`
+// take `&mut self`, so two host writes through one GuestMemory do not run
+// at the same time.
 unsafe impl Send for GuestMemory<'_> {}
 // SAFETY: see Send. `read` through a shared reference from several threads
 // makes only volatile reads.
@@ -234,6 +274,20 @@ unsafe fn copy_from_guest(src: *const u8, bytes: &mut [u8]) {
     }
 }
 
+/// Writes the words of `words` that differ from `target`, from the last to
+/// the first. Release ordering keeps the order of the stores. Gives the
+/// indices of the words that it wrote.
+fn update_words(target: &[AtomicU64], words: &[u64]) -> Vec<usize> {
+    let mut written = Vec::new();
+    for (index, (word, &new)) in target.iter().zip(words).enumerate().rev() {
+        if word.load(Ordering::Relaxed) != new {
+            word.store(new, Ordering::Release);
+            written.push(index);
+        }
+    }
+    written
+}
+
 /// Invalidates the instruction cache for host memory.
 ///
 /// # Safety
@@ -248,6 +302,18 @@ unsafe fn invalidate_instruction_cache(start: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_words_writes_the_changed_words_from_the_last() {
+        let target: Vec<AtomicU64> = [1, 2, 3, 4].into_iter().map(AtomicU64::new).collect();
+        assert_eq!(update_words(&target, &[1, 9, 3, 8]), [3, 1]);
+        let values: Vec<u64> = target
+            .iter()
+            .map(|word| word.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(values, [1, 9, 3, 8]);
+        assert!(update_words(&target, &[1, 9, 3, 8]).is_empty());
+    }
 
     #[test]
     fn permissions_contain_their_parts() {

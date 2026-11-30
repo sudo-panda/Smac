@@ -69,8 +69,12 @@ pub const THREAD_LOCAL_AREA: Region = Region {
 /// reserved one. TPIDRRO_EL0 points to it.
 pub const MAIN_THREAD_TLS: u64 = THREAD_LOCAL_AREA.start + TLS_SIZE;
 
-/// The handle that the loader gives for the main thread. The kernel has no
-/// handle table yet, and no SVC takes this handle.
+/// The priority of the main thread: 0x2c, the priority of the main thread
+/// of the Hydra homebrew loader (homebrew_loader.cpp, HomebrewThread).
+pub const MAIN_THREAD_PRIORITY: u8 = 0x2c;
+
+/// The handle that the loader gives for the main thread: the first handle
+/// of the kernel handle table.
 pub const MAIN_THREAD_HANDLE: u64 = 1;
 
 // Loader config keys and flags, from the Switchbrew Homebrew_ABI page.

@@ -285,6 +285,12 @@ impl PageTables {
         self.tables.len() as u64 * GRANULE
     }
 
+    /// The entries of the tables. A new table comes after the table that
+    /// points to it.
+    pub fn entries(&self) -> &[u64] {
+        self.tables.as_flattened()
+    }
+
     /// The tables, in little-endian byte order.
     pub fn bytes(&self) -> Vec<u8> {
         self.tables

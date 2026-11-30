@@ -3,11 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A process in the VM: the guest memory of an image, its stage 1 page
-//! tables, and the vCPU of its main thread.
+//! tables, and the setup of the vCPU of each core.
 
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard};
 
+use crate::context::ThreadContext;
 use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm};
 use crate::kernel::{RESULT_SUCCESS, UserMemory};
 use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
@@ -34,7 +35,8 @@ const TLB_FLUSH_OFFSET: u64 = BOOT_OFFSET + 0x10;
 /// The EL1 address of the TLB flush stub: `tlbi vmalle1is`, `dsb ish`,
 /// `isb`, `eret`. After an SVC that changes the stage 1 tables, the kernel
 /// returns to EL0 here instead of at the `eret` of the vector, so that the
-/// TLB holds no old entries. Clang assembled the same words.
+/// TLB holds no old entries. A core also enters each thread here
+/// (`Kernel::enter_next`). Clang assembled the same words.
 pub const TLB_FLUSH_RETURN: u64 = KERNEL_CODE + TLB_FLUSH_OFFSET;
 
 const TLB_FLUSH_WORDS: [u32; 4] = [0xd508_831f, 0xd503_3b9f, 0xd503_3fdf, 0xd69f_03e0];
@@ -101,9 +103,9 @@ impl<'vm> Process<'vm> {
         &self.memory
     }
 
-    /// Creates the vCPU of the main thread on this thread. It starts at EL1
-    /// on the boot stub, which enters EL0 with the entry state of the
-    /// image.
+    /// Creates the vCPU of a core on this thread: the MMU registers, the
+    /// vector table, FP and SIMD on, and the vCPU at EL1 at the boot stub.
+    /// It runs no thread yet: `Kernel::enter_next` loads one.
     ///
     /// The vCPU borrows the process, because its page tables and vector
     /// table are in the memory of the process. This use does not compile:
@@ -115,12 +117,12 @@ impl<'vm> Process<'vm> {
     /// use smac::process::Process;
     /// fn run(vm: &Vm, nro: &Nro) {
     ///     let process = Process::new(vm, &nro_image(nro)).unwrap();
-    ///     let vcpu = process.main_thread().unwrap();
+    ///     let vcpu = process.core_vcpu().unwrap();
     ///     drop(process);
     ///     let _ = vcpu;
     /// }
     /// ```
-    pub fn main_thread(&self) -> Result<Vcpu<'_>, Error> {
+    pub fn core_vcpu(&self) -> Result<Vcpu<'_>, Error> {
         let mut vcpu = Vcpu::new(self.vm)?;
         vcpu.set_sys_reg(SysReg::MAIR_EL1, mmu::MAIR_EL1)?;
         vcpu.set_sys_reg(SysReg::TCR_EL1, mmu::TCR_EL1)?;
@@ -130,14 +132,17 @@ impl<'vm> Process<'vm> {
         vcpu.set_sys_reg(SysReg::CPACR_EL1, CPACR_EL1_FP_ENABLED)?;
         vcpu.set_reg(Reg::CPSR, CPSR_EL1H)?;
         vcpu.set_reg(Reg::PC, KERNEL_CODE + BOOT_OFFSET)?;
-        vcpu.set_sys_reg(SysReg::ELR_EL1, self.entry.pc)?;
-        vcpu.set_sys_reg(SysReg::SPSR_EL1, boot::SPSR_EL0T)?;
-        vcpu.set_reg(Reg::x(0), self.entry.x0)?;
-        vcpu.set_reg(Reg::x(1), self.entry.x1)?;
-        vcpu.set_reg(Reg::x(30), self.entry.x30)?;
-        vcpu.set_sys_reg(SysReg::SP_EL0, self.entry.sp)?;
-        vcpu.set_sys_reg(SysReg::TPIDRRO_EL0, self.entry.tpidrro_el0)?;
         Ok(vcpu)
+    }
+
+    /// The context of the main thread when it starts: the entry state of
+    /// the image.
+    pub fn main_context(&self) -> ThreadContext {
+        let entry = self.entry;
+        let mut context = ThreadContext::new(entry.pc, entry.x0, entry.sp, entry.tpidrro_el0);
+        context.x[1] = entry.x1;
+        context.x[30] = entry.x30;
+        context
     }
 }
 
@@ -149,7 +154,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .expect("another thread panicked with the process memory locked")
 }
 
-/// Writes `tables` to their guest memory.
+/// Writes the changes of `tables` to their guest memory. Other cores walk
+/// the tables while the guest runs, so each descriptor changes with one
+/// 64-bit store, from the highest address to the lowest: a new table comes
+/// after the table that points to it, so it gets its entries before the
+/// descriptor that points to it.
 fn write_tables(memory: &mut GuestMemory<'_>, tables: &PageTables) -> Result<(), Error> {
     if tables.size() > memory.size() as u64 {
         return Err(Error::Unsupported(format!(
@@ -158,7 +167,8 @@ fn write_tables(memory: &mut GuestMemory<'_>, tables: &PageTables) -> Result<(),
             memory.size()
         )));
     }
-    memory.write(tables.root(), &tables.bytes())
+    memory.update_words(tables.root(), tables.entries())?;
+    Ok(())
 }
 
 /// The memory map of the image, with the state of each mapping and the

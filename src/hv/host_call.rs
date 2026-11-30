@@ -43,13 +43,23 @@ pub trait HostCallHandler {
         let _ = (vcpu, access);
         Ok(None)
     }
+
+    /// Handles a stop of the vCPU with `Canceler::cancel`. The default is
+    /// an error, `Error::UnexpectedExit` with `Exit::Canceled`.
+    fn canceled(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        Err(Error::UnexpectedExit {
+            exit: Exit::Canceled,
+            pc: vcpu.reg(Reg::PC)?,
+        })
+    }
 }
 
 /// Runs the vCPU until a host call or a supervisor call returns
 /// [`Control::Stop`]. Each HVC exit goes to `handler`, except an HVC from
 /// the vector table (see `crate::vectors`). From there, an SVC or a trapped
 /// MSR or MRS from EL0 goes to `handler`, and any other exception is an
-/// [`Error::GuestException`].
+/// [`Error::GuestException`]. A stop with `Canceler::cancel` goes to
+/// `handler.canceled`.
 /// Any other exit is an error.
 pub fn run_until_stop(
     vcpu: &mut Vcpu<'_>,
@@ -103,6 +113,11 @@ pub fn run_until_stop(
                     });
                 }
             },
+            Exit::Canceled => {
+                if handler.canceled(vcpu)? == Control::Stop {
+                    return Ok(());
+                }
+            }
             exit => {
                 return Err(Error::UnexpectedExit {
                     exit,
