@@ -22,6 +22,11 @@ mod needs_devkitpro {
         assert_ne!(nro.data.size, 0);
     }
 
+    #[test]
+    fn service_builds_into_an_nro_that_smac_parses() {
+        Nro::parse(&homebrew::nro("service")).unwrap();
+    }
+
     mod needs_vm {
         use smac::hv::Error;
         use smac::layout::{CODE_START, STACK_REGION};
@@ -86,6 +91,24 @@ mod needs_devkitpro {
             for call in &history[13..16] {
                 assert_eq!(call.args[0], 2);
             }
+        }
+
+        /// The milestone 6 test: the program gets a session to the test
+        /// service "smac:t" from sm:, sends command 0, and then command 1,
+        /// which the service does not have.
+        #[test]
+        fn service_gets_a_session_from_sm_and_sends_a_command() {
+            let run = run_nro(&homebrew::nro("service")).unwrap();
+            assert_eq!(run.debug_output, ["command 0: result 0x0, output 42"]);
+            let error = run.result.unwrap_err();
+            assert_eq!(
+                error,
+                Error::UnimplementedCommand {
+                    service: "smac:t",
+                    command: 1
+                }
+            );
+            assert_eq!(error.to_string(), "unimplemented smac:t command 1");
         }
     }
 }

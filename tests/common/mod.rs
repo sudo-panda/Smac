@@ -19,6 +19,7 @@ use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
 };
+use smac::ipc::{Reply, Request};
 use smac::kernel::{Kernel, SvcCall, Trace};
 use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
@@ -26,6 +27,7 @@ use smac::memory_map::MemoryMap;
 use smac::mmu::{self, Access, PageTables};
 use smac::nro::Nro;
 use smac::process::{Process, ProcessMemory};
+use smac::service::{Command, Context, Service};
 use smac::{boot, vectors};
 
 /// The IPA where `run_guest` loads a program.
@@ -276,10 +278,34 @@ pub fn nro(program: &[u8]) -> Vec<u8> {
 }
 
 /// Loads the NRO `bytes` with `smac::loader` and `smac::process`, and runs
-/// its main thread with the HLE kernel and the watchdog. Takes the
-/// `one_vm` lock.
+/// its main thread with the HLE kernel and the watchdog. The kernel has the
+/// test service `AddOne`. Takes the `one_vm` lock.
 pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
     run_nro_with_trace(bytes, Trace::default()).map(|(run, _)| run)
+}
+
+/// The test service "smac:t" that `run_nro` registers: command 0 (AddOne)
+/// takes a u32 and gives it plus one. It has no other command.
+#[derive(Default)]
+pub struct AddOne;
+
+impl AddOne {
+    fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
+        Ok(Reply {
+            data: (input + 1).to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+}
+
+impl Service for AddOne {
+    const NAME: &'static str = "smac:t";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 0,
+        name: "AddOne",
+        handler: AddOne::add_one,
+    }];
 }
 
 /// Like `run_nro`, with the kernel trace `trace`. Gives the trace lines.
@@ -290,6 +316,7 @@ pub fn run_nro_with_trace(bytes: &[u8], trace: Trace) -> Result<(Run, Vec<String
     let process = Process::new(&vm, &image)?;
     let mut vcpu = process.main_thread()?;
     let mut kernel = Kernel::new(process.memory());
+    kernel.registry_mut().register::<AddOne>();
     let lines = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&lines);
     kernel.set_trace(trace, move |line| sink.borrow_mut().push(line.to_string()));
