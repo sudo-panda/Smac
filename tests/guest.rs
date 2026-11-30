@@ -70,6 +70,22 @@ guest_program!(
     "2:  .quad 0x55",
 );
 
+// The harness maps 16 KiB at 0x4000_0000, so 0x4001_0000 has no guest
+// memory.
+guest_program!(
+    load_from_unmapped_ipa,
+    "    movz x1, #0x4001, lsl #16",
+    "    ldr  x0, [x1, #8]",
+    "    hvc  #0",
+);
+
+guest_program!(
+    store_to_unmapped_ipa,
+    "    movz x1, #0x4001, lsl #16",
+    "    str  x0, [x1, #16]",
+    "    hvc  #0",
+);
+
 guest_program!(
     named_label_loop,
     "    movz x0, #3",
@@ -144,9 +160,13 @@ fn guest_programs_start_on_a_4_kib_boundary() {
 
 mod needs_vm {
     use smac::hv::{Control, Error, HostCallHandler, Reg, Vcpu};
+    use smac::syndrome::{EC_DATA_ABORT_LOWER, FaultStatus, Syndrome};
 
     use super::common::{CPSR_EL1H, LOAD_IPA, NoHostCalls, run_guest};
-    use super::{add_through_host, adrp_and_adr, counting_loop, el1_registers, sum_of_table};
+    use super::{
+        add_through_host, adrp_and_adr, counting_loop, el1_registers, load_from_unmapped_ipa,
+        store_to_unmapped_ipa, sum_of_table,
+    };
 
     /// Records X0 at each `hvc #1`, at most 8 times.
     #[derive(Default)]
@@ -241,5 +261,43 @@ mod needs_vm {
         let registers = run_guest(adrp_and_adr(), &mut NoHostCalls).unwrap();
         assert_eq!(registers.x[0], registers.x[1]);
         assert_eq!(registers.x[2], 0x55);
+    }
+
+    /// Runs a program that must stop with a data abort exit, and returns the
+    /// syndrome, PC, virtual address and IPA.
+    fn data_abort(program: &[u8]) -> (Syndrome, u64, u64, u64) {
+        let error = run_guest(program, &mut NoHostCalls).unwrap_err();
+        let Error::Exception {
+            class,
+            syndrome,
+            pc,
+            virtual_address,
+            physical_address,
+        } = error
+        else {
+            panic!("unexpected result: {error}");
+        };
+        assert_eq!(class, EC_DATA_ABORT_LOWER, "{error}");
+        (Syndrome(syndrome), pc, virtual_address, physical_address)
+    }
+
+    #[test]
+    fn load_from_unmapped_ipa_reports_the_address() {
+        let (syndrome, pc, address, ipa) = data_abort(load_from_unmapped_ipa());
+        assert!(matches!(
+            syndrome.fault_status(),
+            Some(FaultStatus::Translation { .. })
+        ));
+        assert!(!syndrome.is_write());
+        // PC is the load, the second instruction.
+        assert_eq!(pc, LOAD_IPA + 4);
+        assert_eq!((address, ipa), (0x4001_0008, 0x4001_0008));
+    }
+
+    #[test]
+    fn store_to_unmapped_ipa_reports_the_address() {
+        let (syndrome, _, address, ipa) = data_abort(store_to_unmapped_ipa());
+        assert!(syndrome.is_write());
+        assert_eq!((address, ipa), (0x4001_0010, 0x4001_0010));
     }
 }

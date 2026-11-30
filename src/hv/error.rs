@@ -5,6 +5,7 @@
 use std::fmt;
 
 use super::{Exit, sys};
+use crate::syndrome::Syndrome;
 
 /// An error from the Hypervisor.framework wrappers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +23,15 @@ pub enum Error {
     BadMapping { ipa: u64, size: usize },
     /// A guest memory access is outside the mapping.
     OutOfRange { ipa: u64, len: usize },
-    /// The guest caused an exception that is not a host call.
-    Exception { class: u8, syndrome: u64, pc: u64 },
+    /// The guest caused an exception that is not a host call. For an abort,
+    /// the addresses are the faulting virtual address and IPA.
+    Exception {
+        class: u8,
+        syndrome: u64,
+        pc: u64,
+        virtual_address: u64,
+        physical_address: u64,
+    },
     /// The vCPU stopped for a reason other than an exception.
     UnexpectedExit { exit: Exit, pc: u64 },
     /// A host call handler does not know the HVC immediate.
@@ -93,10 +101,33 @@ impl fmt::Display for Error {
                 class,
                 syndrome,
                 pc,
-            } => write!(
-                f,
-                "unexpected exception: EC {class:#04x}, syndrome {syndrome:#x}, PC {pc:#x}"
-            ),
+                virtual_address,
+                physical_address,
+            } => {
+                write!(
+                    f,
+                    "unexpected exception: EC {class:#04x}, syndrome {syndrome:#x}, PC {pc:#x}"
+                )?;
+                // An abort that exits to the host is a stage 2 abort. A
+                // stage 1 fault goes to the guest's EL1.
+                let syndrome = Syndrome(*syndrome);
+                if let Some(status) = syndrome.fault_status() {
+                    let access = if syndrome.is_write() { ", write" } else { "" };
+                    write!(f, ": stage 2 {status}{access}")?;
+                    if syndrome.address_is_valid() {
+                        write!(f, " at address {virtual_address:#x}")?;
+                    }
+                    if syndrome.is_stage_1_walk() {
+                        write!(
+                            f,
+                            " on a stage 1 table walk, table IPA {physical_address:#x}"
+                        )?;
+                    } else {
+                        write!(f, ", IPA {physical_address:#x}")?;
+                    }
+                }
+                Ok(())
+            }
             Error::UnexpectedExit { exit, pc } => {
                 write!(f, "unexpected vCPU exit {exit:?} at PC {pc:#x}")
             }
@@ -175,11 +206,50 @@ mod tests {
         let exception = Error::Exception {
             class: 0x20,
             syndrome: 0x8200_0006,
-            pc: 0x8000_0000,
+            pc: 0x1000_0000,
+            virtual_address: 0x1000_0000,
+            physical_address: 0x8000_0000,
         };
         assert_eq!(
             exception.to_string(),
-            "unexpected exception: EC 0x20, syndrome 0x82000006, PC 0x80000000"
+            "unexpected exception: EC 0x20, syndrome 0x82000006, PC 0x10000000: stage 2 \
+             translation fault, level 2 at address 0x10000000, IPA 0x80000000"
+        );
+        let store = Error::Exception {
+            class: 0x24,
+            syndrome: 0x93c2_8046,
+            pc: 0x4000_0004,
+            virtual_address: 0x4800_1010,
+            physical_address: 0x4900_0010,
+        };
+        assert_eq!(
+            store.to_string(),
+            "unexpected exception: EC 0x24, syndrome 0x93c28046, PC 0x40000004: stage 2 \
+             translation fault, level 2, write at address 0x48001010, IPA 0x49000010"
+        );
+        let walk = Error::Exception {
+            class: 0x24,
+            syndrome: 0x9200_0087,
+            pc: 0x4000_0000,
+            virtual_address: 0x8000_0000,
+            physical_address: 0x4003_4000,
+        };
+        assert_eq!(
+            walk.to_string(),
+            "unexpected exception: EC 0x24, syndrome 0x92000087, PC 0x40000000: stage 2 \
+             translation fault, level 3 at address 0x80000000 on a stage 1 table walk, table \
+             IPA 0x40034000"
+        );
+        let breakpoint = Error::Exception {
+            class: 0x3c,
+            syndrome: 0xf200_0000,
+            pc: 0x4000_0000,
+            virtual_address: 0,
+            physical_address: 0,
+        };
+        assert_eq!(
+            breakpoint.to_string(),
+            "unexpected exception: EC 0x3c, syndrome 0xf2000000, PC 0x40000000"
         );
         let exit = Error::UnexpectedExit {
             exit: Exit::VtimerActivated,

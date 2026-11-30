@@ -364,6 +364,8 @@ mod needs_vm {
             class,
             syndrome,
             pc,
+            virtual_address,
+            physical_address,
         } = error
         else {
             panic!("unexpected result: {error}");
@@ -372,6 +374,7 @@ mod needs_vm {
         assert_eq!(class, 0x20, "{error}");
         assert_eq!((syndrome >> 26) & 0x3f, 0x20);
         assert_eq!(pc, unmapped);
+        assert_eq!((virtual_address, physical_address), (unmapped, unmapped));
     }
 
     #[test]

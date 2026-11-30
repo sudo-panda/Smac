@@ -27,7 +27,11 @@ pub fn run_until_stop(
 ) -> Result<(), Error> {
     loop {
         match vcpu.run()? {
-            Exit::Exception { syndrome, .. } => match syndrome.hvc_immediate() {
+            Exit::Exception {
+                syndrome,
+                virtual_address,
+                physical_address,
+            } => match syndrome.hvc_immediate() {
                 Some(immediate) => {
                     if handler.host_call(vcpu, immediate)? == Control::Stop {
                         return Ok(());
@@ -38,6 +42,8 @@ pub fn run_until_stop(
                         class: syndrome.exception_class(),
                         syndrome: syndrome.0,
                         pc: vcpu.reg(Reg::PC)?,
+                        virtual_address,
+                        physical_address,
                     });
                 }
             },
