@@ -4,8 +4,9 @@
 
 //! Events: kernel objects that the services signal, and that the process
 //! waits for with svcWaitSynchronization through a readable event handle.
-//! An event stays signaled until the process resets it with
-//! svcResetSignal, so a signal wakes each thread that waits for it.
+//! An event stays signaled until the process resets it with svcResetSignal
+//! or a service clears it, so a signal wakes each thread that waits for
+//! it.
 
 use std::collections::BTreeMap;
 

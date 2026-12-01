@@ -505,6 +505,32 @@ mod needs_devkitpro {
             );
         }
 
+        /// display opens the default display of vi:u (display 0), creates a
+        /// stray layer (layer 1, binder 1) and its window, and makes a libnx
+        /// framebuffer of two buffers: the binder relay connects the window,
+        /// gives the buffer free event (GetNativeHandle) and takes the two
+        /// buffers (SetPreallocatedBuffer). Two frames are dequeued, drawn and
+        /// queued. Nothing consumes them, so a third dequeue would block:
+        /// libnx gives LibnxBinderError_WouldBlock (0x1d5d) for the status
+        /// WouldBlock (-11). Then it closes everything.
+        #[test]
+        fn display_queues_frames_of_a_framebuffer() {
+            let run = run_nro(&homebrew::nro("display")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "window: result 0x0, display 0, layer 1, binder 1",
+                    "framebuffer: result 0x0",
+                    "frame 0 queued",
+                    "frame 1 queued",
+                    "third dequeue: result 0x1d5d",
+                    "closed",
+                ]
+            );
+        }
+
         /// event gets a readable event from smac:t, and waits for it with
         /// svcWaitSynchronization (0x18):
         ///

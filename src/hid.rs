@@ -574,6 +574,10 @@ mod tests {
             unreachable!("the service of the test has no events")
         }
 
+        fn clear_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
+        }
+
         fn shared_memory(
             &mut self,
             _: &'static str,

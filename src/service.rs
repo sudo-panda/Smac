@@ -119,6 +119,9 @@ pub trait Context {
     /// request.
     fn signal_event(&mut self, id: EventId);
 
+    /// Clears the event `id`.
+    fn clear_event(&mut self, id: EventId);
+
     /// Gives a new handle of the client to the shared memory `name` of the
     /// services, which the client maps with `permission`
     /// (svcMapSharedMemory). The first call creates the memory: `size`
@@ -223,6 +226,10 @@ mod tests {
         }
 
         fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn clear_event(&mut self, _: crate::event::EventId) {
             unreachable!("the service of the test has no events")
         }
 

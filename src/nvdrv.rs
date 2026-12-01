@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::hv::Error;
-use crate::ipc::{Buffer, Reply, Request};
+use crate::ipc::{Reply, Request, auto_select};
 use crate::service::{Command, Context, Registry, Service};
 
 /// NvResult values of Ryujinx (Types/NvResult.cs).
@@ -118,16 +118,6 @@ fn input_u32(command: &str, request: &Request, offset: usize) -> Result<u32, Err
         .bytes::<4>(offset)
         .map(u32::from_le_bytes)
         .ok_or_else(|| input_error(command, request))
-}
-
-/// Buffer `index` of an auto-select buffer pair: the map alias buffer of
-/// `aliases`, or the pointer buffer of `pointers` if the map alias buffer
-/// is empty (libnx cmif.h, SfBufferAttr_HipcAutoSelect, sends both).
-fn auto_select(aliases: &[Buffer], pointers: &[Buffer], index: usize) -> Option<Buffer> {
-    match aliases.get(index) {
-        Some(buffer) if buffer.size != 0 => Some(*buffer),
-        _ => pointers.get(index).copied(),
-    }
 }
 
 /// The parts of an ioctl number (libnx nvidia/ioctl.h): the number in bits

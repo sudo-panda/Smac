@@ -98,6 +98,16 @@ impl Request {
     }
 }
 
+/// Buffer `index` of an auto-select buffer pair: the map alias buffer of
+/// `aliases`, or the pointer buffer of `pointers` if the map alias buffer
+/// is empty (libnx cmif.h, SfBufferAttr_HipcAutoSelect, sends both).
+pub fn auto_select(aliases: &[Buffer], pointers: &[Buffer], index: usize) -> Option<Buffer> {
+    match aliases.get(index) {
+        Some(buffer) if buffer.size != 0 => Some(*buffer),
+        _ => pointers.get(index).copied(),
+    }
+}
+
 /// Why a message cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageError {

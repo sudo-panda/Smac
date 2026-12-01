@@ -612,6 +612,7 @@ impl<M: UserMemory> Kernel<M> {
         let hid_task = hid::register(&mut registry, &hid_input);
         let nvmap = crate::nvdrv::Nvmap::default();
         crate::nvdrv::register(&mut registry, &nvmap);
+        crate::vi::register(&mut registry, &crate::vi::Display::default());
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);

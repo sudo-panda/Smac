@@ -534,6 +534,10 @@ impl Context for ServiceContext<'_> {
         self.events.signal(id);
     }
 
+    fn clear_event(&mut self, id: EventId) {
+        self.events.reset(id);
+    }
+
     fn shared_memory(
         &mut self,
         name: &'static str,
