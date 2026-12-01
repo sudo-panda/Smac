@@ -9,10 +9,34 @@ publish = false
 
 [workspace.dependencies]
 cc = "1.12.0"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false }
+objc2-metal = { version = "0.3.2", default-features = false }
 sha2 = "0.11.3"
 
 [dependencies]
 sha2 = { workspace = true }
+
+# Metal, through the objc2 bindings.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["std", "NSError", "NSString"] }
+objc2-metal = { workspace = true, features = [
+    "std",
+    "MTLAllocation",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
 
 [build-dependencies]
 cc = { workspace = true }
