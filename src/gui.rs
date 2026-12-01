@@ -182,6 +182,13 @@ impl Settings {
         self.input.save(&self.data_dir, None)
     }
 
+    /// Connects the host mouse as the mouse of the programs, or not, and
+    /// saves the input config.
+    pub fn set_mouse(&mut self, mouse: bool) -> Result<(), String> {
+        self.input.mouse = mouse;
+        self.input.save(&self.data_dir, None)
+    }
+
     /// Sets docked mode or handheld mode, and saves the input config.
     pub fn set_docked(&mut self, docked: bool) -> Result<(), String> {
         let handheld = self.input.players[0]
@@ -516,6 +523,16 @@ mod tests {
         assert!(settings.open_player(0).is_err());
         assert!(settings.editor.is_none());
         assert!(settings.save_profile("x").is_err());
+    }
+
+    /// The mouse setting goes to the input config.
+    #[test]
+    fn the_mouse_setting_is_saved() {
+        let folder = data_dir("mouse");
+        let mut settings = Settings::load(&folder).unwrap();
+        assert!(!settings.input.mouse);
+        settings.set_mouse(true).unwrap();
+        assert!(InputConfig::load(&folder, None).unwrap().mouse);
     }
 
     /// Unsaved changes stay after the games page, and go with a reload.

@@ -344,6 +344,9 @@ pub struct PlayerConfig {
 pub struct InputConfig {
     /// True in docked mode, false in handheld mode.
     pub docked: bool,
+    /// True if the host mouse is the mouse of the programs. Off by default,
+    /// as in Ryujinx (EnableMouse) and yuzu (mouse_enabled).
+    pub mouse: bool,
     /// The settings of players 1 to 8; a player without settings has no
     /// controller.
     pub players: [Option<PlayerConfig>; PLAYERS],
@@ -360,6 +363,7 @@ impl Default for InputConfig {
         });
         InputConfig {
             docked: true,
+            mouse: false,
             players,
         }
     }
@@ -423,6 +427,8 @@ impl DsuFile {
 struct InputFile {
     #[serde(default = "docked_by_default")]
     docked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mouse: bool,
     /// The players, by their numbers from 1 to 8.
     #[serde(default)]
     players: BTreeMap<String, PlayerFile>,
@@ -475,6 +481,7 @@ impl InputConfig {
             }
             Ok(InputConfig {
                 docked: file.docked,
+                mouse: file.mouse,
                 players,
             })
         };
@@ -486,6 +493,7 @@ impl InputConfig {
     pub fn save(&self, data_dir: &Path, program_id: Option<u64>) -> Result<(), String> {
         let file = InputFile {
             docked: self.docked,
+            mouse: self.mouse,
             players: self
                 .players
                 .iter()
@@ -690,6 +698,7 @@ mod tests {
         );
         let mut config = InputConfig {
             docked: false,
+            mouse: true,
             ..InputConfig::default()
         };
         config.players[3] = Some(PlayerConfig {

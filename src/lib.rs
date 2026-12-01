@@ -123,6 +123,9 @@ pub mod gamepads;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod dsu;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod mouse;
+
 pub mod data_dir;
 
 pub mod config;

@@ -13,7 +13,9 @@
 //! The settings have a page for each player and a page for the games
 //! folder, whose games run in the same window. While a game runs, F1 shows
 //! or hides the settings; the keys go to the game while the settings are
-//! hidden. Closing the window ends Smac and its game.
+//! hidden. Closing the window ends Smac and its game. The mouse of the
+//! game, if the input config connects it, follows the pointer, the
+//! buttons and the wheel while the settings are hidden.
 //!
 //! While "press a button to bind" waits, Escape stops the wait, and F1 and
 //! the left mouse button stay for the window: the other keys, mouse
@@ -60,11 +62,12 @@ mod app {
     use smac::hid::{ControllerType, Input, PLAYERS};
     use smac::keyboard::{KeyEvent, Keyboard};
     use smac::mapping::{DeviceKind, HostInput, MouseButton, targets};
+    use smac::mouse::Mouse;
     use smac::renderer::Renderer;
     use smac::run::{BackgroundRun, BoxError, Controllers};
     use smac::window::{START_SIZE, attach_layer, fit_layer, mouse_button};
     use winit::application::ApplicationHandler;
-    use winit::event::{ButtonSource, ElementState, WindowEvent};
+    use winit::event::{ButtonSource, ElementState, MouseScrollDelta, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::window::{Window, WindowAttributes, WindowId};
@@ -176,6 +179,11 @@ mod app {
         let mut docked = panel.settings.input.docked;
         if ui.checkbox(&mut docked, "Docked mode").changed() {
             let result = panel.settings.set_docked(docked);
+            panel.report(result);
+        }
+        let mut mouse = panel.settings.input.mouse;
+        if ui.checkbox(&mut mouse, "Mouse for the game").changed() {
+            let result = panel.settings.set_mouse(mouse);
             panel.report(result);
         }
         let Some(editor) = &panel.settings.editor else {
@@ -317,6 +325,19 @@ mod app {
         run: BackgroundRun,
         keyboards: Vec<Keyboard>,
         mappings: Vec<(usize, smac::mapping::Mapping)>,
+        mouse: Option<Mouse>,
+    }
+
+    impl RunningGame {
+        /// All keys and mouse buttons go up for the game.
+        fn release_all(&mut self) {
+            for keyboard in &mut self.keyboards {
+                keyboard.release_all();
+            }
+            if let Some(mouse) = &mut self.mouse {
+                mouse.release_all();
+            }
+        }
     }
 
     struct App {
@@ -382,6 +403,7 @@ mod app {
                 Ok(RunningGame {
                     run,
                     keyboards: Vec::new(),
+                    mouse: None,
                     mappings,
                 })
             })();
@@ -431,6 +453,7 @@ mod app {
                         Keyboard::with_mapping(input.clone(), *player, mapping.clone())
                     })
                     .collect();
+                game.mouse = Some(Mouse::new(input));
             }
             if game.run.ended.load(Ordering::Acquire) {
                 let game = self.game.take().unwrap();
@@ -590,9 +613,28 @@ mod app {
                     }
                 }
                 WindowEvent::Focused(false) => {
-                    for keyboard in self.game.iter_mut().flat_map(|game| &mut game.keyboards) {
-                        keyboard.release_all();
+                    if let Some(game) = &mut self.game {
+                        game.release_all();
                     }
+                }
+                WindowEvent::PointerMoved { position, .. } if self.keys_go_to_the_game() => {
+                    let size = self
+                        .window
+                        .as_ref()
+                        .map(|(window, _)| window.surface_size());
+                    let mouse = self.game.as_mut().and_then(|game| game.mouse.as_mut());
+                    if let (Some(mouse), Some(size)) = (mouse, size) {
+                        mouse.moved((position.x, position.y), (size.width, size.height));
+                    }
+                }
+                WindowEvent::MouseWheel {
+                    delta: MouseScrollDelta::LineDelta(x, y),
+                    ..
+                } if self.keys_go_to_the_game() => {
+                    if let Some(mouse) = self.game.as_mut().and_then(|game| game.mouse.as_mut()) {
+                        mouse.wheel((*x, *y));
+                    }
+                    return;
                 }
                 WindowEvent::KeyboardInput { event: key, .. } => {
                     let pressed = key.state == ElementState::Pressed;
@@ -602,12 +644,11 @@ mod app {
                     if code == KeyCode::F1 {
                         if pressed && self.game.is_some() {
                             self.show_settings = !self.show_settings;
-                            // Keys that are down when the settings show go
-                            // up for the game: their releases go to egui.
-                            for keyboard in
-                                self.game.iter_mut().flat_map(|game| &mut game.keyboards)
-                            {
-                                keyboard.release_all();
+                            // Keys and buttons that are down when the
+                            // settings show go up for the game: their
+                            // releases go to egui.
+                            if let Some(game) = &mut self.game {
+                                game.release_all();
                             }
                             self.request_redraw();
                         }
@@ -651,8 +692,13 @@ mod app {
                         return;
                     };
                     if self.keys_go_to_the_game() {
-                        for keyboard in self.game.iter_mut().flat_map(|game| &mut game.keyboards) {
-                            keyboard.mouse(mouse, pressed);
+                        if let Some(game) = &mut self.game {
+                            for keyboard in &mut game.keyboards {
+                                keyboard.mouse(mouse, pressed);
+                            }
+                            if let Some(host_mouse) = &mut game.mouse {
+                                host_mouse.button(mouse, pressed);
+                            }
                         }
                         return;
                     }

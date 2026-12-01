@@ -39,6 +39,10 @@
 //! (`Orientation`). The program finds the LIFO from the handle that libnx
 //! hidGetSixAxisSensorHandles makes, without IPC.
 //!
+//! The host mouse is the mouse of hid (`MouseState`), when the input
+//! config connects it. After ActivateMouse, the update writes it to the
+//! mouse LIFO of the shared memory.
+//!
 //! Each controller also has two vibration devices, left and right. The
 //! program sends vibration values for them (SendVibrationValue and
 //! SendVibrationValues), which `Input` keeps for the host
@@ -125,6 +129,24 @@ const SIX_AXIS_IS_CONNECTED: u32 = 1 << 0;
 /// The six-axis sensors of a controller: the sensor of the controller, or
 /// the left and the right Joy-Con of a pair.
 pub const SENSORS: usize = 2;
+
+// The mouse (libnx hid.h HidMouseSharedMemoryFormat), after the debug pad
+// (0x400 bytes) and the touch screen (0x3000 bytes): a HidMouseLifo, whose
+// HidMouseStateAtomicStorage entries have the size of those of the npads.
+const MOUSE_OFFSET: u64 = 0x3400;
+const MOUSE_SIZE: usize = 0x400;
+
+// HidMouseState, after the sampling number of its atomic storage.
+const MOUSE_SAMPLING: usize = 0x0;
+const MOUSE_X: usize = 0x8;
+const MOUSE_Y: usize = 0xc;
+const MOUSE_DELTA_X: usize = 0x10;
+const MOUSE_DELTA_Y: usize = 0x14;
+const MOUSE_WHEEL_DELTA_X: usize = 0x18;
+const MOUSE_WHEEL_DELTA_Y: usize = 0x1c;
+const MOUSE_BUTTONS: usize = 0x20;
+const MOUSE_ATTRIBUTES: usize = 0x24;
+const MOUSE_IS_CONNECTED: u32 = 1 << 1;
 
 /// The vibration devices of a controller: left (0) and right (1), the
 /// device index of libnx HidVibrationDeviceHandle.
@@ -316,6 +338,18 @@ impl Default for Motion {
     }
 }
 
+/// The state of the mouse: the position on the screen of 1280 by 720
+/// points, the buttons (libnx HidMouseButton bits), and the sums of the
+/// moves of the wheel, from which the update gives the moves since the
+/// last entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseState {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u32,
+    pub wheel: (i32, i32),
+}
+
 /// A vibration value (libnx HidVibrationValue): the amplitude, from 0 to
 /// 1, and the frequency in Hz of the low and the high band.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,6 +416,10 @@ struct Shared {
     /// The vibration value of each vibration device of each player.
     vibration: [[Vibration; VIBRATION_DEVICES]; PLAYERS],
     rumble_waker: Option<RumbleWaker>,
+    /// The mouse, if the input config connects it.
+    mouse: Option<MouseState>,
+    /// True after ActivateMouse: the update writes the mouse.
+    mouse_active: bool,
 }
 
 impl Default for Shared {
@@ -400,6 +438,8 @@ impl Default for Shared {
             motion: [[Motion::default(); SENSORS]; PLAYERS],
             vibration: [[Vibration::default(); VIBRATION_DEVICES]; PLAYERS],
             rumble_waker: None,
+            mouse: None,
+            mouse_active: false,
         }
     }
 }
@@ -477,6 +517,24 @@ impl Input {
         self.lock().motion[player][sensor]
     }
 
+    /// Connects the mouse, at the top left with no buttons, or takes it
+    /// away.
+    pub fn connect_mouse(&self, connected: bool) {
+        self.lock().mouse = connected.then(MouseState::default);
+    }
+
+    /// Changes the state of the mouse with `change`, if it is connected.
+    pub fn update_mouse(&self, change: impl FnOnce(&mut MouseState)) {
+        if let Some(mouse) = &mut self.lock().mouse {
+            change(mouse);
+        }
+    }
+
+    /// The state of the mouse, if it is connected.
+    pub fn mouse(&self) -> Option<MouseState> {
+        self.lock().mouse
+    }
+
     /// The vibration values of the left and the right vibration device of
     /// the controller of `player`.
     pub fn vibration(&self, player: usize) -> [Vibration; VIBRATION_DEVICES] {
@@ -542,11 +600,27 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
     // The image of each npad entry, and its controller.
     let mut npads: Vec<(Option<ControllerType>, Npad)> =
         (0..NPAD_COUNT).map(|_| (None, Npad::empty())).collect();
+    // The image of the mouse, and the state of its last entry.
+    let mut mouse = (
+        Image::new(MOUSE_SIZE, vec![Lifo::mouse()]),
+        MouseState::default(),
+    );
     let input = input.clone();
     Box::new(move |context: &mut TaskContext<'_>| {
         let shared = input.lock();
         let (connected, docked) = (shared.npads(), shared.docked);
+        let (mouse_now, mouse_active) = (shared.mouse, shared.mouse_active);
         drop(shared);
+        if mouse_active {
+            let (image, last) = &mut mouse;
+            update_mouse(image, last, mouse_now);
+            for words in image.steps() {
+                if !context.update_shared_memory(SHARED_MEMORY_NAME, MOUSE_OFFSET, &words)? {
+                    return Ok(());
+                }
+            }
+            image.published = image.words.clone();
+        }
         for (entry, ((controller, npad), now)) in npads.iter_mut().zip(connected).enumerate() {
             let type_now = now.map(|(controller, _, _)| controller);
             if *controller != type_now {
@@ -600,6 +674,14 @@ impl Lifo {
         Lifo {
             offset: SIX_AXIS_LIFOS + SIX_AXIS_LIFO_SIZE * lifo,
             entry_size: SIX_AXIS_ENTRY_SIZE,
+        }
+    }
+
+    /// The mouse LIFO, at the start of its region.
+    fn mouse() -> Lifo {
+        Lifo {
+            offset: 0,
+            entry_size: LIFO_ENTRY_SIZE,
         }
     }
 
@@ -694,6 +776,40 @@ fn multiply(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         aw * by - ax * bz + ay * bw + az * bx,
         aw * bz + ax * by - ay * bx + az * bw,
     ]
+}
+
+/// Writes a new entry to the mouse LIFO of `image`, as Ryujinx does
+/// (MouseDevice.cs, Update): the state of a connected mouse `now`, with the
+/// moves since `last`, the state of the last entry, and IsConnected; or an
+/// empty state. The first update fills the other 16 entries with empty
+/// states first, as Ryujinx ActivateMouse does "to avoid issues with some
+/// games" (IHidServer.cs).
+fn update_mouse(image: &mut Image, last: &mut MouseState, now: Option<MouseState>) {
+    if image.get64(LIFO_BUFFER_COUNT) == 0 {
+        image.set_buffer_counts();
+        for _ in 1..ENTRIES {
+            image.push(Lifo::mouse(), |image, at, sampling| {
+                image.put64(at + MOUSE_SAMPLING, sampling);
+            });
+        }
+    }
+    let previous = *last;
+    *last = now.unwrap_or_default();
+    image.push(Lifo::mouse(), |image, at, sampling| {
+        image.put64(at + MOUSE_SAMPLING, sampling);
+        let Some(now) = now else {
+            return;
+        };
+        let put = |image: &mut Image, offset, value: i32| image.put32(at + offset, value as u32);
+        put(image, MOUSE_X, now.x);
+        put(image, MOUSE_Y, now.y);
+        put(image, MOUSE_DELTA_X, now.x - previous.x);
+        put(image, MOUSE_DELTA_Y, now.y - previous.y);
+        put(image, MOUSE_WHEEL_DELTA_X, now.wheel.0 - previous.wheel.0);
+        put(image, MOUSE_WHEEL_DELTA_Y, now.wheel.1 - previous.wheel.1);
+        image.put32(at + MOUSE_BUTTONS, now.buttons);
+        image.put32(at + MOUSE_ATTRIBUTES, MOUSE_IS_CONNECTED);
+    });
 }
 
 /// The image of a region of the shared memory with LIFOs, as 64-bit
@@ -1067,6 +1183,15 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// ActivateMouse: takes the applet resource user ID (libnx
+    /// hidInitializeMouse); the update then writes the mouse, as Ryujinx
+    /// activates it (IHidServer.cs).
+    fn activate_mouse(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        input_u32("ActivateMouse", request)?;
+        self.input.lock().mouse_active = true;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// ActivateNpadWithRevision: takes the revision and the applet resource
     /// user ID, and activates the npads.
     fn activate_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -1083,6 +1208,11 @@ impl Service for Hid {
             id: 0,
             name: "CreateAppletResource",
             handler: Hid::create_applet_resource,
+        },
+        Command {
+            id: 21,
+            name: "ActivateMouse",
+            handler: Hid::activate_mouse,
         },
         Command {
             id: 66,
@@ -1363,6 +1493,45 @@ mod tests {
             ),
             (0.5, 100.0, 0.25, 200.0)
         );
+    }
+
+    /// The first update of the mouse fills its LIFO with 16 empty entries
+    /// and the state; the next gives the moves since the last entry. A
+    /// mouse that is not connected gives empty entries.
+    #[test]
+    fn updates_write_the_mouse() {
+        let mut image = Image::new(MOUSE_SIZE, vec![Lifo::mouse()]);
+        let mut last = MouseState::default();
+        let mut now = MouseState {
+            x: 100,
+            y: 50,
+            buttons: 1,
+            wheel: (0, 2),
+        };
+        update_mouse(&mut image, &mut last, Some(now));
+        let i32_at = |image: &Image, offset: usize| {
+            (image.words[offset / 8] >> (8 * (offset % 8))) as u32 as i32
+        };
+        assert_eq!(image.get64(LIFO_BUFFER_COUNT), 17);
+        assert_eq!(image.get64(LIFO_TAIL), 0);
+        assert_eq!(image.get64(LIFO_ENTRY_COUNT), 16);
+        let entry = |index: usize| 0x20 + 0x30 * index + 8;
+        assert_eq!(image.get64(entry(0)), 17);
+        // x, y, the moves, the wheel, the buttons and IsConnected.
+        let fields = |image: &Image, at: usize| {
+            (0..8)
+                .map(|i| i32_at(image, at + 8 + 4 * i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(&image, entry(0)), [100, 50, 100, 50, 0, 2, 1, 2]);
+        assert_eq!(fields(&image, entry(16)), [0; 8]);
+        now.x = 90;
+        now.wheel = (-1, 2);
+        update_mouse(&mut image, &mut last, Some(now));
+        assert_eq!(image.get64(entry(1)), 18);
+        assert_eq!(fields(&image, entry(1)), [90, 50, -10, 0, -1, 0, 1, 2]);
+        update_mouse(&mut image, &mut last, None);
+        assert_eq!(fields(&image, entry(2)), [0; 8]);
     }
 
     /// The motion of a controller at rest.

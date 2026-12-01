@@ -85,8 +85,9 @@ mod needs_devkitpro {
         use smac::keyboard::KeyEvent;
 
         use super::super::common::{
-            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
-            run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup, run_program,
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_feeding,
+            run_nro_with_frames, run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup,
+            run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -623,6 +624,57 @@ mod needs_devkitpro {
             );
             assert_eq!(wakes.load(Ordering::Relaxed), 2);
             assert_eq!(gamepads.lock().unwrap().rumble(), [(1, 55704, 9830)]);
+        }
+
+        /// The mouse part of the milestone 14 test: a fake host mouse in a
+        /// window of 1280 by 720 pixels (smac::mouse) moves to the middle,
+        /// presses the left button, turns the wheel one line up, moves to
+        /// the top right corner, and releases the button; then the right
+        /// button ends the program. The program activates the mouse
+        /// (ActivateMouse 21), and reads the position, the moves since the
+        /// last entry, the wheel moves and the buttons (libnx
+        /// HidMouseButton) from the mouse LIFO.
+        #[test]
+        fn the_host_mouse_reaches_the_program() {
+            use smac::mapping::MouseButton;
+            use smac::mouse::Mouse;
+            enum Event {
+                Move(f64, f64),
+                Button(MouseButton, bool),
+                Wheel(f32),
+            }
+            let events = vec![
+                Event::Move(640.0, 360.0),
+                Event::Button(MouseButton::Left, true),
+                Event::Wheel(1.0),
+                Event::Move(1279.5, 0.0),
+                Event::Button(MouseButton::Left, false),
+                Event::Button(MouseButton::Right, true),
+            ];
+            let run = run_nro_feeding(&homebrew::nro("mouse"), events, |input| {
+                input.connect_mouse(true);
+                let mut mouse = Mouse::new(input);
+                Box::new(move |event| match event {
+                    Event::Move(x, y) => mouse.moved((x, y), (1280, 720)),
+                    Event::Button(button, pressed) => mouse.button(button, pressed),
+                    Event::Wheel(lines) => mouse.wheel((0.0, lines)),
+                })
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "ready",
+                    "x 640, y 360, moved 640 360, wheel 0 0, buttons 0x0",
+                    "x 640, y 360, moved 640 360, wheel 0 0, buttons 0x1",
+                    "x 640, y 360, moved 640 360, wheel 0 1, buttons 0x1",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x1",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x0",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x2",
+                ]
+            );
         }
 
         /// The milestone 12 test: a fake host gamepad drives player 1 with a

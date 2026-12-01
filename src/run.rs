@@ -32,6 +32,8 @@ pub type BoxError = Box<dyn Error + Send + Sync>;
 /// profile of each player that has one.
 pub struct Controllers {
     docked: bool,
+    /// True if the host mouse is the mouse of the program.
+    mouse: bool,
     /// Each player with a profile, its profile, and the name of its
     /// gamepad.
     players: Vec<(usize, Profile, Option<String>)>,
@@ -85,6 +87,7 @@ impl Controllers {
         }
         Ok(Controllers {
             docked: config.docked,
+            mouse: config.mouse,
             players,
             dsu,
         })
@@ -93,6 +96,7 @@ impl Controllers {
     /// Gives the players their controllers in `input`.
     pub fn connect(&self, input: &hid::Input) {
         input.set_docked(self.docked);
+        input.connect_mouse(self.mouse);
         for player in 0..PLAYERS {
             let controller = self
                 .players

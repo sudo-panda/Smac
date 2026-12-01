@@ -27,7 +27,7 @@ use objc2_metal::MTLCommandBuffer;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ButtonSource, ElementState, WindowEvent};
+use winit::event::{ButtonSource, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -37,6 +37,7 @@ use crate::compositor::Frame;
 use crate::hid;
 use crate::keyboard::{KeyEvent, Keyboard};
 use crate::mapping::{Mapping, MouseButton};
+use crate::mouse::Mouse;
 use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
@@ -136,6 +137,7 @@ struct App {
     program: Program,
     renderer: Renderer,
     keyboards: Vec<Keyboard>,
+    mouse: Option<Mouse>,
     window: Option<(Box<dyn Window>, Retained<CAMetalLayer>)>,
     closed: Rc<Cell<Option<Closed>>>,
     error: Rc<Cell<Option<String>>>,
@@ -212,6 +214,7 @@ impl ApplicationHandler for App {
                     Keyboard::with_mapping(input.clone(), *player, mapping.clone())
                 })
                 .collect();
+            self.mouse = Some(Mouse::new(input));
         }
         if let Some((window, _)) = &self.window {
             window.request_redraw();
@@ -246,15 +249,36 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if let Some(button) = mouse_button(button) {
+                    let pressed = state == ElementState::Pressed;
                     for keyboard in &mut self.keyboards {
-                        keyboard.mouse(button, state == ElementState::Pressed);
+                        keyboard.mouse(button, pressed);
                     }
+                    if let Some(mouse) = &mut self.mouse {
+                        mouse.button(button, pressed);
+                    }
+                }
+            }
+            WindowEvent::PointerMoved { position, .. } => {
+                if let (Some(mouse), Some((window, _))) = (&mut self.mouse, &self.window) {
+                    let size = window.surface_size();
+                    mouse.moved((position.x, position.y), (size.width, size.height));
+                }
+            }
+            WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::LineDelta(x, y),
+                ..
+            } => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.wheel((x, y));
                 }
             }
             // Keys that go up while the window has no focus send no event.
             WindowEvent::Focused(false) => {
                 for keyboard in &mut self.keyboards {
                     keyboard.release_all();
+                }
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.release_all();
                 }
             }
             _ => {}
@@ -274,6 +298,7 @@ pub fn run(
         program,
         renderer: Renderer::new()?,
         keyboards: Vec::new(),
+        mouse: None,
         window: None,
         closed: Rc::clone(&closed),
         error: Rc::clone(&error),

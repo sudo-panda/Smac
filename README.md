@@ -171,6 +171,14 @@ dsu = { server = "127.0.0.1:26760", slot = 0 }
 Smac reads DSU servers only in a run with a window. The settings window
 keeps the DSU slot of a player; edit `input.toml` to change it.
 
+With `mouse = true` at the top of `input.toml` (or "Mouse for the game" in
+the settings window), the host mouse is the USB mouse of the programs: the
+pointer on a 1280 by 720 screen in the middle of the window, the buttons,
+and the moves of a mouse wheel. It is off by default, as in Ryujinx and
+yuzu. The Joy-Con 2 mouse mode of Switch 2 games uses hid commands whose
+data no public documentation describes, so those commands give an error
+that names them.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode
