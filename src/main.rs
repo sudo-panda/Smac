@@ -187,7 +187,7 @@ fn run_windowed(
     controllers: smac::run::Controllers,
 ) -> Result<(), BoxError> {
     use std::any::Any;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use smac::gamepads::Gamepads;
     use smac::window::{self, Closed, Program};
@@ -208,7 +208,7 @@ fn run_windowed(
                 true => Box::new(()),
                 false => {
                     let players = Gamepads::new(input.clone(), gamepads);
-                    Box::new(smac::gamepads::spawn(players)?)
+                    Box::new(smac::gamepads::spawn(Arc::new(Mutex::new(players)), None)?)
                 }
             };
             Ok(thread)
