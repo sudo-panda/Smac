@@ -20,6 +20,18 @@ pub mod boot;
 
 pub mod nro;
 
+pub mod lz4;
+
+pub mod nso;
+
+pub mod npdm;
+
+pub mod console;
+
+pub mod program;
+
+pub mod romfs;
+
 pub mod layout;
 
 pub mod loader;
@@ -39,6 +51,12 @@ pub mod sm;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod handle_table;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod sessions;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod fsp;
 
 pub mod version;
 

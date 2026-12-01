@@ -15,6 +15,36 @@ dump: a loose ExeFS folder (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk*`)
 with a `romfs/` folder next to it. Smac does not decrypt anything and does
 not use keys or firmware. It rejects encrypted containers (NCA, NSP, XCI).
 
+For example:
+
+```text
+game/
+  exefs/
+    main
+    main.npdm
+    rtld
+    sdk
+    subsdk0
+  romfs/
+```
+
+Smac also loads homebrew NRO files. It does not load NSO modules that use
+ZBIC compression.
+
+## Run
+
+```sh
+cargo run -- path/to/game
+cargo run -- --seconds 10 path/to/program.nro
+```
+
+The path is a loose ExeFS folder, the folder that holds it as `exefs/`, or an
+NRO file. The texts that the program outputs with `svcOutputDebugString` go
+to standard output. `--seconds` stops the run after that time, with an
+error. Smac stops at the first SVC or service command that it does not
+implement, and gives an error that names it. The exit status is 0 if the
+program ended, and 1 for an error.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode

@@ -1,0 +1,279 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The file system service "fsp-srv" (nn::fssrv::sf::IFileSystemProxy),
+//! and the storage interface that it gives (nn::fssrv::sf::IStorage).
+//!
+//! The command IDs come from the Switchbrew Filesystem_services page. A
+//! process reads its RomFS (`crate::romfs`) through
+//! OpenDataStorageByCurrentProcess.
+
+use std::sync::Arc;
+
+use crate::hv::Error;
+use crate::ipc::{Reply, Request};
+use crate::kernel::RESULT_SUCCESS;
+use crate::romfs::RomFs;
+use crate::service::{Command, Context, Registry, Service};
+
+/// File system Result codes (module 2) from Eden
+/// src/core/file_sys/errors.h: InvalidOffset (6061) and InvalidSize
+/// (6062).
+pub const RESULT_INVALID_OFFSET: u32 = 6061 << 9 | 2;
+pub const RESULT_INVALID_SIZE: u32 = 6062 << 9 | 2;
+
+/// A session to fsp-srv.
+pub struct FspSrv {
+    /// The RomFS of the process, if the program has one.
+    romfs: Option<Arc<RomFs>>,
+}
+
+impl FspSrv {
+    /// SetCurrentProcess: takes a u64 and the process ID of the client.
+    /// The process ID names the client, and Smac runs one process, so the
+    /// command only succeeds, as in Ryujinx (IFileSystemProxy.cs) and Eden
+    /// (fsp_srv.cpp).
+    fn set_current_process(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// OpenDataStorageByCurrentProcess: gives an IStorage of the RomFS of
+    /// the process. Eden gives ResultUnknown with a TODO for a process
+    /// without a RomFS, so Smac stops with an error instead.
+    fn open_data_storage_by_current_process(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let romfs = self.romfs.clone().ok_or_else(|| {
+            Error::Unsupported(
+                "OpenDataStorageByCurrentProcess for a program without a romfs folder".into(),
+            )
+        })?;
+        context.output_object(Box::new(Storage { romfs }));
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for FspSrv {
+    const NAME: &'static str = "fsp-srv";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "SetCurrentProcess",
+            handler: FspSrv::set_current_process,
+        },
+        Command {
+            id: 200,
+            name: "OpenDataStorageByCurrentProcess",
+            handler: FspSrv::open_data_storage_by_current_process,
+        },
+    ];
+}
+
+/// Adds fsp-srv to `registry`. Its sessions give `romfs` as the RomFS of
+/// the process.
+pub fn register(registry: &mut Registry, romfs: Option<RomFs>) {
+    let romfs = romfs.map(Arc::new);
+    registry.register_with(move || FspSrv {
+        romfs: romfs.clone(),
+    });
+}
+
+/// An IStorage of a RomFS.
+pub struct Storage {
+    romfs: Arc<RomFs>,
+}
+
+impl Storage {
+    /// Read: takes an i64 offset and an i64 size, and writes the bytes to
+    /// the receive buffer. The checks are those of Eden (fs_i_storage.cpp,
+    /// Read): a negative size is InvalidSize, then a negative offset is
+    /// InvalidOffset. The size is at most the size of the buffer, as in
+    /// Ryujinx (IStorage.cs, Read).
+    fn read(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let (Some(offset), Some(size)) = (request.bytes::<8>(0), request.bytes::<8>(8)) else {
+            return Err(Error::Unsupported(format!(
+                "IStorage Read with {} bytes of input, not 16",
+                request.data.len()
+            )));
+        };
+        let (offset, size) = (i64::from_le_bytes(offset), i64::from_le_bytes(size));
+        if size < 0 {
+            return Ok(Reply::with_result(RESULT_INVALID_SIZE));
+        }
+        if offset < 0 {
+            return Ok(Reply::with_result(RESULT_INVALID_OFFSET));
+        }
+        let buffer = request
+            .receives
+            .first()
+            .ok_or_else(|| Error::Unsupported("IStorage Read without a receive buffer".into()))?;
+        let size = (size as u64).min(buffer.size);
+        let offset = offset as u64;
+        if offset.saturating_add(size) > self.romfs.size() {
+            return Err(Error::Unsupported(format!(
+                "IStorage Read of {size:#x} bytes at {offset:#x}, past the end of the \
+                 {:#x}-byte RomFS",
+                self.romfs.size()
+            )));
+        }
+        let mut bytes = vec![0; size as usize];
+        self.romfs
+            .read(offset, &mut bytes)
+            .map_err(|error| Error::Unsupported(format!("cannot read the RomFS: {error}")))?;
+        context.write(buffer.address, &bytes)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetSize: gives the size of the storage as a u64.
+    fn get_size(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: self.romfs.size().to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+}
+
+impl Service for Storage {
+    const NAME: &'static str = "IStorage";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Read",
+            handler: Storage::read,
+        },
+        Command {
+            id: 4,
+            name: "GetSize",
+            handler: Storage::get_size,
+        },
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::Buffer;
+    use crate::romfs::tests::TestFolder;
+    use crate::service::Session;
+
+    /// A context that records the output objects and the memory writes.
+    #[derive(Default)]
+    struct Recorder {
+        objects: Vec<Box<dyn Session>>,
+        writes: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl Context for Recorder {
+        fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
+            Ok(None)
+        }
+
+        fn output_object(&mut self, object: Box<dyn Session>) {
+            self.objects.push(object);
+        }
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.writes.push((address, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn storage() -> (TestFolder, Storage) {
+        let folder = TestFolder::new();
+        folder.write("hello.txt", b"Hello, storage.");
+        let romfs = Arc::new(RomFs::build(&folder.0).unwrap());
+        (folder, Storage { romfs })
+    }
+
+    /// A Read request for `size` bytes at `offset`, into a buffer of
+    /// `buffer` bytes at 0x1000.
+    fn read(offset: i64, size: i64, buffer: u64) -> Request {
+        let mut data = offset.to_le_bytes().to_vec();
+        data.extend_from_slice(&size.to_le_bytes());
+        Request {
+            message_type: 4,
+            command: 0,
+            data,
+            receives: vec![Buffer {
+                address: 0x1000,
+                size: buffer,
+            }],
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn read_writes_the_bytes_of_the_romfs_to_the_buffer() {
+        let (_folder, mut storage) = storage();
+        let mut context = Recorder::default();
+        let reply = storage.read(&mut context, &read(0x200, 15, 0x100)).unwrap();
+        assert_eq!(reply.result, 0);
+        assert_eq!(context.writes, [(0x1000, b"Hello, storage.".to_vec())]);
+        // At most the size of the buffer.
+        storage.read(&mut context, &read(0x200, 15, 5)).unwrap();
+        assert_eq!(context.writes[1], (0x1000, b"Hello".to_vec()));
+    }
+
+    #[test]
+    fn get_size_gives_the_size_of_the_romfs() {
+        let (_folder, mut storage) = storage();
+        let reply = storage
+            .get_size(&mut Recorder::default(), &Request::default())
+            .unwrap();
+        assert_eq!(reply.data, storage.romfs.size().to_le_bytes());
+    }
+
+    #[test]
+    fn read_errors() {
+        let (_folder, mut storage) = storage();
+        let mut context = Recorder::default();
+        let mut result = |request| storage.read(&mut context, &request);
+        assert_eq!(result(read(0, -1, 0x10)).unwrap().result, 0x2f5c02);
+        assert_eq!(result(read(-1, 1, 0x10)).unwrap().result, 0x2f5a02);
+        // InvalidSize comes first.
+        assert_eq!(result(read(-1, -1, 0x10)).unwrap().result, 0x2f5c02);
+        let error = result(read(0x1000, 0x10, 0x10)).unwrap_err();
+        assert!(error.to_string().contains("past the end"), "{error}");
+        let no_buffer = Request {
+            receives: vec![],
+            ..read(0, 1, 0)
+        };
+        assert_eq!(
+            result(no_buffer).unwrap_err().to_string(),
+            "unsupported: IStorage Read without a receive buffer"
+        );
+        let short = Request {
+            data: vec![0; 8],
+            ..read(0, 1, 0x10)
+        };
+        assert_eq!(
+            result(short).unwrap_err().to_string(),
+            "unsupported: IStorage Read with 8 bytes of input, not 16"
+        );
+        assert!(context.writes.is_empty());
+    }
+
+    #[test]
+    fn open_data_storage_gives_a_storage_object() {
+        let (_folder, storage) = storage();
+        let mut fsp = FspSrv {
+            romfs: Some(storage.romfs),
+        };
+        let mut context = Recorder::default();
+        fsp.open_data_storage_by_current_process(&mut context, &Request::default())
+            .unwrap();
+        assert_eq!(context.objects.len(), 1);
+        assert_eq!(context.objects[0].service_name(), "IStorage");
+        let mut without = FspSrv { romfs: None };
+        let error = without
+            .open_data_storage_by_current_process(&mut context, &Request::default())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: OpenDataStorageByCurrentProcess for a program without a romfs folder"
+        );
+    }
+}

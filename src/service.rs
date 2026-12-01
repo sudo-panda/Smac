@@ -5,9 +5,10 @@
 //! The HLE service framework.
 //!
 //! A service is a Rust type with a name and a table of command handlers.
-//! A session is an open connection to a service: the kernel gives each new
-//! session its own value of the service type. A command that is not in the
-//! table is an error that names the service and the command ID.
+//! The same framework makes the interfaces that services give as output
+//! objects, for example IStorage. A new session to a service gets its own
+//! value of the service type (`crate::sessions`). A command that is not in
+//! the table is an error that names the service and the command ID.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +24,9 @@ pub struct Command<S> {
 
 /// An HLE service.
 pub trait Service: Sized + Send + 'static {
-    /// The name that sm: knows the service by, for example "set:sys".
+    /// The name that sm: knows the service by, for example "set:sys", or
+    /// the name of an interface that services give as an output object,
+    /// for example "IStorage".
     const NAME: &'static str;
     /// The commands that the service implements.
     const COMMANDS: &'static [Command<Self>];
@@ -84,19 +87,37 @@ pub trait Context {
     /// handle, or `None` if no service has the name. An error stops the
     /// run.
     fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error>;
+
+    /// Gives `object` to the client as the next output object of the
+    /// reply: a new session, or a new object of the domain.
+    fn output_object(&mut self, object: Box<dyn Session>);
+
+    /// Copies `bytes` to the guest virtual address `address` of the
+    /// client, for example into a receive buffer of the request.
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
 }
 
 /// The services that sessions can open, by name.
 #[derive(Default)]
 pub struct Registry {
-    services: BTreeMap<&'static str, fn() -> Box<dyn Session>>,
+    services: BTreeMap<&'static str, NewSession>,
 }
+
+/// Makes the service object of a new session.
+type NewSession = Box<dyn Fn() -> Box<dyn Session> + Send>;
 
 impl Registry {
     /// Adds the service `S`. Each new session gets `S::default()`.
     pub fn register<S: Service + Default>(&mut self) {
-        self.services
-            .insert(S::NAME, || Box::new(S::default()) as Box<dyn Session>);
+        self.register_with(S::default);
+    }
+
+    /// Adds the service `S`. Each new session gets the value of `new`.
+    pub fn register_with<S: Service>(&mut self, new: impl Fn() -> S + Send + 'static) {
+        self.services.insert(
+            S::NAME,
+            Box::new(move || Box::new(new()) as Box<dyn Session>),
+        );
     }
 
     /// A new session to the service `name`, or `None` if no service has
@@ -141,17 +162,21 @@ mod tests {
         fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
             Ok(None)
         }
+
+        fn output_object(&mut self, _: Box<dyn Session>) {}
+
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     fn request(command: u32) -> Request {
         Request {
             message_type: 4,
             pid: None,
-            copy_handles: vec![],
-            move_handles: vec![],
-            buffers: [0; 5],
             command,
             data: vec![],
+            ..Request::default()
         }
     }
 

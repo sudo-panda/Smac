@@ -13,27 +13,43 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use crate::clock::{COUNTER_FREQUENCY, Clock};
+use crate::clock::Clock;
 use crate::context::ThreadContext;
-use crate::handle_table::{self, HandleTable, Object};
+use crate::handle_table::{HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
-use crate::ipc::{
-    MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
-    parse_request, reply_message,
-};
+use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
-    MAIN_THREAD_PRIORITY, MAIN_THREAD_TLS, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+    MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
-use crate::memory_map::{MemoryInfo, Permission};
+use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE, RESULT_OUT_OF_MEMORY};
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
-use crate::service::{Context, Registry, Service, Session};
+use crate::service::{Registry, Service};
+use crate::sessions::{Outcome, Server, Sessions};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcSetHeapSize (`svc 0x1` in libnx svc.s). X1 is the size. W0 returns a
+/// Result code, and X1 the address of the heap.
+pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
+
+/// svcGetInfo TotalMemorySize and UsedMemorySize (Switchbrew SVC page,
+/// InfoType).
+const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
+const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
+
+/// The size of svcSetHeapSize is a multiple of 2 MiB (Switchbrew SVC page),
+/// and less than 8 GiB: SetHeapSize in Eden
+/// (src/core/hle/kernel/svc/svc_physical_memory.cpp) checks it against
+/// MainMemorySizeMax, which is 8 GiB (k_memory_layout.h). The Switchbrew
+/// SVC page gives a limit of 4 GB for [2.0.0+]. Smac takes the limit of
+/// Eden, whose kernel code is newer than the page.
+const HEAP_SIZE_ALIGNMENT: u64 = 2 << 20;
+const HEAP_SIZE_LIMIT: u64 = 8 << 30;
 
 /// svcSetMemoryPermission (`svc 0x2` in libnx svc.s). X0 is the address,
 /// X1 the size and W2 the new permission. W0 returns a Result code.
@@ -145,6 +161,10 @@ pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
 pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
 pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
+/// LimitReached (module 1, description 132): the 0x10801 "Memory resource
+/// limit reached" of svcSetHeapSize on the Switchbrew SVC page.
+pub const RESULT_LIMIT_REACHED: u32 = 132 << 9 | 1;
+
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
 const PORT_NAME_SIZE: usize = 12;
@@ -201,6 +221,14 @@ pub trait UserMemory {
     /// memory map and the page tables, and gives the Result code.
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error>;
 
+    /// svcSetHeapSize with a `size` that is a multiple of 2 MiB: changes
+    /// the memory map, the page tables and the memory of the heap, and
+    /// gives the Result code.
+    fn set_heap_size(&self, size: u64) -> Result<u32, Error>;
+
+    /// The size of the heap.
+    fn heap_size(&self) -> u64;
+
     /// svcSetMemoryAttribute for `size` bytes at `va`: changes the
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
@@ -229,6 +257,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
         (**self).set_permission(va, size, permission)
+    }
+
+    fn set_heap_size(&self, size: u64) -> Result<u32, Error> {
+        (**self).set_heap_size(size)
+    }
+
+    fn heap_size(&self) -> u64 {
+        (**self).heap_size()
     }
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
@@ -283,6 +319,7 @@ pub fn svc_trace_line(call: &SvcCall) -> String {
 /// page.
 fn svc_name(number: u16) -> Option<&'static str> {
     Some(match number {
+        SVC_SET_HEAP_SIZE => "SetHeapSize",
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
         SVC_MAP_MEMORY => "MapMemory",
@@ -304,34 +341,12 @@ fn svc_name(number: u16) -> Option<&'static str> {
     })
 }
 
-/// The trace line for an IPC message to `service`: the message type, and
-/// for a request the command name and ID.
-fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
-    let name = service.service_name();
-    match request.message_type {
-        TYPE_CLOSE => format!("ipc {name} close"),
-        TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
-            format!("ipc {name} control command {}", request.command)
-        }
-        _ => {
-            let command = service.command_name(request.command).unwrap_or("?");
-            format!("ipc {name} {command} ({})", request.command)
-        }
-    }
-}
-
 /// EL1h with D, A, I and F masked: the state of a vCPU at the EL1 code that
 /// enters a thread.
 const CPSR_EL1H: u64 = 0x3c5;
 
 /// The main thread, which the loader starts.
 pub const MAIN_THREAD: ThreadId = ThreadId(1);
-
-/// The core of the main thread.
-const MAIN_THREAD_CORE: usize = 0;
-
-/// The default core of the process: the core of the main thread.
-const DEFAULT_CORE: usize = MAIN_THREAD_CORE;
 
 /// The kernel data of a thread.
 struct Thread {
@@ -363,6 +378,9 @@ pub enum Next {
     Stop,
 }
 
+/// A function that gets lines of text.
+type Sink = Box<dyn FnMut(&str) + Send>;
+
 /// The kernel of one process: it handles the SVCs of the process.
 pub struct Kernel<M> {
     memory: M,
@@ -379,16 +397,22 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
+    /// The settings of the process. The core of the main thread is also the
+    /// core of processor ID -2 (`DEFAULT_PROCESSOR`).
+    settings: ProcessSettings,
     /// True after a change that a waiting core or the timer must see: a
     /// thread became runnable, or a thread got a deadline.
     wakeup: bool,
     handles: HandleTable,
+    sessions: Sessions,
     registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
     trace: Trace,
-    trace_sink: Box<dyn FnMut(&str) + Send>,
+    trace_sink: Sink,
+    /// Gets each text from svcOutputDebugString, if set.
+    debug_sink: Option<Sink>,
     clock: Clock,
     /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
     /// the first request.
@@ -396,11 +420,14 @@ pub struct Kernel<M> {
 }
 
 impl<M: UserMemory> Kernel<M> {
-    pub fn new(memory: M) -> Kernel<M> {
+    /// The kernel of a process with `settings`, whose main thread runs on
+    /// its core.
+    pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
+        let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
-        scheduler.add(MAIN_THREAD, MAIN_THREAD_PRIORITY, MAIN_THREAD_CORE);
+        scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
         scheduler.make_runnable(MAIN_THREAD);
-        scheduler.take_next(MAIN_THREAD_CORE);
+        scheduler.take_next(core);
         let main_thread = Thread {
             context: None,
             deadline: None,
@@ -418,15 +445,18 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
+            settings,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
+            sessions: Sessions::default(),
             registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
-            clock: Clock::new(),
+            debug_sink: None,
+            clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
         }
     }
@@ -460,7 +490,16 @@ impl<M: UserMemory> Kernel<M> {
         &self.debug_output
     }
 
+    /// Gives each text from svcOutputDebugString to `sink` too, when the
+    /// program outputs it.
+    pub fn set_debug_sink(&mut self, sink: impl FnMut(&str) + Send + 'static) {
+        self.debug_sink = Some(Box::new(sink));
+    }
+
     fn record_debug_text(&mut self, text: String) {
+        if let Some(sink) = self.debug_sink.as_mut() {
+            sink(&text);
+        }
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
     }
 
@@ -481,6 +520,51 @@ impl<M: UserMemory> Kernel<M> {
         }
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
+    }
+
+    /// The used memory of the process (svcGetInfo UsedMemorySize): the
+    /// heap, the code, the main thread stack and the system resource, as
+    /// in Eden (k_process.cpp, GetUsedUserPhysicalMemorySize).
+    fn used_memory(&self) -> u64 {
+        self.memory.heap_size() + self.settings.startup_memory + self.settings.system_resource_size
+    }
+
+    /// The largest heap: the memory that the process can use, less the
+    /// code and the main thread stack (the maximum heap size that
+    /// KProcess::Run sets in Eden k_process.cpp). An image whose code and
+    /// stack are larger than that memory has no room for a heap.
+    fn max_heap_size(&self) -> u64 {
+        let console = self.settings.console;
+        console
+            .max_process_memory()
+            .saturating_sub(self.settings.startup_memory)
+    }
+
+    /// svcSetHeapSize. The size checks are those of Eden
+    /// (svc_physical_memory.cpp, SetHeapSize): a multiple of 2 MiB and
+    /// less than 8 GiB. Then a heap must be at most `max_heap_size`, and a
+    /// larger heap must fit in the application pool (the memory reservation
+    /// of Eden k_page_table_base.cpp, SetHeapSize). The memory map checks
+    /// the rest.
+    fn set_heap_size(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let size = vcpu.reg(Reg::x(1))?;
+        if !size.is_multiple_of(HEAP_SIZE_ALIGNMENT) || size >= HEAP_SIZE_LIMIT {
+            return reply(vcpu, RESULT_INVALID_SIZE);
+        }
+        if size > self.max_heap_size() {
+            return reply(vcpu, RESULT_OUT_OF_MEMORY);
+        }
+        let growth = size.saturating_sub(self.memory.heap_size());
+        if self.used_memory() + growth > self.settings.console.application_pool_size() {
+            return reply(vcpu, RESULT_LIMIT_REACHED);
+        }
+        let result = self.memory.set_heap_size(size)?;
+        if result == RESULT_SUCCESS {
+            vcpu.set_reg(Reg::x(1), HEAP_REGION.start)?;
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
     }
 
     fn set_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
@@ -527,7 +611,12 @@ impl<M: UserMemory> Kernel<M> {
         if info_type == INFO_TYPE_RANDOM_ENTROPY {
             return self.random_entropy(vcpu, handle, sub_type);
         }
-        let Some(info) = process_info(info_type) else {
+        let info = match info_type {
+            INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
+            INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            _ => process_info(info_type),
+        };
+        let Some(info) = info else {
             return Err(Error::Unimplemented(format!(
                 "svcGetInfo info type {info_type}"
             )));
@@ -581,7 +670,7 @@ impl<M: UserMemory> Kernel<M> {
         let stack_top = vcpu.reg(Reg::x(3))?;
         let priority = vcpu.reg(Reg::x(4))? as u32;
         let core = match vcpu.reg(Reg::x(5))? as u32 as i32 {
-            DEFAULT_PROCESSOR => DEFAULT_CORE,
+            DEFAULT_PROCESSOR => self.settings.main_thread_core,
             core => core as u32 as usize,
         };
         if core >= CORE_COUNT {
@@ -786,7 +875,7 @@ impl<M: UserMemory> Kernel<M> {
     /// `context`, and no core runs it.
     pub fn prepare_main_thread(&mut self, context: ThreadContext) {
         self.scheduler
-            .stop_running(MAIN_THREAD_CORE, State::Runnable);
+            .stop_running(self.settings.main_thread_core, State::Runnable);
         self.threads.get_mut(&MAIN_THREAD).unwrap().context = Some(context);
     }
 
@@ -919,6 +1008,7 @@ impl<M: UserMemory> Kernel<M> {
                     result => return Err(Error::ProgramFailed { result }),
                 }
             }
+            SVC_SET_HEAP_SIZE => self.set_heap_size(vcpu)?,
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
             SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
@@ -962,7 +1052,10 @@ impl<M: UserMemory> Kernel<M> {
                 }
                 RESULT_SUCCESS
             }
-            Some(Object::Session(_)) => RESULT_SUCCESS,
+            Some(Object::Session(id)) => {
+                self.sessions.close_handle(id);
+                RESULT_SUCCESS
+            }
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -989,10 +1082,9 @@ impl<M: UserMemory> Kernel<M> {
         if name != Sm::NAME {
             return Err(Error::Unimplemented(format!("named port {name}")));
         }
-        let Some(handle) = self
-            .handles
-            .add(Object::Session(Some(Box::new(Sm::default()))))
-        else {
+        let id = self.sessions.open(Box::new(Sm::default()));
+        let Some(handle) = self.handles.add(Object::Session(id)) else {
+            self.sessions.close_handle(id);
             // As Ryujinx (Syscall.cs, ConnectToNamedPort) does.
             vcpu.set_reg(Reg::x(0), RESULT_HANDLE_TABLE_FULL.into())?;
             return Ok(Control::Continue);
@@ -1004,62 +1096,37 @@ impl<M: UserMemory> Kernel<M> {
 
     fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
-        let session = match self.handles.get_mut(handle) {
-            Some(Object::Session(session)) => session,
-            _ => {
-                vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
-                return Ok(Control::Continue);
-            }
-        };
-        let Some(mut service) = session.take() else {
-            // The server closed the session.
-            vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+        let Some(&mut Object::Session(id)) = self.handles.get_mut(handle) else {
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
             return Ok(Control::Continue);
         };
         let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
         let mut message = [0; MESSAGE_SIZE];
-        let reply = self.memory.read(tls, &mut message).and_then(|()| {
-            let request = parse_request(&message, PROCESS_ID).map_err(|error| {
-                Error::Unsupported(format!("{error} to {}", service.service_name()))
-            })?;
-            if self.trace.ipc {
-                (self.trace_sink)(&ipc_trace_line(service.as_ref(), &request));
-            }
-            match request.message_type {
-                TYPE_CLOSE => Ok(None),
-                TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
-                    control(service.as_ref(), request.command)
-                }
-                _ => {
-                    let mut context = ServiceContext {
-                        handles: &mut self.handles,
-                        registry: &self.registry,
-                    };
-                    service.invoke(&mut context, &request).map(Some)
-                }
-            }
-        });
-        let reply = match reply {
-            Ok(None) => {
-                // Close: the server closes the session and does not reply.
-                // The client gets PortRemoteClosed, as in Ryujinx
-                // (ServerBase.cs and KServerSession.cs).
-                vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
-                return Ok(Control::Continue);
-            }
-            Ok(Some(reply)) => reply,
-            Err(error) => return Err(error),
+        self.memory.read(tls, &mut message)?;
+        let trace: Option<&mut dyn FnMut(&str)> = if self.trace.ipc {
+            Some(&mut *self.trace_sink)
+        } else {
+            None
         };
-        if let Some(Object::Session(session)) = self.handles.get_mut(handle) {
-            *session = Some(service);
-        }
-        let message = reply_message(&reply).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "a reply that does not fit in an IPC message: {reply:?}"
-            ))
-        })?;
-        self.memory.write(tls, &message)?;
-        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        let server = Server {
+            memory: &self.memory,
+            handles: &mut self.handles,
+            registry: &self.registry,
+        };
+        let outcome = self
+            .sessions
+            .request(id, &message, PROCESS_ID, server, trace)?;
+        let result = match outcome {
+            Outcome::Reply(reply) => {
+                self.memory.write(tls, reply.as_ref())?;
+                RESULT_SUCCESS
+            }
+            // The server closed the session and does not reply. The client
+            // gets PortRemoteClosed, as in Ryujinx (ServerBase.cs and
+            // KServerSession.cs).
+            Outcome::Closed => RESULT_PORT_REMOTE_CLOSED,
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
     }
 
@@ -1102,22 +1169,6 @@ impl<M: UserMemory> Kernel<M> {
     }
 }
 
-/// The CMIF control commands (InvokeManagerMethod on the Switchbrew HIPC
-/// page) that the kernel implements for each session: 3,
-/// QueryPointerBufferSize, which gives a u16.
-fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> {
-    match command {
-        3 => Ok(Some(Reply {
-            data: service.pointer_buffer_size().to_le_bytes().to_vec(),
-            ..Reply::default()
-        })),
-        _ => Err(Error::Unimplemented(format!(
-            "{} control command {command}",
-            service.service_name()
-        ))),
-    }
-}
-
 /// Four random u64 values from the host's /dev/urandom.
 fn host_random() -> Result<[u64; 4], Error> {
     let mut bytes = [0; 32];
@@ -1127,32 +1178,6 @@ fn host_random() -> Result<[u64; 4], Error> {
     Ok(std::array::from_fn(|i| {
         u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
     }))
-}
-
-/// The kernel as services see it.
-struct ServiceContext<'a> {
-    handles: &'a mut HandleTable,
-    registry: &'a Registry,
-}
-
-impl Context for ServiceContext<'_> {
-    fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
-        let Some(session) = self.registry.open(name) else {
-            return Ok(None);
-        };
-        // Ryujinx (Sm/IUserInterface.cs) throws here. The Switchbrew page
-        // does not say what sm: gives.
-        let handle = self
-            .handles
-            .add(Object::Session(Some(session)))
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "GetServiceHandle({name}) with a full handle table ({} handles)",
-                    handle_table::SIZE
-                ))
-            })?;
-        Ok(Some(handle))
-    }
 }
 
 /// The svcGetInfo info of the current process for `info_type`, or `None`
@@ -1231,10 +1256,10 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     }
 
     /// The SVCs of a process that runs on one vCPU, as the main thread on
-    /// core 0. An SVC that switches threads needs the cores of
+    /// its core. An SVC that switches threads needs the cores of
     /// `smac::cores`.
     fn supervisor_call(&mut self, vcpu: &mut Vcpu<'_>, number: u16) -> Result<Control, Error> {
-        match self.dispatch(vcpu, number, MAIN_THREAD_CORE)? {
+        match self.dispatch(vcpu, number, self.settings.main_thread_core)? {
             Next::Continue => Ok(Control::Continue),
             Next::Stop => Ok(Control::Stop),
             Next::Switch => Err(Error::Unsupported(format!(
@@ -1243,7 +1268,8 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         }
     }
 
-    /// The counter registers: CNTFRQ_EL0 gives `COUNTER_FREQUENCY`, and
+    /// The counter registers: CNTFRQ_EL0 gives the frequency of the clock
+    /// of the process, and
     /// CNTPCT_EL0 and CNTVCT_EL0 give the clock of the process. Other
     /// accesses are unimplemented.
     fn system_register_trap(
@@ -1253,7 +1279,7 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
     ) -> Result<Option<Control>, Error> {
         let value = match access.register {
             _ if !access.read => None,
-            SystemRegister::CNTFRQ_EL0 => Some(COUNTER_FREQUENCY),
+            SystemRegister::CNTFRQ_EL0 => Some(self.clock.frequency()),
             SystemRegister::CNTPCT_EL0 | SystemRegister::CNTVCT_EL0 => Some(self.clock.ticks()),
             _ => None,
         };
@@ -1279,6 +1305,8 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::console::Console;
+    use crate::loader::NRO_SETTINGS;
 
     /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
     /// read.
@@ -1338,6 +1366,14 @@ mod tests {
             Err(Error::Unsupported("no memory map".into()))
         }
 
+        fn set_heap_size(&self, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn heap_size(&self) -> u64 {
+            0
+        }
+
         fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
@@ -1378,11 +1414,58 @@ mod tests {
         kernel.threads.insert(id, thread);
     }
 
+    /// The main thread has the priority and the core of the settings, and
+    /// the core is the default core.
+    #[test]
+    fn the_main_thread_has_the_priority_and_core_of_the_settings() {
+        let settings = ProcessSettings {
+            console: Console::Switch2,
+            main_thread_priority: 0x31,
+            main_thread_core: 3,
+            startup_memory: 0,
+            system_resource_size: 0,
+        };
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), settings);
+        assert_eq!(kernel.scheduler.running(3), Some(MAIN_THREAD));
+        assert_eq!(kernel.settings.main_thread_core, 3);
+        kernel.prepare_main_thread(ThreadContext::new(0, 0, 0, 0));
+        assert_eq!(kernel.scheduler.state(MAIN_THREAD), Some(State::Runnable));
+        // A thread of priority 0x30 on core 3 runs before the main thread,
+        // and one of priority 0x32 after it.
+        for (id, priority) in [(2, 0x32), (3, 0x30)] {
+            kernel.scheduler.add(ThreadId(id), priority, 3);
+            kernel.scheduler.make_runnable(ThreadId(id));
+        }
+        let order: Vec<_> = (0..3)
+            .map(|_| {
+                let id = kernel.scheduler.take_next(3).unwrap();
+                kernel.scheduler.stop_running(3, State::Exited);
+                id.0
+            })
+            .collect();
+        assert_eq!(order, [3, MAIN_THREAD.0, 2]);
+    }
+
+    /// The code and the stack of an image can be larger than the memory
+    /// that the process can use, for example with a large BSS. Then the
+    /// process has no room for a heap.
+    #[test]
+    fn the_max_heap_size_leaves_room_for_the_code_and_the_stack() {
+        let settings = |startup_memory| ProcessSettings {
+            startup_memory,
+            ..NRO_SETTINGS
+        };
+        let kernel = Kernel::new(FakeMemory::new(0, 0), settings(0x40_0000));
+        assert_eq!(kernel.max_heap_size(), (8 << 30) - 0x40_0000);
+        let kernel = Kernel::new(FakeMemory::new(0, 0), settings(12 << 30));
+        assert_eq!(kernel.max_heap_size(), 0);
+    }
+
     /// Threads that are due in one pass wake in the order of their
     /// deadlines, then of their waits, not of their IDs.
     #[test]
     fn due_threads_wake_in_the_order_of_deadlines_then_waits() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         let start = Instant::now();
         let later = start + Duration::from_millis(1);
         add_waiting_thread(&mut kernel, 2, later, 5);
@@ -1401,7 +1484,7 @@ mod tests {
 
     #[test]
     fn svc_history_keeps_the_last_svcs() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         for number in 0..SVC_HISTORY as u16 + 6 {
             kernel.record(SvcCall {
                 number,
@@ -1427,8 +1510,21 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_sink_gets_each_text() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        let texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&texts);
+        kernel.set_debug_sink(move |text| sink.lock().unwrap().push(text.to_string()));
+        for n in 0..DEBUG_OUTPUT_HISTORY + 1 {
+            kernel.record_debug_text(n.to_string());
+        }
+        assert_eq!(texts.lock().unwrap().len(), DEBUG_OUTPUT_HISTORY + 1);
+        assert_eq!(texts.lock().unwrap()[0], "0");
+    }
+
+    #[test]
     fn debug_output_keeps_the_last_texts() {
-        let mut kernel = Kernel::new(FakeMemory::new(0, 0));
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
         for n in 0..DEBUG_OUTPUT_HISTORY + 6 {
             kernel.record_debug_text(n.to_string());
         }
@@ -1473,30 +1569,6 @@ mod tests {
             svc_trace_line(&unknown),
             "svc 0x55 ? x0=0x0 x1=0x0 x2=0x0 x3=0x0"
         );
-    }
-
-    #[test]
-    fn ipc_trace_line_names_the_command() {
-        let request = |message_type, command| Request {
-            message_type,
-            pid: None,
-            copy_handles: vec![],
-            move_handles: vec![],
-            buffers: [0; 5],
-            command,
-            data: vec![],
-        };
-        let sm = Sm::default();
-        assert_eq!(
-            ipc_trace_line(&sm, &request(4, 1)),
-            "ipc sm: GetServiceHandle (1)"
-        );
-        assert_eq!(ipc_trace_line(&sm, &request(4, 9)), "ipc sm: ? (9)");
-        assert_eq!(
-            ipc_trace_line(&sm, &request(5, 3)),
-            "ipc sm: control command 3"
-        );
-        assert_eq!(ipc_trace_line(&sm, &request(2, 0)), "ipc sm: close");
     }
 
     #[test]

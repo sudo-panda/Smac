@@ -324,7 +324,7 @@ guest_program!(
 
 guest_program!(
     get_unimplemented_info,
-    "    mov  x1, #6              // TotalMemorySize",
+    "    mov  x1, #10             // IdleTickCount",
     "    movz x2, #0xffff, lsl #16",
     "    movk x2, #0x8001",
     "    mov  x3, #0",
@@ -455,7 +455,8 @@ guest_program!(
     "    movz w10, #0x4653",
     "    movk w10, #0x4943, lsl #16",
     "    str  w10, [x9, #16]",
-    "    str  wzr, [x9, #24]      // ConvertCurrentObjectToDomain",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #24]      // CopyFromCurrentDomain",
     "    mov  x0, x1",
     "    svc  #0x21",
     "1:  .asciz \"sm:\"",
@@ -1159,9 +1160,34 @@ mod needs_vm {
         return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
     use smac::cores;
-    use smac::kernel::{Kernel, Trace};
+    use smac::kernel::{Kernel, Trace, UserMemory};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// A smaller heap gives back the host memory of its freed pages: the
+    /// heap is made of 2 MiB blocks, and the blocks past its end go. The
+    /// test writes 128 MiB of the 256 MiB NRO heap, then makes the heap
+    /// 2 MiB.
+    #[test]
+    fn a_smaller_heap_gives_back_its_host_memory() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let image = loader::nro_image(&Nro::parse(&nro(return_to_the_loader())).unwrap());
+        let process = Process::new(&vm, &image).unwrap();
+        let memory = process.memory();
+        let chunk = vec![0x5a; 1 << 20];
+        for offset in (0..128 << 20).step_by(1 << 20) {
+            memory.write(HEAP_REGION.start + offset, &chunk).unwrap();
+        }
+        let before = resident_bytes();
+        assert_eq!(memory.set_heap_size(2 << 20).unwrap(), 0);
+        let after = resident_bytes();
+        assert!(before > after + (100 << 20), "{before:#x} -> {after:#x}");
+        // The first block stays, with its bytes.
+        let mut first = [0; 4];
+        memory.read(HEAP_REGION.start, &mut first).unwrap();
+        assert_eq!(first, [0x5a; 4]);
+    }
 
     /// The entry, syndrome and address of the guest exception that ends
     /// `run`.
@@ -1400,7 +1426,7 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_unimplemented_info())).unwrap();
         assert_eq!(
             run.result.unwrap_err().to_string(),
-            "unimplemented svcGetInfo info type 6"
+            "unimplemented svcGetInfo info type 10"
         );
     }
 
@@ -1508,7 +1534,7 @@ mod needs_vm {
         let run = run_nro(&nro(super::unimplemented_control_command())).unwrap();
         assert_eq!(
             run.result.unwrap_err().to_string(),
-            "unimplemented sm: control command 0"
+            "unimplemented sm: control command 1"
         );
     }
 
@@ -1547,8 +1573,8 @@ mod needs_vm {
         );
     }
 
-    /// CNTFRQ_EL0 is 31.25 MHz, and the counters grow from the start of
-    /// the process.
+    /// CNTFRQ_EL0 is 19.2 MHz for an NRO, a Switch 1 program, and the
+    /// counters grow from the start of the process.
     #[test]
     fn el0_reads_the_counter() {
         let run = run_nro(&nro(super::read_the_counter())).unwrap();
@@ -1556,25 +1582,25 @@ mod needs_vm {
         let [frequency, physical, virtual_count, later] = registers.x[19..23] else {
             unreachable!();
         };
-        assert_eq!(frequency, 31_250_000);
-        // The kernel sets up the process for longer than one tick (32 ns)
+        assert_eq!(frequency, 19_200_000);
+        // The kernel sets up the process for longer than one tick (52 ns)
         // before the program starts.
         assert!(physical > 0);
         assert!(physical <= virtual_count && virtual_count <= later);
         // Less than a minute since the process started.
-        assert!(later < 60 * 31_250_000, "{later}");
+        assert!(later < 60 * 19_200_000, "{later}");
     }
 
     /// The milestone 7 counter test: the difference of two reads around a
-    /// 20 ms sleep is 20 ms at 31.25 MHz, with some time for the host.
+    /// 20 ms sleep is 20 ms at 19.2 MHz, with some time for the host.
     #[test]
     fn counter_difference_around_a_sleep_matches_the_frequency() {
         let run = run_nro(&nro(super::read_the_counter_around_a_sleep())).unwrap();
         let registers = run.result.unwrap();
         let ticks = registers.x[20] - registers.x[19];
-        let twenty_ms = 31_250_000 / 50;
+        let twenty_ms = 19_200_000 / 50;
         assert!(ticks >= twenty_ms, "{ticks}");
-        assert!(ticks < twenty_ms + 31_250_000 / 2, "{ticks}");
+        assert!(ticks < twenty_ms + 19_200_000 / 2, "{ticks}");
     }
 
     /// A yield returns: the program reaches its second svcSleepThread. -3
@@ -1683,8 +1709,8 @@ mod needs_vm {
         let run = run_nro(&nro(super::wait_errors())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[20..24], [0xee01, 0xe601, 0xe401, 0xea01]);
-        // 1 ms is 31250 ticks at 31.25 MHz.
-        assert!(x[25] - x[24] >= 31_250, "{} ticks", x[25] - x[24]);
+        // 1 ms is 19200 ticks at 19.2 MHz.
+        assert!(x[25] - x[24] >= 19_200, "{} ticks", x[25] - x[24]);
         assert_eq!(x[26], 0xea01);
     }
 
@@ -1784,7 +1810,7 @@ mod needs_vm {
             let vm = Vm::new().unwrap();
             let image = loader::nro_image(&Nro::parse(&nro(return_to_the_loader())).unwrap());
             let process = Process::new(&vm, &image).unwrap();
-            let mut kernel = Kernel::new(process.memory());
+            let mut kernel = Kernel::new(process.memory(), image.settings);
             let trace = Trace {
                 svc: true,
                 ipc: false,

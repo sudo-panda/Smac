@@ -22,6 +22,7 @@ pub const RESULT_INVALID_SIZE: u32 = 0xca01;
 pub const RESULT_INVALID_ADDRESS: u32 = 0xcc01;
 pub const RESULT_INVALID_CURRENT_MEMORY: u32 = 0xd401;
 pub const RESULT_INVALID_NEW_MEMORY_PERMISSION: u32 = 0xd801;
+pub const RESULT_OUT_OF_MEMORY: u32 = 0xd001;
 /// InvalidCombination (module 1, description 116), from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 pub const RESULT_INVALID_COMBINATION: u32 = 0xe801;
@@ -193,6 +194,17 @@ pub struct MemoryMap {
     regions: Regions,
     /// Mapped blocks by start address. They do not overlap.
     blocks: BTreeMap<u64, Block>,
+    /// The size of the heap, at the start of the heap region.
+    heap_size: u64,
+}
+
+/// What a change of the heap size changes: the pages that the kernel must
+/// map with read and write access, or unmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapChange {
+    Map { address: u64, size: u64 },
+    Unmap { address: u64, size: u64 },
+    None,
 }
 
 impl MemoryMap {
@@ -201,7 +213,100 @@ impl MemoryMap {
             address_space,
             regions,
             blocks: BTreeMap::new(),
+            heap_size: 0,
         }
+    }
+
+    /// The size of the heap.
+    pub fn heap_size(&self) -> u64 {
+        self.heap_size
+    }
+
+    /// The heap region, where the heap starts.
+    pub fn heap_region(&self) -> Region {
+        self.regions.heap
+    }
+
+    /// svcSetHeapSize: makes the heap at the start of the heap region
+    /// `size` bytes, or gives the Result code of the error. The caller
+    /// checked that `size` is a multiple of 2 MiB. The checks are those of
+    /// Eden (src/core/hle/kernel/k_page_table_base.cpp, SetHeapSize):
+    ///
+    /// - the heap fits in the heap region (OutOfMemory);
+    /// - a larger heap takes free memory;
+    /// - a smaller heap frees heap memory: Normal, with read and write
+    ///   permission and no attribute.
+    ///
+    /// New heap memory is Normal with read and write permission. An empty
+    /// heap that grows starts a mapping, and later growth joins it, as the
+    /// DisableMergeAttribute of the update in Eden does.
+    pub fn set_heap_size(&mut self, size: u64) -> Result<HeapChange, u32> {
+        let heap = self.regions.heap;
+        if size > heap.size {
+            return Err(RESULT_OUT_OF_MEMORY);
+        }
+        let current_end = heap.start + self.heap_size;
+        let new_end = heap.start + size;
+        let change = if new_end > current_end {
+            let free = RangeCheck {
+                state_mask: u32::MAX,
+                state: MemoryState::FREE.0,
+                permission_mask: PERMISSION_ALL,
+                permission: Permission::NONE.0,
+                attribute_mask: ATTRIBUTE_ALL,
+                attribute: 0,
+                attribute_ignored: 0,
+            };
+            if !self.check_range(current_end, new_end, free) {
+                return Err(RESULT_INVALID_CURRENT_MEMORY);
+            }
+            let head = self.heap_size == 0;
+            self.blocks.insert(
+                current_end,
+                Block {
+                    size: new_end - current_end,
+                    state: MemoryState::NORMAL,
+                    permission: Permission::READ_WRITE,
+                    attribute: 0,
+                    head,
+                },
+            );
+            self.change(current_end, new_end, |_| {});
+            HeapChange::Map {
+                address: current_end,
+                size: new_end - current_end,
+            }
+        } else if new_end < current_end {
+            let heap_memory = RangeCheck {
+                state_mask: u32::MAX,
+                state: MemoryState::NORMAL.0,
+                permission_mask: PERMISSION_ALL,
+                permission: Permission::READ_WRITE.0,
+                attribute_mask: ATTRIBUTE_ALL,
+                attribute: 0,
+                attribute_ignored: 0,
+            };
+            if !self.check_range(new_end, current_end, heap_memory) {
+                return Err(RESULT_INVALID_CURRENT_MEMORY);
+            }
+            self.split_at(new_end);
+            let starts: Vec<u64> = self
+                .blocks
+                .range(new_end..current_end)
+                .map(|(start, _)| *start)
+                .collect();
+            for start in starts {
+                self.blocks.remove(&start);
+            }
+            HeapChange::Unmap {
+                address: new_end,
+                size: current_end - new_end,
+            }
+        } else {
+            HeapChange::None
+        };
+        self.heap_size = size;
+        Ok(change)
     }
 
     /// Adds `size` bytes at `address` with `state` and `permission`, and
@@ -1158,5 +1263,86 @@ mod tests {
     fn overlapping_mappings_panic() {
         let mut map = map();
         map.map(0x1000_1000, 0x1000, MemoryState::CODE, Permission::READ);
+    }
+
+    /// A heap of `size` bytes in a map with the test regions.
+    fn heap_of_size(size: u64) -> MemoryMap {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        map.set_heap_size(size).unwrap();
+        map
+    }
+
+    #[test]
+    fn a_heap_grows_into_one_range_of_normal_memory() {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        assert_eq!(
+            map.set_heap_size(0x20_0000),
+            Ok(HeapChange::Map {
+                address: 0x1d00_0000,
+                size: 0x20_0000
+            })
+        );
+        assert_eq!(
+            map.set_heap_size(0x60_0000),
+            Ok(HeapChange::Map {
+                address: 0x1d20_0000,
+                size: 0x40_0000
+            })
+        );
+        assert_eq!(map.heap_size(), 0x60_0000);
+        let info = map.query(0x1d50_0000);
+        assert_eq!((info.address, info.size), (0x1d00_0000, 0x60_0000));
+        assert_eq!(info.state, MemoryState::NORMAL);
+        assert_eq!(info.permission, Permission::READ_WRITE);
+        assert_eq!(map.block_count(), 1);
+        assert_eq!(map.set_heap_size(0x60_0000), Ok(HeapChange::None));
+    }
+
+    #[test]
+    fn a_heap_shrinks_and_frees_its_end() {
+        let mut map = heap_of_size(0x60_0000);
+        assert_eq!(
+            map.set_heap_size(0x20_0000),
+            Ok(HeapChange::Unmap {
+                address: 0x1d20_0000,
+                size: 0x40_0000
+            })
+        );
+        assert_eq!(range(&map, 0x1d00_0000), (0x1d00_0000, 0x20_0000));
+        assert_eq!(map.query(0x1d20_0000).state, MemoryState::FREE);
+        assert_eq!(
+            map.set_heap_size(0),
+            Ok(HeapChange::Unmap {
+                address: 0x1d00_0000,
+                size: 0x20_0000
+            })
+        );
+        assert_eq!(map.block_count(), 0);
+    }
+
+    /// OutOfMemory for a heap larger than the heap region, and
+    /// InvalidCurrentMemory for a larger heap over a mapping, or a smaller
+    /// heap that frees memory that is not plain heap memory.
+    #[test]
+    fn set_heap_size_errors() {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        assert_eq!(map.set_heap_size(0x120_0000), Err(0xd001));
+        map.map(
+            0x1d40_0000,
+            0x1000,
+            MemoryState::STACK,
+            Permission::READ_WRITE,
+        );
+        assert_eq!(map.set_heap_size(0x60_0000), Err(0xd401));
+        assert_eq!(map.heap_size(), 0);
+        let mut map = heap_of_size(0x40_0000);
+        let locked = ATTRIBUTE_LOCKED;
+        map.change(0x1d30_0000, 0x1d30_1000, |block| block.attribute = locked);
+        assert_eq!(map.set_heap_size(0x20_0000), Err(0xd401));
+        let mut map = heap_of_size(0x40_0000);
+        map.set_permission(0x1d30_0000, 0x1000, Permission::READ)
+            .unwrap();
+        assert_eq!(map.set_heap_size(0x20_0000), Err(0xd401));
+        assert_eq!(map.heap_size(), 0x40_0000);
     }
 }

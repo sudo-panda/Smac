@@ -1,0 +1,59 @@
+{
+    "name": "read_romfs",
+    "program_id": "0x0100000000534d01",
+    "program_id_range_min": "0x0100000000534d01",
+    "program_id_range_max": "0x0100000000534d01",
+    "main_thread_stack_size": "0x100000",
+    "system_resource_size": "0x0",
+    "version": "0x0",
+    "optimize_memory_allocation": false,
+    "disable_device_address_space_merge": false,
+    "enable_alias_region_extra_size": false,
+    "prevent_code_reads": false,
+    "signature_key_generation": 0,
+    "main_thread_priority": 44,
+    "default_cpu_id": 0,
+    "address_space_type": 3,
+    "is_64_bit": true,
+    "is_retail": true,
+    "pool_partition": 0,
+    "filesystem_access": {
+        "permissions": "0xFFFFFFFFFFFFFFFF"
+    },
+    "service_access": ["sm:", "fsp-srv"],
+    "service_host": [],
+    "kernel_capabilities": [
+        {
+            "type": "kernel_flags",
+            "value": {
+                "highest_thread_priority": 59,
+                "lowest_thread_priority": 28,
+                "highest_cpu_id": 5,
+                "lowest_cpu_id": 0
+            }
+        },
+        {
+            "type": "syscalls",
+            "value": {
+                "svcSetHeapSize": "0x01",
+                "svcSetMemoryPermission": "0x02",
+                "svcSetMemoryAttribute": "0x03",
+                "svcMapMemory": "0x04",
+                "svcUnmapMemory": "0x05",
+                "svcQueryMemory": "0x06",
+                "svcExitProcess": "0x07",
+                "svcCreateThread": "0x08",
+                "svcStartThread": "0x09",
+                "svcExitThread": "0x0a",
+                "svcSleepThread": "0x0b",
+                "svcWaitSynchronization": "0x18",
+                "svcCloseHandle": "0x16",
+                "svcConnectToNamedPort": "0x1f",
+                "svcSendSyncRequest": "0x21",
+                "svcBreak": "0x26",
+                "svcOutputDebugString": "0x27",
+                "svcGetInfo": "0x29"
+            }
+        }
+    ]
+}

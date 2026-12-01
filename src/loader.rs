@@ -9,11 +9,18 @@
 //! nx/include/switch/runtime/env.h): X0 points to the loader config, X1 is
 //! all ones, and X30 is the address that the program returns to when it
 //! ends.
+//!
+//! The modules of an ExeFS start at the runtime linker, rtld, the first
+//! module: X0 is 0 and X1 is the handle of the main thread (Switchbrew
+//! Rtld page).
 
+use crate::console::Console;
 use crate::layout::{CODE_START, HEAP_REGION, KERNEL_MAP_REGION, Region, STACK_REGION};
 use crate::memory_map::MemoryState;
 use crate::mmu::{Access, GRANULE};
+use crate::npdm::Npdm;
 use crate::nro::Nro;
+use crate::nso::Nso;
 use crate::version::HORIZON_VERSION;
 
 /// Memory that the loader maps: `size` bytes at `va`. The first bytes are
@@ -39,11 +46,42 @@ pub struct Entry {
     pub tpidrro_el0: u64,
 }
 
-/// A new process: its memory, and the entry state of its main thread.
+/// The settings of a new process that are not in its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessSettings {
+    pub console: Console,
+    pub main_thread_priority: u8,
+    /// The core of the main thread, which is also the default core of the
+    /// process.
+    pub main_thread_core: usize,
+    /// The size of the code and of the main thread stack, which count as
+    /// used memory (m_code_size and m_main_thread_stack_size of KProcess in
+    /// Eden src/core/hle/kernel/k_process.cpp).
+    pub startup_memory: u64,
+    /// The memory that the kernel takes from the process for its own data.
+    pub system_resource_size: u64,
+}
+
+/// The settings of an NRO process before the loader adds its startup
+/// memory: an NRO has no NPDM, and it is a Switch 1 program.
+pub const NRO_SETTINGS: ProcessSettings = ProcessSettings {
+    console: Console::Switch1,
+    main_thread_priority: MAIN_THREAD_PRIORITY,
+    main_thread_core: 0,
+    startup_memory: 0,
+    system_resource_size: 0,
+};
+
+/// A new process: its memory, the entry state of its main thread, and its
+/// settings.
 #[derive(Clone, Debug)]
 pub struct Image {
     pub mappings: Vec<Mapping>,
+    /// The size of the heap at the start of the heap region, which the
+    /// kernel makes as svcSetHeapSize does.
+    pub heap_size: u64,
     pub entry: Entry,
+    pub settings: ProcessSettings,
 }
 
 /// The size of the main thread stack, at the start of the stack region.
@@ -69,8 +107,9 @@ pub const THREAD_LOCAL_AREA: Region = Region {
 /// reserved one. TPIDRRO_EL0 points to it.
 pub const MAIN_THREAD_TLS: u64 = THREAD_LOCAL_AREA.start + TLS_SIZE;
 
-/// The priority of the main thread: 0x2c, the priority of the main thread
-/// of the Hydra homebrew loader (homebrew_loader.cpp, HomebrewThread).
+/// The priority of the main thread of an NRO: 0x2c, the priority of the
+/// main thread of the Hydra homebrew loader (homebrew_loader.cpp,
+/// HomebrewThread).
 pub const MAIN_THREAD_PRIORITY: u8 = 0x2c;
 
 /// The handle that the loader gives for the main thread: the first handle
@@ -114,37 +153,20 @@ const CONFIG_ENTRY_SIZE: usize = 24;
 /// - the loader page after the BSS: the return address, the loader
 ///   information text and the loader config, with EL0 read and execute
 ///   access;
-/// - the stack, the heap and the thread-local storage, with EL0 read and
-///   write access.
+/// - the stack and the thread-local storage, with EL0 read and write
+///   access, and a heap of `HEAP_SIZE` bytes.
 pub fn nro_image(nro: &Nro) -> Image {
-    let mut mappings = Vec::new();
-    let segments = [
-        (
-            nro.text,
-            Access::UserReadExecute,
-            MemoryState::CODE,
-            nro.text.size,
-        ),
-        (nro.ro, Access::UserReadOnly, MemoryState::CODE, nro.ro.size),
-        (
-            nro.data,
-            Access::UserReadWrite,
-            MemoryState::CODE_DATA,
-            (nro.data.size + nro.bss_size).next_multiple_of(GRANULE),
-        ),
-    ];
-    for (segment, access, state, size) in segments {
-        if size != 0 {
-            mappings.push(Mapping {
-                va: CODE_START + segment.offset,
-                size,
-                access,
-                state,
-                bytes: nro.bytes(segment).to_vec(),
-            });
-        }
-    }
-    let loader_page = CODE_START + nro.data.offset + segments[2].3;
+    let mut mappings = code_mappings(
+        CODE_START,
+        [
+            (nro.text.offset, nro.bytes(nro.text)),
+            (nro.ro.offset, nro.bytes(nro.ro)),
+            (nro.data.offset, nro.bytes(nro.data)),
+        ],
+        nro.bss_size,
+    );
+    let loader_page =
+        CODE_START + nro.data.offset + (nro.data.size + nro.bss_size).next_multiple_of(GRANULE);
     mappings.push(Mapping {
         va: loader_page,
         size: GRANULE,
@@ -152,25 +174,12 @@ pub fn nro_image(nro: &Nro) -> Image {
         state: MemoryState::CODE,
         bytes: loader_page_bytes(loader_page),
     });
-    for (va, size, state) in [
-        (STACK_REGION.start, STACK_SIZE, MemoryState::STACK),
-        (HEAP_REGION.start, HEAP_SIZE, MemoryState::NORMAL),
-        (
-            THREAD_LOCAL_AREA.start,
-            THREAD_LOCAL_AREA.size,
-            MemoryState::THREAD_LOCAL,
-        ),
-    ] {
-        mappings.push(Mapping {
-            va,
-            size,
-            access: Access::UserReadWrite,
-            state,
-            bytes: Vec::new(),
-        });
-    }
+    mappings.push(stack_mapping(STACK_SIZE));
+    mappings.push(thread_local_mapping());
+    let startup_memory = startup_memory(&mappings);
     Image {
         mappings,
+        heap_size: HEAP_SIZE,
         entry: Entry {
             pc: CODE_START,
             x0: loader_page + CONFIG_OFFSET as u64,
@@ -179,6 +188,129 @@ pub fn nro_image(nro: &Nro) -> Image {
             sp: STACK_REGION.start + STACK_SIZE,
             tpidrro_el0: MAIN_THREAD_TLS,
         },
+        settings: ProcessSettings {
+            startup_memory,
+            ..NRO_SETTINGS
+        },
+    }
+}
+
+/// The image of a process that runs the `modules` of an ExeFS, in their
+/// load order, with the settings of `npdm`:
+///
+/// - each module after the one before it, from `CODE_START`: its text,
+///   read-only and data segments with EL0 read and execute, read, and
+///   read and write access, and the BSS after the data;
+/// - the main thread stack of `npdm.main_thread_stack_size` bytes at the
+///   start of the stack region, and the thread-local storage, with EL0
+///   read and write access.
+///
+/// The process has no heap. The main thread starts at the start of the
+/// first module. The other registers are 0: rtld does not return.
+pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
+    let mut mappings = Vec::new();
+    let mut base = CODE_START;
+    for module in modules {
+        mappings.extend(code_mappings(
+            base,
+            [
+                (module.text.offset, &module.text.bytes),
+                (module.ro.offset, &module.ro.bytes),
+                (module.data.offset, &module.data.bytes),
+            ],
+            module.bss_size,
+        ));
+        base += module.size();
+    }
+    let stack_size = u64::from(npdm.main_thread_stack_size);
+    mappings.push(stack_mapping(stack_size));
+    mappings.push(thread_local_mapping());
+    let startup_memory = startup_memory(&mappings);
+    Image {
+        mappings,
+        heap_size: 0,
+        entry: Entry {
+            pc: CODE_START,
+            x0: 0,
+            x1: MAIN_THREAD_HANDLE,
+            x30: 0,
+            sp: STACK_REGION.start + stack_size,
+            tpidrro_el0: MAIN_THREAD_TLS,
+        },
+        settings: ProcessSettings {
+            console: npdm.console,
+            main_thread_priority: npdm.main_thread_priority,
+            main_thread_core: npdm.main_thread_core,
+            startup_memory,
+            system_resource_size: u64::from(npdm.system_resource_size),
+        },
+    }
+}
+
+/// The size of the code mappings and of the stack mapping of an image.
+fn startup_memory(mappings: &[Mapping]) -> u64 {
+    let counted = [
+        MemoryState::CODE,
+        MemoryState::CODE_DATA,
+        MemoryState::STACK,
+    ];
+    mappings
+        .iter()
+        .filter(|mapping| counted.contains(&mapping.state))
+        .map(|mapping| mapping.size)
+        .sum()
+}
+
+/// The mappings of the text, read-only and data segments of a module at
+/// `base`: each one at its offset, with its bytes, and the BSS of
+/// `bss_size` bytes after the data. An empty segment has no mapping.
+fn code_mappings(base: u64, segments: [(u64, &[u8]); 3], bss_size: u64) -> Vec<Mapping> {
+    let [text, ro, data] = segments;
+    let kinds = [
+        (text, Access::UserReadExecute, MemoryState::CODE, 0),
+        (ro, Access::UserReadOnly, MemoryState::CODE, 0),
+        (
+            data,
+            Access::UserReadWrite,
+            MemoryState::CODE_DATA,
+            bss_size,
+        ),
+    ];
+    let mut mappings = Vec::new();
+    for ((offset, bytes), access, state, extra) in kinds {
+        let size = (bytes.len() as u64 + extra).next_multiple_of(GRANULE);
+        if size != 0 {
+            mappings.push(Mapping {
+                va: base + offset,
+                size,
+                access,
+                state,
+                bytes: bytes.to_vec(),
+            });
+        }
+    }
+    mappings
+}
+
+/// The main thread stack of `size` bytes at the start of the stack region.
+fn stack_mapping(size: u64) -> Mapping {
+    Mapping {
+        va: STACK_REGION.start,
+        size,
+        access: Access::UserReadWrite,
+        state: MemoryState::STACK,
+        bytes: Vec::new(),
+    }
+}
+
+/// The thread-local regions of the process.
+fn thread_local_mapping() -> Mapping {
+    Mapping {
+        va: THREAD_LOCAL_AREA.start,
+        size: THREAD_LOCAL_AREA.size,
+        access: Access::UserReadWrite,
+        state: MemoryState::THREAD_LOCAL,
+        bytes: Vec::new(),
     }
 }
 
@@ -221,7 +353,7 @@ fn loader_page_bytes(base: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nro;
+    use crate::{npdm, nro, nso};
 
     fn image(text: u64, ro: u64, data: u64, bss: u64) -> (Vec<u8>, Image) {
         let bytes = nro::tests::nro(text, ro, data, bss);
@@ -339,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn stack_heap_and_thread_local_storage_are_el0_read_and_write() {
+    fn stack_and_thread_local_storage_are_el0_read_and_write_with_a_heap() {
         let (_, image) = image(0x1000, 0x1000, 0x1000, 0);
         let rest: Vec<_> = image.mappings[4..]
             .iter()
@@ -353,8 +485,7 @@ mod tests {
                 )
             })
             .collect();
-        // Memory states: Stack, Normal (the heap) and ThreadLocal (see
-        // MemoryState).
+        // Memory states: Stack and ThreadLocal (see MemoryState).
         assert_eq!(
             rest,
             [
@@ -366,13 +497,6 @@ mod tests {
                     0
                 ),
                 (
-                    HEAP_REGION.start,
-                    HEAP_SIZE,
-                    Access::UserReadWrite,
-                    0x077e_bd05,
-                    0
-                ),
-                (
                     KERNEL_MAP_REGION.start,
                     0x2_0000,
                     Access::UserReadWrite,
@@ -381,6 +505,7 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(image.heap_size, HEAP_SIZE);
     }
 
     #[test]
@@ -393,7 +518,6 @@ mod tests {
                 CODE_START,
                 CODE_START + 0x1000,
                 STACK_REGION.start,
-                HEAP_REGION.start,
                 KERNEL_MAP_REGION.start,
             ]
         );
@@ -412,5 +536,120 @@ mod tests {
         for pair in mappings.windows(2) {
             assert!(pair[0].va + pair[0].size <= pair[1].va, "{pair:x?}");
         }
+    }
+
+    /// Two test modules (`nso::tests::Layout`), the second one with its
+    /// data segment at 0x4000, and an NPDM with priority 0x31 on core 2
+    /// and a 0x8000-byte stack.
+    fn exefs() -> Image {
+        let first = nso::tests::Layout::default();
+        let second = nso::tests::Layout {
+            data: (0x4000, vec![b'd'; 0x800]),
+            ..nso::tests::Layout::default()
+        };
+        let modules = [first, second].map(|layout| Nso::parse(&layout.bytes()).unwrap());
+        let settings = npdm::tests::Settings {
+            priority: 0x31,
+            core: 2,
+            stack_size: 0x8000,
+            system_resource_size: 0x20_0000,
+            ..npdm::tests::Settings::default()
+        };
+        exefs_image(&modules, &Npdm::parse(&settings.bytes()).unwrap())
+    }
+
+    #[test]
+    fn exefs_modules_are_next_to_each_other_in_load_order() {
+        let image = exefs();
+        let mappings: Vec<_> = image
+            .mappings
+            .iter()
+            .map(|mapping| {
+                (
+                    mapping.va - CODE_START,
+                    mapping.size,
+                    mapping.access,
+                    mapping.state,
+                    mapping.bytes.first().copied(),
+                )
+            })
+            .collect();
+        let (code, code_data) = (MemoryState::CODE, MemoryState::CODE_DATA);
+        assert_eq!(
+            mappings[..6],
+            [
+                (0, 0x1000, Access::UserReadExecute, code, Some(b'T')),
+                (0x1000, 0x1000, Access::UserReadOnly, code, Some(b'R')),
+                // 0x800 bytes of data and 0x1000 bytes of BSS.
+                (0x2000, 0x2000, Access::UserReadWrite, code_data, Some(b'D')),
+                // The second module starts at the end of the first one.
+                (0x4000, 0x1000, Access::UserReadExecute, code, Some(b'T')),
+                (0x5000, 0x1000, Access::UserReadOnly, code, Some(b'R')),
+                (0x8000, 0x2000, Access::UserReadWrite, code_data, Some(b'd')),
+            ]
+        );
+    }
+
+    #[test]
+    fn exefs_main_thread_stack_has_the_npdm_size() {
+        let image = exefs();
+        let rest: Vec<_> = image.mappings[6..]
+            .iter()
+            .map(|mapping| (mapping.va, mapping.size, mapping.access, mapping.state))
+            .collect();
+        assert_eq!(
+            rest,
+            [
+                (
+                    STACK_REGION.start,
+                    0x8000,
+                    Access::UserReadWrite,
+                    MemoryState::STACK
+                ),
+                (
+                    KERNEL_MAP_REGION.start,
+                    0x2_0000,
+                    Access::UserReadWrite,
+                    MemoryState::THREAD_LOCAL
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn exefs_starts_at_the_first_module_with_the_main_thread_handle() {
+        let exefs = exefs();
+        assert_eq!(
+            exefs.entry,
+            Entry {
+                pc: CODE_START,
+                x0: 0,
+                x1: MAIN_THREAD_HANDLE,
+                x30: 0,
+                sp: STACK_REGION.start + 0x8000,
+                tpidrro_el0: KERNEL_MAP_REGION.start + 0x200,
+            }
+        );
+        assert_eq!(exefs.heap_size, 0);
+        assert_eq!(
+            exefs.settings,
+            ProcessSettings {
+                console: Console::Switch1,
+                main_thread_priority: 0x31,
+                main_thread_core: 2,
+                // Two modules with four mapped pages each, and the stack.
+                startup_memory: 0x8000 + 0x8000,
+                system_resource_size: 0x20_0000,
+            }
+        );
+        let (_, nro_image) = image(0x1000, 0x1000, 0x1000, 0);
+        assert_eq!(
+            nro_image.settings,
+            ProcessSettings {
+                // Three segments, the loader page and the stack.
+                startup_memory: 0x4000 + STACK_SIZE,
+                ..NRO_SETTINGS
+            }
+        );
     }
 }
