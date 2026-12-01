@@ -85,6 +85,9 @@ pub mod renderer;
 pub mod egui_painter;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod egui_input;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod window;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
