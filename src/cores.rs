@@ -11,7 +11,7 @@
 //! run is the timer: it wakes the waiting threads at their deadlines. The
 //! run ends when the process exits, when a core has an error, when a host
 //! thread of the run panics, or at the time limit. Then each core stops its
-//! vCPU.
+//! vCPU. The timer also runs the periodic tasks of the kernel.
 //!
 //! A preemption stops the vCPU of a core with `Canceler::cancel`. The core
 //! takes the thread off when the vCPU is at a place where the kernel knows
@@ -99,8 +99,9 @@ pub fn run<M: UserMemory + Send>(
     (kernel, result)
 }
 
-/// The timer of the run: wakes the waiting threads at their deadlines, and
-/// ends the run at `limit`. Returns when the run ends.
+/// The timer of the run: wakes the waiting threads at their deadlines, runs
+/// the periodic tasks when they are due, and ends the run at `limit`.
+/// Returns when the run ends.
 fn keep_time<M: UserMemory>(shared: &Shared<M>, limit: Option<Duration>) {
     let end_at = limit.map(|limit| Instant::now() + limit);
     let mut kernel = lock(&shared.kernel);
@@ -114,8 +115,17 @@ fn keep_time<M: UserMemory>(shared: &Shared<M>, limit: Option<Duration>) {
             return;
         }
         kernel.wake_due(now);
+        if let Err(error) = kernel.run_due_tasks(now) {
+            drop(kernel);
+            end(shared, Err(error));
+            return;
+        }
         signal(shared, &mut kernel, None);
-        let next = end_at.into_iter().chain(kernel.next_deadline()).min();
+        let next = end_at
+            .into_iter()
+            .chain(kernel.next_deadline())
+            .chain(kernel.next_task())
+            .min();
         kernel = match next {
             None => wait(&shared.changed, kernel),
             Some(next) => {
