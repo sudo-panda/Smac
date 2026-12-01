@@ -85,7 +85,8 @@ mod needs_devkitpro {
         use smac::keyboard::{Key, KeyEvent};
 
         use super::super::common::{
-            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_keys, run_program,
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
+            run_nro_with_keys, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -505,17 +506,25 @@ mod needs_devkitpro {
             );
         }
 
+        /// The pixel of frame `frame` at (x, y) of the test homebrew display:
+        /// red is the low byte of x, green the low byte of y, and blue has the
+        /// high bits of x, y and the frame.
+        fn display_pattern(x: u32, y: u32, frame: u32) -> [u8; 4] {
+            let blue = x >> 8 | (y >> 8) << 3 | frame << 5;
+            [x as u8, y as u8, blue as u8, 0xff]
+        }
+
         /// display opens the default display of vi:u (display 0), creates a
         /// stray layer (layer 1, binder 1) and its window, and makes a libnx
-        /// framebuffer of two buffers: the binder relay connects the window,
-        /// gives the buffer free event (GetNativeHandle) and takes the two
-        /// buffers (SetPreallocatedBuffer). Two frames are dequeued, drawn and
-        /// queued. Nothing consumes them, so a third dequeue would block:
-        /// libnx gives LibnxBinderError_WouldBlock (0x1d5d) for the status
-        /// WouldBlock (-11). Then it closes everything.
+        /// framebuffer of two 1280 by 720 buffers with a linear buffer. It
+        /// draws a pattern into four frames; libnx converts each one to the
+        /// block-linear layout and queues it. The compositor shows them in
+        /// order, as RGBA rows. The dequeues of frames 3 and 4 wait until the
+        /// compositor releases frames 1 and 2, so it shows at least those
+        /// two before the program ends.
         #[test]
-        fn display_queues_frames_of_a_framebuffer() {
-            let run = run_nro(&homebrew::nro("display")).unwrap();
+        fn display_shows_the_frames_of_a_framebuffer() {
+            let (run, frames) = run_nro_with_frames(&homebrew::nro("display")).unwrap();
             run.result.unwrap();
             assert!(run.exited);
             assert_eq!(
@@ -525,10 +534,21 @@ mod needs_devkitpro {
                     "framebuffer: result 0x0",
                     "frame 0 queued",
                     "frame 1 queued",
-                    "third dequeue: result 0x1d5d",
+                    "frame 2 queued",
+                    "frame 3 queued",
                     "closed",
                 ]
             );
+            assert!((2..=4).contains(&frames.len()), "{} frames", frames.len());
+            for (index, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.number, index as u64 + 1);
+                assert_eq!((frame.width, frame.height), (1280, 720));
+                let expected: Vec<u8> = (0..720)
+                    .flat_map(|y| (0..1280).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| display_pattern(x, y, index as u32))
+                    .collect();
+                assert!(frame.rgba() == expected, "frame {} differs", frame.number);
+            }
         }
 
         /// event gets a readable event from smac:t, and waits for it with

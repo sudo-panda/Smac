@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use smac::compositor::Frame;
 use smac::context::ThreadContext;
 use smac::cores;
 use smac::event::EventId;
@@ -475,6 +476,20 @@ pub fn run_nro_with(
 ) -> Result<(Run, Vec<String>), Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
     run_image(&image, trace, limit)
+}
+
+/// Like `run_nro`, and gives the frames that the compositor shows.
+pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let (run, _) = run_image_with(&image, Trace::default(), DEADLINE, move |kernel| {
+        kernel
+            .screen()
+            .set_sink(move |frame| sink.lock().unwrap().push(frame));
+    })?;
+    let frames = std::mem::take(&mut *frames.lock().unwrap());
+    Ok((run, frames))
 }
 
 /// Like `run_nro`, with key events of the host keyboard (smac::keyboard).

@@ -74,6 +74,9 @@ pub mod buffer_queue;
 pub mod vi;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod compositor;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod time;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

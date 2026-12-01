@@ -3,15 +3,20 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // A libnx program for the vi tests. It opens the default display, creates
-// a stray layer and its window, and makes a framebuffer of two 64 by 32
-// RGBA buffers, as a libnx framebuffer program does. It draws and queues
-// two frames. With both buffers queued and no consumer, a third dequeue
-// would block. Then it closes everything.
+// a stray layer and its window, and makes a framebuffer of two 1280 by 720
+// RGBA buffers with a linear buffer, as a libnx framebuffer program does.
+// It draws a fixed pattern into four frames and queues them. Then it
+// waits 100 ms, so the compositor can show the last frames, and closes
+// everything.
 
 #include <stdio.h>
 #include <string.h>
 
 #include <switch.h>
+
+#define WIDTH 1280
+#define HEIGHT 720
+#define FRAMES 4
 
 // Starts only sm: before main. The libnx __appInit also starts other
 // services.
@@ -27,6 +32,15 @@ void __appExit(void) {
 
 static void print(const char *text) {
     svcOutputDebugString(text, strlen(text));
+}
+
+// The pixel of frame `frame` at (x, y): red is the low byte of x, green
+// the low byte of y, and blue has the high bits of x (bits 0 to 2), of y
+// (bits 3 and 4) and the frame (bits 5 and 6). Alpha is 255. The bytes
+// are red, green, blue and alpha in memory.
+static u32 pattern(u32 x, u32 y, u32 frame) {
+    u32 blue = (x >> 8) | (y >> 8) << 3 | frame << 5;
+    return (x & 0xff) | (y & 0xff) << 8 | blue << 16 | 0xffu << 24;
 }
 
 int main(int argc, char *argv[]) {
@@ -51,27 +65,27 @@ int main(int argc, char *argv[]) {
         return 0;
 
     Framebuffer framebuffer;
-    rc = framebufferCreate(&framebuffer, &window, 64, 32, PIXEL_FORMAT_RGBA_8888, 2);
+    rc = framebufferCreate(&framebuffer, &window, WIDTH, HEIGHT, PIXEL_FORMAT_RGBA_8888, 2);
+    if (R_SUCCEEDED(rc))
+        rc = framebufferMakeLinear(&framebuffer);
     snprintf(text, sizeof(text), "framebuffer: result 0x%x", (unsigned)rc);
     print(text);
     if (R_FAILED(rc))
         return 0;
-    for (int frame = 0; frame < 2; frame++) {
+    for (u32 frame = 0; frame < FRAMES; frame++) {
+        // With both buffers queued, this waits until the compositor
+        // releases one.
         u32 stride;
         u32 *pixels = framebufferBegin(&framebuffer, &stride);
-        for (u32 y = 0; y < 32; y++)
-            for (u32 x = 0; x < 64; x++)
-                pixels[y * stride / 4 + x] = 0xff000000 | frame;
+        for (u32 y = 0; y < HEIGHT; y++)
+            for (u32 x = 0; x < WIDTH; x++)
+                pixels[y * stride / 4 + x] = pattern(x, y, frame);
         // framebufferEnd stops the program if the queue fails.
         framebufferEnd(&framebuffer);
-        snprintf(text, sizeof(text), "frame %d queued", frame);
+        snprintf(text, sizeof(text), "frame %u queued", (unsigned)frame);
         print(text);
     }
-    s32 slot = -1;
-    rc = bqDequeueBuffer(&window.bq, true, 64, 32, PIXEL_FORMAT_RGBA_8888, window.usage,
-        &slot, NULL);
-    snprintf(text, sizeof(text), "third dequeue: result 0x%x", (unsigned)rc);
-    print(text);
+    svcSleepThread(100000000);
 
     framebufferClose(&framebuffer);
     nwindowClose(&window);

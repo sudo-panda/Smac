@@ -144,7 +144,7 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
     });
     let mut npad = Npad::default();
     let input = input.clone();
-    Box::new(move |context: &TaskContext<'_>| {
+    Box::new(move |context: &mut TaskContext<'_>| {
         let shared = input.lock();
         if !shared.active {
             return Ok(());

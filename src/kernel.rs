@@ -14,6 +14,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
+use crate::compositor::{self, Screen};
 use crate::context::ThreadContext;
 use crate::event::{EventId, Events};
 use crate::handle_table::{HandleTable, Object};
@@ -558,16 +559,34 @@ pub struct Kernel<M> {
     tasks: Vec<PeriodicTask>,
     hid_input: hid::Input,
     events: Events,
+    screen: Screen,
 }
 
-/// What a periodic task can use: the memory of the process and the
-/// shared memory of the services.
+/// What a periodic task can use: the memory of the process, the shared
+/// memory and the events of the services.
 pub struct TaskContext<'a> {
     memory: &'a dyn UserMemory,
     shared_memories: &'a SharedMemories,
+    events: &'a mut Events,
 }
 
 impl TaskContext<'_> {
+    /// Copies the bytes at the guest virtual address `address` into
+    /// `bytes`.
+    pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        self.memory.read(address, bytes)
+    }
+
+    /// Signals the event `id`: the threads that wait for it wake after the
+    /// tasks.
+    pub fn signal_event(&mut self, id: EventId) {
+        self.events.signal(id);
+    }
+
+    pub fn clear_event(&mut self, id: EventId) {
+        self.events.reset(id);
+    }
+
     /// Writes `words` at `offset` of the shared memory `name`, as
     /// `UserMemory::update_shared_memory` does. False if no service has
     /// created that shared memory yet.
@@ -588,7 +607,7 @@ impl TaskContext<'_> {
 /// A task that the timer of the run calls at a fixed period, for example
 /// the update of the controllers in the shared memory of hid. An error
 /// ends the run.
-pub type Task = Box<dyn FnMut(&TaskContext<'_>) -> Result<(), Error> + Send>;
+pub type Task = Box<dyn FnMut(&mut TaskContext<'_>) -> Result<(), Error> + Send>;
 
 struct PeriodicTask {
     period: Duration,
@@ -612,7 +631,10 @@ impl<M: UserMemory> Kernel<M> {
         let hid_task = hid::register(&mut registry, &hid_input);
         let nvmap = crate::nvdrv::Nvmap::default();
         crate::nvdrv::register(&mut registry, &nvmap);
-        crate::vi::register(&mut registry, &crate::vi::Display::default());
+        let display = crate::vi::Display::default();
+        crate::vi::register(&mut registry, &display);
+        let screen = Screen::default();
+        let compositor = compositor::task(&display, &nvmap, &screen);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
@@ -652,9 +674,16 @@ impl<M: UserMemory> Kernel<M> {
             tasks: Vec::new(),
             hid_input,
             events: Events::default(),
+            screen,
         };
         kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
+        kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel
+    }
+
+    /// The screen of the process, where the compositor sends its frames.
+    pub fn screen(&self) -> Screen {
+        self.screen.clone()
     }
 
     /// The controller input of hid, which a host input source sets.
@@ -675,18 +704,23 @@ impl<M: UserMemory> Kernel<M> {
     /// Runs the periodic tasks that are due at `now`. A task runs once
     /// even if it is late by more periods, and then runs again one period
     /// after the time it was due, or one period after `now` if that time
-    /// passed too.
+    /// passed too. Then the threads that wait for the events that the tasks
+    /// signaled wake.
     pub fn run_due_tasks(&mut self, now: Instant) -> Result<(), Error> {
-        let context = TaskContext {
+        let mut context = TaskContext {
             memory: &self.memory,
             shared_memories: &self.shared_memories,
+            events: &mut self.events,
         };
         for task in self.tasks.iter_mut().filter(|task| task.next <= now) {
-            (task.run)(&context)?;
+            (task.run)(&mut context)?;
             task.next += task.period;
             if task.next <= now {
                 task.next = now + task.period;
             }
+        }
+        for event in self.events.take_newly_signaled() {
+            self.wake_waiters(Waitable::Event(event));
         }
         Ok(())
     }
