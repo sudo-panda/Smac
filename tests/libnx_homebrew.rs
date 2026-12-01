@@ -330,6 +330,50 @@ mod needs_devkitpro {
             );
         }
 
+        /// The milestone 9 font test. plInitialize (libnx pl.c) maps the
+        /// shared memory of pl:u (command 4), and plGetSharedFontByType
+        /// asks for the load state, size and offset of each font (commands
+        /// 1 to 3, and 0 once if a font were not loaded). Each font follows
+        /// its header, which starts with 0x18029a7f in little-endian order.
+        /// Then stb_truetype draws HIRAGANA LETTER A of BIZ UDGothic.
+        #[test]
+        fn font_draws_a_glyph_of_the_shared_font() {
+            let run = run_nro(&homebrew::nro("font")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let lines = &run.debug_output;
+            for (font, region) in smac::shared_font::regions().iter().enumerate() {
+                let expected = format!(
+                    "font {font}: result 0x0, offset {:#x}, size {:#x}, header 7f9a0218",
+                    region.offset, region.size
+                );
+                assert_eq!(lines[font], expected);
+            }
+            let glyph: Vec<&str> = lines[6..].iter().map(String::as_str).collect();
+            assert_eq!(glyph, GLYPH);
+        }
+
+        /// HIRAGANA LETTER A of BIZ UDGothic at 16 pixels, from stb_truetype:
+        /// its size, then its rows.
+        const GLYPH: [&str; 16] = [
+            "glyph U+3042: 14x15",
+            "..............",
+            ".....#........",
+            ".....#........",
+            ".############.",
+            ".....#........",
+            ".....#........",
+            "....#######...",
+            "...###...###..",
+            "..#..#..#...#.",
+            ".#...#.##...#.",
+            ".#...###....##",
+            "##...##.....#.",
+            ".#.###.....##.",
+            ".###....####..",
+            "........#.....",
+        ];
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {
