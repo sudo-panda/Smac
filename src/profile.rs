@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
+use crate::dsu::{self, Source};
 use crate::hid::{ControllerType, PLAYERS};
 use crate::mapping::{DeviceKind, HostInput, Mapping, StickSettings, TRIGGER_THRESHOLD, Target};
 
@@ -333,6 +334,9 @@ pub struct PlayerConfig {
     /// The name of the gamepad of a player with a gamepad profile, or none
     /// for any gamepad.
     pub device: Option<String>,
+    /// The DSU slot that gives the motion of the player's controller in
+    /// place of the sensors of its gamepad.
+    pub dsu: Option<Source>,
 }
 
 /// The controllers of the players.
@@ -352,6 +356,7 @@ impl Default for InputConfig {
         players[0] = Some(PlayerConfig {
             profile: "keyboard".into(),
             device: None,
+            dsu: None,
         });
         InputConfig {
             docked: true,
@@ -378,6 +383,39 @@ struct PlayerFile {
     profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsu: Option<DsuFile>,
+}
+
+/// A DSU slot: the server as an IP address and a port, and the slot.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DsuFile {
+    server: String,
+    slot: u8,
+}
+
+impl DsuFile {
+    fn source(&self) -> Result<Source, String> {
+        let server = self.server.parse().map_err(|_| {
+            format!(
+                "the DSU server \"{}\" is not an IP address and a port, such as 127.0.0.1:{}",
+                self.server,
+                dsu::DEFAULT_PORT
+            )
+        })?;
+        if self.slot >= dsu::SLOTS {
+            return Err(format!(
+                "there is no DSU slot {}: use 0 to {}",
+                self.slot,
+                dsu::SLOTS - 1
+            ));
+        }
+        Ok(Source {
+            server,
+            slot: self.slot,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,9 +466,11 @@ impl InputConfig {
             for (number, player) in file.players {
                 let index = player_number(&number)?;
                 check_name(&player.profile)?;
+                let dsu = player.dsu.as_ref().map(DsuFile::source).transpose()?;
                 players[index - 1] = Some(PlayerConfig {
                     profile: player.profile,
                     device: player.device,
+                    dsu,
                 });
             }
             Ok(InputConfig {
@@ -455,6 +495,10 @@ impl InputConfig {
                     let file = PlayerFile {
                         profile: player.profile.clone(),
                         device: player.device.clone(),
+                        dsu: player.dsu.map(|source| DsuFile {
+                            server: source.server.to_string(),
+                            slot: source.slot,
+                        }),
                     };
                     Some(((index + 1).to_string(), file))
                 })
@@ -651,6 +695,15 @@ mod tests {
         config.players[3] = Some(PlayerConfig {
             profile: "gamepad".into(),
             device: Some("Pro Controller".into()),
+            dsu: None,
+        });
+        config.players[4] = Some(PlayerConfig {
+            profile: "keyboard".into(),
+            device: None,
+            dsu: Some(Source {
+                server: "127.0.0.1:26760".parse().unwrap(),
+                slot: 1,
+            }),
         });
         config.save(&folder, None).unwrap();
         assert_eq!(InputConfig::load(&folder, None).unwrap(), config);
@@ -664,5 +717,24 @@ mod tests {
         .unwrap();
         let error = InputConfig::load(&folder, None).unwrap_err();
         assert!(error.contains("there is no player \"9\""), "{error}");
+        let dsu = |server: &str, slot: u8| {
+            let text = format!(
+                "[players.1]\nprofile = \"keyboard\"\ndsu = {{ server = \"{server}\", slot = {slot} }}\n"
+            );
+            fs::write(folder.join("input.toml"), text).unwrap();
+            InputConfig::load(&folder, None)
+        };
+        let source = dsu("[::1]:26760", 3).unwrap().players[0]
+            .as_ref()
+            .unwrap()
+            .dsu;
+        assert_eq!(source.unwrap().server, "[::1]:26760".parse().unwrap());
+        let error = dsu("localhost", 0).unwrap_err();
+        assert!(error.contains("the DSU server \"localhost\" is not an IP address and a port, such as 127.0.0.1:26760"), "{error}");
+        let error = dsu("127.0.0.1:26760", 4).unwrap_err();
+        assert!(
+            error.contains("there is no DSU slot 4: use 0 to 3"),
+            "{error}"
+        );
     }
 }

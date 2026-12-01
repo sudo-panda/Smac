@@ -156,6 +156,20 @@ player's controller: a Joy-Con pair gets the left and the right sensors
 of a combined pair. A controller without a source of motion is at rest,
 face up.
 
+A DSU server (the cemuhook protocol, for example a phone app or a driver
+of a controller that SDL cannot read) can give the motion of a player's
+controller in place of the sensors of its gamepad. Give the player the IP
+address and port of the server, and the slot of the controller (0 to 3):
+
+```toml
+[players.1]
+profile = "keyboard"
+dsu = { server = "127.0.0.1:26760", slot = 0 }
+```
+
+Smac reads DSU servers only in a run with a window. The settings window
+keeps the DSU slot of a player; edit `input.toml` to change it.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode

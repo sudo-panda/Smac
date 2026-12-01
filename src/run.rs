@@ -24,7 +24,7 @@ use crate::profile::{InputConfig, Profile, Profiles};
 use crate::program::Program;
 use crate::romfs::RomFs;
 use crate::window::Mailbox;
-use crate::{cores, fsp};
+use crate::{cores, dsu, fsp};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -35,6 +35,8 @@ pub struct Controllers {
     /// Each player with a profile, its profile, and the name of its
     /// gamepad.
     players: Vec<(usize, Profile, Option<String>)>,
+    /// The players with DSU slots, and their slots.
+    dsu: Vec<(usize, dsu::Source)>,
 }
 
 impl Controllers {
@@ -47,6 +49,7 @@ impl Controllers {
         let config = InputConfig::load(data_dir, program_id)?;
         let profiles = Profiles::new(data_dir);
         let mut players = Vec::new();
+        let mut dsu = Vec::new();
         for (player, settings) in config.players.iter().enumerate() {
             let Some(settings) = settings else {
                 continue;
@@ -78,10 +81,12 @@ impl Controllers {
                 .into());
             }
             players.push((player, profile, settings.device.clone()));
+            dsu.extend(settings.dsu.map(|source| (player, source)));
         }
         Ok(Controllers {
             docked: config.docked,
             players,
+            dsu,
         })
     }
 
@@ -119,8 +124,14 @@ impl Controllers {
                 player: *player,
                 mapping: profile.mapping.clone(),
                 device: device.clone(),
+                sensors: !self.dsu.iter().any(|(dsu, _)| dsu == player),
             })
             .collect()
+    }
+
+    /// The players with DSU slots, and their slots.
+    pub fn dsu(&self) -> &[(usize, dsu::Source)] {
+        &self.dsu
     }
 }
 
@@ -156,11 +167,11 @@ pub struct BackgroundRun {
 }
 
 /// Starts `program` on a new thread, until it ends or until `limit`, with
-/// `controllers`. Its frames go to the mailbox. `wake` runs after each
-/// frame, when the input of the controllers is ready, and when the run
-/// ends. `setup` gets the input of the controllers before the run, and
-/// gives a value that the thread keeps until the run ends, such as a
-/// thread that reads host gamepads.
+/// `controllers` and their DSU clients. Its frames go to the mailbox.
+/// `wake` runs after each frame, when the input of the controllers is
+/// ready, and when the run ends. `setup` gets the input of the controllers
+/// before the run, and gives a value that the thread keeps until the run
+/// ends, such as a thread that reads host gamepads.
 pub fn start(
     program: Program,
     limit: Option<Duration>,
@@ -178,7 +189,8 @@ pub fn start(
         let result = emulate(program, limit, |kernel| {
             let input = kernel.hid_input();
             controllers.connect(&input);
-            kept = Some(setup(&input)?);
+            let client = dsu::spawn(&input, controllers.dsu())?;
+            kept = Some((client, setup(&input)?));
             // The window can end before the program.
             let _ = inputs_sender.send(input);
             wake();
@@ -198,5 +210,37 @@ pub fn start(
         inputs,
         ended,
         thread,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A player with a DSU slot gets the slot, and the sensors of its
+    /// gamepad do not give its motion.
+    #[test]
+    fn dsu_slots_replace_the_sensors_of_gamepads() {
+        let folder = std::env::temp_dir().join(format!("smac-run-dsu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("input.toml"),
+            "[players.1]\nprofile = \"gamepad\"\ndsu = { server = \"127.0.0.1:26760\", slot = 2 }\n\n\
+             [players.2]\nprofile = \"gamepad\"\n",
+        )
+        .unwrap();
+        let controllers = Controllers::load(&folder, None).unwrap();
+        let source = dsu::Source {
+            server: "127.0.0.1:26760".parse().unwrap(),
+            slot: 2,
+        };
+        assert_eq!(controllers.dsu(), [(0, source)]);
+        let sensors: Vec<(usize, bool)> = controllers
+            .gamepads()
+            .iter()
+            .map(|player| (player.player, player.sensors))
+            .collect();
+        assert_eq!(sensors, [(0, false), (1, true)]);
     }
 }

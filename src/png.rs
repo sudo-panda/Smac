@@ -25,8 +25,8 @@ const BIT_DEPTH: u8 = 8;
 const COLOR_TYPE_RGBA: u8 = 6;
 
 /// The CRC-32 of ISO 3309 that PNG chunks end with (PNG specification,
-/// annex D): the reflected polynomial 0xedb88320.
-fn crc32(parts: &[&[u8]]) -> u32 {
+/// annex D): the reflected polynomial 0xedb88320, over `parts` in order.
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let table: [u32; 256] = std::array::from_fn(|byte| {
         (0..8).fold(byte as u32, |crc, _| match crc & 1 {
             1 => 0xedb8_8320 ^ crc >> 1,

@@ -95,6 +95,8 @@ struct Player {
     gamepad: Option<u32>,
     /// The motion of the sensors of its controller.
     motion: [Motion; SENSORS],
+    /// True if the sensors of the gamepad give the motion.
+    sensors: bool,
 }
 
 /// A player with a gamepad profile, for `Gamepads`.
@@ -105,15 +107,20 @@ pub struct GamepadPlayer {
     pub mapping: Mapping,
     /// The name of the gamepad of the player, or none for any gamepad.
     pub device: Option<String>,
+    /// True if the sensors of the gamepad give the motion of the player's
+    /// controller; false if another source gives it, such as DSU.
+    pub sensors: bool,
 }
 
 impl GamepadPlayer {
-    /// `player` with `mapping` and any gamepad.
+    /// `player` with `mapping`, any gamepad, and the sensors of the
+    /// gamepad.
     pub fn new(player: usize, mapping: Mapping) -> GamepadPlayer {
         GamepadPlayer {
             player,
             mapping,
             device: None,
+            sensors: true,
         }
     }
 }
@@ -152,6 +159,7 @@ impl Gamepads {
                 mapper: Mapper::new(player.mapping),
                 gamepad: None,
                 motion: [Motion::default(); SENSORS],
+                sensors: player.sensors,
             })
             .collect();
         self.assign();
@@ -230,7 +238,7 @@ impl Gamepads {
                 kind,
                 data,
             } => {
-                let Some(player) = self.player_of(id) else {
+                let Some(player) = self.player_of(id).filter(|player| player.sensors) else {
                     return;
                 };
                 let motion = &mut player.motion[sensor];
@@ -252,13 +260,13 @@ impl Gamepads {
         };
         let removed = value.is_none();
         match value {
-            // The gamepad was removed: the controller stops and is at
-            // rest.
+            // The gamepad was removed: the controller stops, and is at rest
+            // if the gamepad gave its motion.
             None => {
                 player.gamepad = None;
                 player.mapper.release_all();
                 player.motion = [Motion::default(); SENSORS];
-                for sensor in 0..SENSORS {
+                for sensor in (0..SENSORS).filter(|_| player.sensors) {
                     self.input
                         .set_motion(player.player, sensor, Motion::default());
                 }
@@ -648,6 +656,25 @@ mod tests {
         gamepads.handle(GamepadEvent::Removed { id: 3 });
         assert_eq!(input.motion(0, 0), Motion::default());
         assert_eq!(input.motion(0, 1), Motion::default());
+        // The gamepad of a player whose motion comes from DSU does not
+        // change it.
+        let player = GamepadPlayer {
+            sensors: false,
+            ..GamepadPlayer::new(0, Mapping::default_gamepad())
+        };
+        gamepads.set_players(input.clone(), vec![player]);
+        gamepads.handle(GamepadEvent::Added {
+            id: 3,
+            name: "Pad".into(),
+        });
+        let dsu = Motion {
+            acceleration: [1.0, 0.0, 0.0],
+            angular_velocity: [0.5; 3],
+        };
+        input.set_motion(0, 0, dsu);
+        gamepads.handle(sensor(0, SensorKind::Gyroscope, [TAU, 0.0, 0.0]));
+        gamepads.handle(GamepadEvent::Removed { id: 3 });
+        assert_eq!(input.motion(0, 0), dsu);
     }
 
     /// A combined Joy-Con pair has left and right sensors: its own

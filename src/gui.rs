@@ -138,12 +138,16 @@ impl Settings {
     }
 
     /// Gives the player of the page the profile `name`, or no controller,
-    /// and saves the input config. The player keeps its gamepad.
+    /// and saves the input config. The player keeps its gamepad and its
+    /// DSU slot.
     pub fn set_profile(&mut self, name: Option<&str>) -> Result<(), String> {
         let player = self.player()?;
         let device = self.input.players[player]
             .as_ref()
             .and_then(|settings| settings.device.clone());
+        let dsu = self.input.players[player]
+            .as_ref()
+            .and_then(|settings| settings.dsu);
         let profile = name.map(|name| self.profiles.load(name)).transpose()?;
         if let Some(profile) = &profile {
             check_player(player, profile, &self.input)?;
@@ -151,6 +155,7 @@ impl Settings {
         self.input.players[player] = name.map(|name| PlayerConfig {
             profile: name.to_string(),
             device: device.filter(|_| profile.as_ref().is_some_and(is_gamepad)),
+            dsu,
         });
         self.input.save(&self.data_dir, None)?;
         self.open_player(player)
@@ -547,6 +552,23 @@ mod tests {
             settings.delete_profile("Keyboard").unwrap_err(),
             "\"Keyboard\" is a built-in profile"
         );
+    }
+
+    /// A new profile keeps the DSU slot of the player.
+    #[test]
+    fn players_keep_their_dsu_slots() {
+        let folder = data_dir("dsu");
+        fs::write(
+            folder.join("input.toml"),
+            "[players.1]\nprofile = \"keyboard\"\ndsu = { server = \"127.0.0.1:26760\", slot = 1 }\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(&folder).unwrap();
+        settings.set_profile(Some("gamepad")).unwrap();
+        let config = InputConfig::load(&folder, None).unwrap();
+        let player = config.players[0].as_ref().unwrap();
+        assert_eq!(player.profile, "gamepad");
+        assert_eq!(player.dsu.unwrap().slot, 1);
     }
 
     #[test]
