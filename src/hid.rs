@@ -125,6 +125,11 @@ impl Input {
         self.lock().input = state;
     }
 
+    /// The state of the controller.
+    pub fn get(&self) -> PadState {
+        self.lock().input
+    }
+
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }

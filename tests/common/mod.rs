@@ -23,6 +23,7 @@ use smac::hv::{
 };
 use smac::ipc::{Reply, Request};
 use smac::kernel::{Kernel, SvcCall, Trace};
+use smac::keyboard::{KeyEvent, Keyboard};
 use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
 use smac::memory_map::{MemoryMap, Permission, Regions};
@@ -443,6 +444,36 @@ pub fn run_nro_with(
     run_image(&image, trace, limit)
 }
 
+/// Like `run_nro`, with key events of the host keyboard (smac::keyboard).
+/// The program prints "ready" when it reads the controller; then each event
+/// goes to the controller after the program printed one more line, the line
+/// of the state of the event before it. So each state reaches the program
+/// before the next, at any speed of the host.
+pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    let events = events.to_vec();
+    run_image_with(&image, Trace::default(), DEADLINE, move |kernel| {
+        let (sender, lines) = mpsc::channel::<String>();
+        kernel.set_debug_sink(move |text| {
+            // The run can end before the feeder.
+            let _ = sender.send(text.to_string());
+        });
+        let mut keyboard = Keyboard::new(kernel.hid_input());
+        thread::spawn(move || {
+            if !lines.iter().any(|line| line == "ready") {
+                return;
+            }
+            for event in events {
+                keyboard.handle(event);
+                if lines.recv_timeout(DEADLINE).is_err() {
+                    return;
+                }
+            }
+        });
+    })
+    .map(|(run, _)| run)
+}
+
 /// Like `run_nro`, for an ExeFS: the NSO `modules` in their load order and
 /// the NPDM `npdm`.
 pub fn run_exefs(modules: &[Vec<u8>], npdm: &[u8]) -> Result<Run, Error> {
@@ -479,24 +510,25 @@ pub fn run_program(
         .romfs
         .as_ref()
         .map(|tree| RomFs::from_tree(tree).unwrap());
-    run_image_with(&program.image, trace, limit, |registry| {
-        fsp::register(registry, romfs)
+    run_image_with(&program.image, trace, limit, |kernel| {
+        fsp::register(kernel.registry_mut(), romfs)
     })
 }
 
-/// Like `run_image`. `setup` adds services to the registry of the kernel.
+/// Like `run_image`. `setup` prepares the kernel before the run, for
+/// example with more services in its registry.
 pub fn run_image_with(
     image: &loader::Image,
     trace: Trace,
     limit: Duration,
-    setup: impl FnOnce(&mut Registry),
+    setup: impl FnOnce(&mut Kernel<&ProcessMemory<'_>>),
 ) -> Result<(Run, Vec<String>), Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let process = Process::new(&vm, image)?;
     let mut kernel = Kernel::new(process.memory(), image.settings);
     kernel.registry_mut().register::<AddOne>();
-    setup(kernel.registry_mut());
+    setup(&mut kernel);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&lines);
     kernel.set_trace(trace, move |line| {

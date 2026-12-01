@@ -82,8 +82,10 @@ mod needs_devkitpro {
         use super::super::common::nup::{
             BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
         };
+        use smac::keyboard::{Key, KeyEvent};
+
         use super::super::common::{
-            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_program,
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_keys, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -410,6 +412,43 @@ mod needs_devkitpro {
             assert_eq!(
                 run.debug_output,
                 ["connected: style 0x1, device type 0x1, buttons 0x0, left stick 0 0"]
+            );
+        }
+
+        /// The milestone 10 test: a fixed sequence of host key events reaches
+        /// the program as the buttons and sticks of the Pro Controller, with
+        /// the default keyboard mapping of Ryujinx (smac::keyboard): one stick
+        /// key gives 32766, as in Ryujinx. Bits of libnx HidNpadButton: A
+        /// 0x1, Plus 0x400, StickLUp 0x20000, StickRRight 0x400000.
+        #[test]
+        fn keys_reach_the_program_as_buttons() {
+            let key = |key: Key, pressed: bool| KeyEvent { key, pressed };
+            let events = [
+                key(Key::Z, true),
+                key(Key::W, true),
+                key(Key::Z, false),
+                key(Key::L, true),
+                key(Key::W, false),
+                key(Key::L, false),
+                key(Key::Equal, true),
+                key(Key::Equal, false),
+            ];
+            let run = run_nro_with_keys(&homebrew::nro("keys"), &events).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "ready",
+                    "buttons 0x1, left 0 0, right 0 0",
+                    "buttons 0x20001, left 0 32766, right 0 0",
+                    "buttons 0x20000, left 0 32766, right 0 0",
+                    "buttons 0x420000, left 0 32766, right 32766 0",
+                    "buttons 0x400000, left 0 0, right 32766 0",
+                    "buttons 0x0, left 0 0, right 0 0",
+                    "buttons 0x400, left 0 0, right 0 0",
+                    "buttons 0x0, left 0 0, right 0 0",
+                ]
             );
         }
 
