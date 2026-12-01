@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::gamepads::GamepadPlayer;
 use crate::hid::{self, ControllerType, PLAYERS};
 use crate::hv::Vm;
 use crate::kernel::Kernel;
@@ -108,13 +109,17 @@ impl Controllers {
             .collect()
     }
 
-    /// The players with gamepad profiles, their mappings, and the names
-    /// of their gamepads.
-    pub fn gamepads(&self) -> Vec<(usize, Mapping, Option<String>)> {
+    /// The players with gamepad profiles, with their mappings and the
+    /// names of their gamepads.
+    pub fn gamepads(&self) -> Vec<GamepadPlayer> {
         self.players
             .iter()
             .filter(|(_, profile, _)| profile.mapping.kind == DeviceKind::Gamepad)
-            .map(|(player, profile, device)| (*player, profile.mapping.clone(), device.clone()))
+            .map(|(player, profile, device)| GamepadPlayer {
+                player: *player,
+                mapping: profile.mapping.clone(),
+                device: device.clone(),
+            })
             .collect()
     }
 }

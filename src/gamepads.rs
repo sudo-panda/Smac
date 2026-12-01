@@ -97,6 +97,27 @@ struct Player {
     motion: [Motion; SENSORS],
 }
 
+/// A player with a gamepad profile, for `Gamepads`.
+#[derive(Clone, Debug)]
+pub struct GamepadPlayer {
+    /// The number of the player, 0 for player 1.
+    pub player: usize,
+    pub mapping: Mapping,
+    /// The name of the gamepad of the player, or none for any gamepad.
+    pub device: Option<String>,
+}
+
+impl GamepadPlayer {
+    /// `player` with `mapping` and any gamepad.
+    pub fn new(player: usize, mapping: Mapping) -> GamepadPlayer {
+        GamepadPlayer {
+            player,
+            mapping,
+            device: None,
+        }
+    }
+}
+
 /// The players with gamepad profiles, and their gamepads.
 #[derive(Debug)]
 pub struct Gamepads {
@@ -107,10 +128,8 @@ pub struct Gamepads {
 }
 
 impl Gamepads {
-    /// The players `players`: each with its number (0 for player 1), its
-    /// mapping, and the name of its gamepad or none for any gamepad. They
-    /// set their controllers in `input`.
-    pub fn new(input: Input, players: Vec<(usize, Mapping, Option<String>)>) -> Gamepads {
+    /// The players `players`, which set their controllers in `input`.
+    pub fn new(input: Input, players: Vec<GamepadPlayer>) -> Gamepads {
         let mut gamepads = Gamepads {
             input,
             players: Vec::new(),
@@ -123,14 +142,14 @@ impl Gamepads {
     /// Replaces the players with `players`, which set their controllers in
     /// `input`, for example for the next run of a program. The gamepads
     /// that are there go to them.
-    pub fn set_players(&mut self, input: Input, players: Vec<(usize, Mapping, Option<String>)>) {
+    pub fn set_players(&mut self, input: Input, players: Vec<GamepadPlayer>) {
         self.input = input;
         self.players = players
             .into_iter()
-            .map(|(player, mapping, device)| Player {
-                player,
-                device,
-                mapper: Mapper::new(mapping),
+            .map(|player| Player {
+                player: player.player,
+                device: player.device,
+                mapper: Mapper::new(player.mapping),
                 gamepad: None,
                 motion: [Motion::default(); SENSORS],
             })
@@ -497,8 +516,11 @@ mod tests {
     fn gamepads_drive_their_players() {
         let input = Input::default();
         let players = vec![
-            (0, remapped(), Some("Pad A".to_string())),
-            (3, Mapping::default_gamepad(), None),
+            GamepadPlayer {
+                device: Some("Pad A".into()),
+                ..GamepadPlayer::new(0, remapped())
+            },
+            GamepadPlayer::new(3, Mapping::default_gamepad()),
         ];
         let mut gamepads = Gamepads::new(input.clone(), players);
         let button = |id, button, pressed| GamepadEvent::Button {
@@ -540,13 +562,12 @@ mod tests {
     fn named_players_come_first() {
         let input = Input::default();
         let players = vec![
-            (0, Mapping::default_gamepad(), None),
-            (
-                1,
-                Mapping::default_gamepad(),
-                Some("Pro Controller".to_string()),
-            ),
-            (2, Mapping::default_gamepad(), None),
+            GamepadPlayer::new(0, Mapping::default_gamepad()),
+            GamepadPlayer {
+                device: Some("Pro Controller".into()),
+                ..GamepadPlayer::new(1, Mapping::default_gamepad())
+            },
+            GamepadPlayer::new(2, Mapping::default_gamepad()),
         ];
         let mut gamepads = Gamepads::new(input.clone(), players);
         let add = |id, name: &str| GamepadEvent::Added {
@@ -589,8 +610,10 @@ mod tests {
     fn sensors_give_the_motion_of_the_controller() {
         use std::f32::consts::TAU;
         let input = Input::default();
-        let mut gamepads =
-            Gamepads::new(input.clone(), vec![(0, Mapping::default_gamepad(), None)]);
+        let mut gamepads = Gamepads::new(
+            input.clone(),
+            vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+        );
         gamepads.handle(GamepadEvent::Added {
             id: 3,
             name: "Pad".into(),
@@ -665,7 +688,10 @@ mod tests {
         });
         assert_eq!(gamepads.names(), ["Pad"]);
         let input = Input::default();
-        gamepads.set_players(input.clone(), vec![(1, Mapping::default_gamepad(), None)]);
+        gamepads.set_players(
+            input.clone(),
+            vec![GamepadPlayer::new(1, Mapping::default_gamepad())],
+        );
         gamepads.handle(GamepadEvent::Button {
             id: 4,
             button: GamepadButton::East,

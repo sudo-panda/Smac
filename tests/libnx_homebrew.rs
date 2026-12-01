@@ -528,7 +528,7 @@ mod needs_devkitpro {
         /// with z down. Players 2 and 3 are at rest.
         #[test]
         fn gamepad_sensors_reach_the_six_axis_sensors() {
-            use smac::gamepads::{GamepadEvent, Gamepads, SensorKind};
+            use smac::gamepads::{GamepadEvent, GamepadPlayer, Gamepads, SensorKind};
             use smac::hid::ControllerType;
             use smac::mapping::Mapping;
             use std::f32::consts::TAU;
@@ -536,8 +536,10 @@ mod needs_devkitpro {
                 let input = kernel.hid_input();
                 input.connect(1, Some(ControllerType::JoyConPair)).unwrap();
                 input.connect(2, Some(ControllerType::JoyConRight)).unwrap();
-                let mut gamepads =
-                    Gamepads::new(input, vec![(0, Mapping::default_gamepad(), None)]);
+                let mut gamepads = Gamepads::new(
+                    input,
+                    vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+                );
                 gamepads.handle(GamepadEvent::Added {
                     id: 1,
                     name: "Fake Gamepad".into(),

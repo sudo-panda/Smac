@@ -19,7 +19,7 @@ use smac::context::ThreadContext;
 use smac::cores;
 use smac::event::EventId;
 use smac::fsp;
-use smac::gamepads::{GamepadEvent, Gamepads};
+use smac::gamepads::{GamepadEvent, GamepadPlayer, Gamepads};
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
@@ -559,7 +559,7 @@ pub fn run_nro_with_gamepad(
     events: &[GamepadEvent],
 ) -> Result<Run, Error> {
     run_nro_feeding(bytes, events.to_vec(), |input| {
-        let mut gamepads = Gamepads::new(input, vec![(0, mapping, None)]);
+        let mut gamepads = Gamepads::new(input, vec![GamepadPlayer::new(0, mapping)]);
         gamepads.handle(GamepadEvent::Added {
             id: 1,
             name: FAKE_GAMEPAD.into(),
