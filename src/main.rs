@@ -9,7 +9,8 @@
 //! ```
 //!
 //! `<path>` is an NRO file or a loose ExeFS folder (see `smac::program`).
-//! A window shows the frames of the program. Closing the window ends
+//! A window shows the frames of the program, and the keyboard is the
+//! controller of player 1 (see `smac::keyboard`). Closing the window ends
 //! Smac. Each text that the program outputs with svcOutputDebugString goes
 //! to standard output. `SMAC_TRACE_SVC=1` and `SMAC_TRACE_IPC=1` write
 //! trace lines to standard error. `--seconds` stops the run after `<n>`
@@ -210,13 +211,18 @@ fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Res
     let proxy = event_loop.create_proxy();
     let mailbox = Mailbox::default();
     let ended = Arc::new(AtomicBool::new(false));
+    let (inputs_sender, inputs) = std::sync::mpsc::channel();
     let side = Program {
         mailbox: mailbox.clone(),
+        inputs,
         ended: Arc::clone(&ended),
     };
     let emulator = std::thread::spawn(move || {
         let waker = proxy.clone();
         let result = emulate(program, limit, |kernel| {
+            // The window can end before the program.
+            let _ = inputs_sender.send(kernel.hid_input());
+            proxy.wake_up();
             kernel.screen().set_sink(move |frame| {
                 mailbox.put(frame);
                 proxy.wake_up();

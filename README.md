@@ -74,8 +74,9 @@ the default keyboard mapping of Ryujinx.
 | D-pad | the arrow keys |
 | Minus, Plus | the `-` and `=` keys |
 
-The command-line binary has no keyboard source yet, so the controller is
-connected with no buttons pressed.
+The keys go to the controller while the window has the focus. When the
+window loses the focus, all the keys go up. In headless mode, the
+controller is connected with no buttons pressed.
 
 ## Build
 
