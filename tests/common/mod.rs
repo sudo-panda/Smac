@@ -7,6 +7,7 @@
 #![allow(dead_code, unused_macros, unused_imports)]
 
 pub mod homebrew;
+pub mod nup;
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};

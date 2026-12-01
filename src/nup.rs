@@ -101,12 +101,14 @@ pub struct Package {
     pub romfs: Option<FolderId>,
 }
 
+#[derive(Debug)]
 struct Folder {
     name: String,
     first: u32,
     count: u32,
 }
 
+#[derive(Debug)]
 struct Member {
     name: String,
     size: u64,
@@ -117,13 +119,14 @@ struct Member {
 }
 
 /// The decompressed zstd members that a NUP keeps, oldest first.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Cache {
     members: VecDeque<(FileId, Arc<Vec<u8>>)>,
     bytes: usize,
 }
 
 /// An open NUP file.
+#[derive(Debug)]
 pub struct Nup {
     path: PathBuf,
     file: File,
@@ -680,194 +683,31 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/nup.rs"]
+pub mod writer;
+
+#[cfg(test)]
 pub mod tests {
+    use super::writer::{self, BASE, TestFile, TestPackage, UPDATE};
     use super::*;
     use crate::romfs::tests::TestFolder;
 
-    /// A file of a test package.
-    pub struct TestFile {
-        pub path: &'static str,
-        pub bytes: Vec<u8>,
-        pub zstd: bool,
-    }
-
-    /// A test package: its kind, version, and its files, with paths from
-    /// its root folder such as "exefs/main".
-    pub struct TestPackage {
-        pub kind: u8,
-        pub version: u32,
-        pub files: Vec<TestFile>,
-    }
-
-    /// The bytes of a NUP with `packages`, as Eglantine lays it out.
+    /// The bytes of a NUP with `packages`, with zstd members that the
+    /// zstd encoder compresses.
     pub fn nup(packages: &[TestPackage]) -> Vec<u8> {
-        // Folders and files, in records, with their children.
-        struct TreeFolder {
-            name: String,
-            children: Vec<u32>,
-        }
-        let mut folders: Vec<TreeFolder> = Vec::new();
-        let mut files: Vec<(String, &TestFile)> = Vec::new();
-        let mut roots = Vec::new();
-        // Children use folder indices, and file indices with the folder
-        // count added at the end.
-        let mut file_children: Vec<(usize, usize)> = Vec::new();
-        for package in packages {
-            let root = folders.len();
-            folders.push(TreeFolder {
-                name: String::new(),
-                children: Vec::new(),
-            });
-            roots.push(root);
-            for file in &package.files {
-                let mut folder = root;
-                let parts: Vec<&str> = file.path.split('/').collect();
-                for part in &parts[..parts.len() - 1] {
-                    let existing = folders[folder]
-                        .children
-                        .iter()
-                        .map(|&child| child as usize)
-                        .find(|&child| folders[child].name == *part);
-                    folder = match existing {
-                        Some(child) => child,
-                        None => {
-                            folders.push(TreeFolder {
-                                name: part.to_string(),
-                                children: Vec::new(),
-                            });
-                            let child = folders.len() - 1;
-                            folders[folder].children.push(child as u32);
-                            child
-                        }
-                    };
-                }
-                file_children.push((folder, files.len()));
-                files.push((parts[parts.len() - 1].to_string(), file));
-            }
-        }
-        let folder_count = folders.len() as u32;
-        for (folder, file) in file_children {
-            folders[folder].children.push(folder_count + file as u32);
-        }
-        let mut pool = Vec::new();
-        let mut add_name = |name: &str| {
-            let offset = pool.len() as u32;
-            pool.extend_from_slice(name.as_bytes());
-            (offset, name.len() as u32)
-        };
-        let folder_names: Vec<(u32, u32)> = folders
-            .iter()
-            .map(|folder| add_name(&folder.name))
-            .collect();
-        let file_names: Vec<(u32, u32)> = files.iter().map(|(name, _)| add_name(name)).collect();
-        let mut children = Vec::new();
-        let mut firsts = Vec::new();
-        for folder in &folders {
-            firsts.push(children.len() as u32);
-            children.extend_from_slice(&folder.children);
-        }
-        let records = 0x30 + 0x40 * packages.len() + 0x18 * folders.len() + 0x50 * files.len();
-        let pool_offset = records + 4 * children.len();
-        let toc_size = pool_offset + pool.len();
-        let blob_offset = (0x80 + toc_size).next_multiple_of(0x10);
-        // The blob region: each extent 16-byte aligned.
-        let mut blob = Vec::new();
-        let mut extents = Vec::new();
-        for (_, file) in &files {
-            if file.bytes.is_empty() {
-                extents.push((0, 0));
-                continue;
-            }
-            let stored = if file.zstd {
-                zstd::tests::compress(zstd::Format::Zstd, &file.bytes)
-            } else {
-                file.bytes.clone()
-            };
-            blob.resize(blob.len().next_multiple_of(0x10), 0);
-            extents.push(((blob_offset + blob.len()) as u64, stored.len() as u64));
-            blob.extend_from_slice(&stored);
-        }
-        let mut toc = vec![0; 0x30];
-        toc[..4].copy_from_slice(b"TOC\x01");
-        toc[4..8].copy_from_slice(&(packages.len() as u32).to_le_bytes());
-        toc[8..16].copy_from_slice(&(folders.len() as u64).to_le_bytes());
-        toc[16..24].copy_from_slice(&(files.len() as u64).to_le_bytes());
-        toc[24..32].copy_from_slice(&(pool_offset as u64).to_le_bytes());
-        toc[32..40].copy_from_slice(&(pool.len() as u64).to_le_bytes());
-        for (package, &root) in packages.iter().zip(&roots) {
-            let named = |name: &str| {
-                folders[root]
-                    .children
-                    .iter()
-                    .find(|&&child| {
-                        (child as usize) < folders.len() && folders[child as usize].name == name
-                    })
-                    .copied()
-                    .unwrap_or(u32::MAX)
-            };
-            let mut record = vec![0; 0x40];
-            record[0..8].copy_from_slice(&0x0100_0000_0000_1234_u64.to_le_bytes());
-            record[8..12].copy_from_slice(&(root as u32).to_le_bytes());
-            record[12..16].copy_from_slice(&named("exefs").to_le_bytes());
-            record[16..20].copy_from_slice(&named("romfs").to_le_bytes());
-            record[0x14..0x18].copy_from_slice(&package.version.to_le_bytes());
-            record[0x18] = package.kind;
-            toc.extend_from_slice(&record);
-        }
-        for (i, &(offset, length)) in folder_names.iter().enumerate() {
-            let mut record = vec![0; 0x18];
-            record[0..4].copy_from_slice(&offset.to_le_bytes());
-            record[4..8].copy_from_slice(&length.to_le_bytes());
-            record[8..12].copy_from_slice(&firsts[i].to_le_bytes());
-            record[12..16].copy_from_slice(&(folders[i].children.len() as u32).to_le_bytes());
-            toc.extend_from_slice(&record);
-        }
-        for (i, (_, file)) in files.iter().enumerate() {
-            let mut record = vec![0; 0x50];
-            let (offset, length) = file_names[i];
-            record[0..4].copy_from_slice(&offset.to_le_bytes());
-            record[4..8].copy_from_slice(&length.to_le_bytes());
-            record[8..16].copy_from_slice(&(file.bytes.len() as u64).to_le_bytes());
-            record[0x10..0x18].copy_from_slice(&extents[i].0.to_le_bytes());
-            record[0x18..0x20].copy_from_slice(&extents[i].1.to_le_bytes());
-            record[0x20..0x40].copy_from_slice(&sha256(&file.bytes));
-            record[0x40] = u8::from(file.zstd);
-            toc.extend_from_slice(&record);
-        }
-        for child in &children {
-            toc.extend_from_slice(&child.to_le_bytes());
-        }
-        toc.extend_from_slice(&pool);
-        assert_eq!(toc.len(), toc_size);
-        let mut bytes = vec![0; 0x80];
-        bytes[..4].copy_from_slice(b"NUP\x01");
-        bytes[4..6].copy_from_slice(&0x80_u16.to_le_bytes());
-        bytes[6..8].copy_from_slice(&1_u16.to_le_bytes());
-        bytes[8..16].copy_from_slice(&0x80_u64.to_le_bytes());
-        bytes[16..24].copy_from_slice(&(toc_size as u64).to_le_bytes());
-        bytes[24..56].copy_from_slice(&sha256(&toc));
-        bytes[56..64].copy_from_slice(&(blob_offset as u64).to_le_bytes());
-        bytes[72..76].copy_from_slice(&(packages.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&toc);
-        bytes.resize(blob_offset, 0);
-        bytes.extend_from_slice(&blob);
-        let file_size = bytes.len() as u64;
-        bytes[64..72].copy_from_slice(&file_size.to_le_bytes());
-        bytes
+        writer::nup(packages, |bytes| {
+            zstd::tests::compress(zstd::Format::Zstd, bytes)
+        })
     }
 
-    fn file(path: &'static str, bytes: &[u8], zstd: bool) -> TestFile {
-        TestFile {
-            path,
-            bytes: bytes.to_vec(),
-            zstd,
-        }
+    fn file(path: &str, bytes: &[u8], zstd: bool) -> TestFile {
+        TestFile::new(path, bytes, zstd)
     }
 
     /// A base package with an ExeFS and a RomFS, one file in zstd.
     fn base() -> TestPackage {
         TestPackage {
-            kind: 0,
+            kind: BASE,
             version: 0,
             files: vec![
                 file("exefs/main", b"main bytes", false),
@@ -887,7 +727,7 @@ pub mod tests {
     fn packages_have_their_trees() {
         let folder = TestFolder::new();
         let update = TestPackage {
-            kind: 1,
+            kind: UPDATE,
             version: 0x10000,
             files: vec![file("exefs/main", b"new main", false)],
         };
@@ -1002,6 +842,19 @@ pub mod tests {
             bytes[24..56].copy_from_slice(&hash);
         }
         assert_eq!(reason(&bytes), "a folder holds itself");
+    }
+
+    /// The VM tests store zstd members in raw blocks, which the decoder
+    /// must read as the writer means them.
+    #[test]
+    fn raw_block_frames_decompress() {
+        let large = zstd::tests::sample().repeat(4);
+        assert!(large.len() > 128 << 10);
+        for bytes in [&b""[..], b"raw", &large] {
+            let frame = writer::raw_block_frame(bytes);
+            let output = zstd::decompress(zstd::Format::Zstd, &frame, bytes.len()).unwrap();
+            assert_eq!(output, bytes);
+        }
     }
 
     #[test]
