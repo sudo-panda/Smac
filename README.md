@@ -28,8 +28,7 @@ game/
   romfs/
 ```
 
-Smac also loads homebrew NRO files. It does not load NSO modules that use
-ZBIC compression.
+Smac also loads homebrew NRO files.
 
 ## Run
 

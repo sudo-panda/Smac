@@ -7,7 +7,8 @@
 //! The header layout and the flags come from the Switchbrew NSO page
 //! (https://switchbrew.org/wiki/NSO). The text, read-only and data
 //! segments each have a place in the file and a place in memory, and each
-//! one can be LZ4-compressed (`crate::lz4`). The BSS comes after the data
+//! one can be compressed: with LZ4 (`crate::lz4`), or [22.0.0+] with ZBIC
+//! when flags bit 7 is set (`crate::zstd`). The BSS comes after the data
 //! segment in memory.
 //!
 //! Smac does not check the SHA-256 hashes of the segments, even when the
@@ -24,6 +25,7 @@ use std::fmt;
 
 use crate::lz4::{self, Lz4Error};
 use crate::mmu::GRANULE;
+use crate::zstd::{self, ZstdError};
 
 /// The size of the NSO header, from the start of the file.
 pub const HEADER_SIZE: usize = 0x100;
@@ -70,8 +72,6 @@ pub enum NsoError {
     BadMagic {
         magic: [u8; 4],
     },
-    /// The segments use ZBIC compression.
-    Zbic,
     /// The bytes of a segment are not all in the file.
     OutOfFile {
         segment: &'static str,
@@ -87,7 +87,7 @@ pub enum NsoError {
     },
     Decompress {
         segment: &'static str,
-        error: Lz4Error,
+        error: SegmentError,
     },
     /// The memory offset of a segment is not a multiple of 4 KiB.
     Unaligned {
@@ -114,10 +114,6 @@ impl fmt::Display for NsoError {
             NsoError::BadMagic { magic } => {
                 write!(f, "the NSO starts with {magic:02x?}, not \"NSO0\"")
             }
-            NsoError::Zbic => write!(
-                f,
-                "the NSO segments use ZBIC compression, which Smac does not support"
-            ),
             NsoError::OutOfFile {
                 segment,
                 offset,
@@ -160,6 +156,22 @@ impl fmt::Display for NsoError {
 
 impl std::error::Error for NsoError {}
 
+/// Why a compressed segment does not decompress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegmentError {
+    Lz4(Lz4Error),
+    Zbic(ZstdError),
+}
+
+impl fmt::Display for SegmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SegmentError::Lz4(error) => write!(f, "{error}"),
+            SegmentError::Zbic(error) => write!(f, "ZBIC: {error}"),
+        }
+    }
+}
+
 impl Nso {
     pub fn parse(bytes: &[u8]) -> Result<Nso, NsoError> {
         if bytes.len() < HEADER_SIZE {
@@ -172,9 +184,7 @@ impl Nso {
             return Err(NsoError::BadMagic { magic });
         }
         let flags = word(0xc);
-        if flags & FLAG_ZBIC != 0 {
-            return Err(NsoError::Zbic);
-        }
+        let zbic = flags & FLAG_ZBIC != 0;
         let mut segments = Vec::new();
         let mut minimum = 0;
         for (i, name) in SEGMENTS.into_iter().enumerate() {
@@ -197,11 +207,16 @@ impl Nso {
                     len: bytes.len(),
                 })?;
             let segment_bytes = if compressed {
-                lz4::decompress(file_bytes, size as usize).map_err(|error| {
-                    NsoError::Decompress {
-                        segment: name,
-                        error,
-                    }
+                let size = size as usize;
+                let decompressed = if zbic {
+                    zstd::decompress(zstd::Format::Zbic, file_bytes, size)
+                        .map_err(SegmentError::Zbic)
+                } else {
+                    lz4::decompress(file_bytes, size).map_err(SegmentError::Lz4)
+                };
+                decompressed.map_err(|error| NsoError::Decompress {
+                    segment: name,
+                    error,
                 })?
             } else if file_size == size {
                 file_bytes.to_vec()
@@ -306,10 +321,12 @@ pub mod tests {
             put(&mut file, 0xc, self.compressed);
             put(&mut file, 0x3c, self.bss_size);
             for (i, (offset, bytes)) in [&self.text, &self.ro, &self.data].into_iter().enumerate() {
-                let stored = if self.compressed & (1 << i) != 0 {
-                    literals_block(bytes)
-                } else {
+                let stored = if self.compressed & (1 << i) == 0 {
                     bytes.clone()
+                } else if self.compressed & FLAG_ZBIC != 0 {
+                    zstd::tests::compress(zstd::Format::Zbic, bytes)
+                } else {
+                    literals_block(bytes)
                 };
                 let file_offset = file.len() as u32;
                 put(&mut file, 0x10 + 0x10 * i, file_offset);
@@ -363,14 +380,49 @@ pub mod tests {
         );
     }
 
+    /// Flags bit 7: the compressed segments are ZBIC frames.
     #[test]
-    fn zbic_compression_is_unsupported() {
-        let mut bytes = Layout::default().bytes();
-        bytes[0xc] = 0x80;
-        assert_eq!(Nso::parse(&bytes), Err(NsoError::Zbic));
+    fn zbic_segments_are_decompressed() {
+        let layout = Layout {
+            compressed: FLAG_ZBIC | 0b111,
+            ..Layout::default()
+        };
+        let bytes = layout.bytes();
+        assert_eq!(bytes[0x100..0x104], *b"ZBIC");
         assert_eq!(
-            NsoError::Zbic.to_string(),
-            "the NSO segments use ZBIC compression, which Smac does not support"
+            Nso::parse(&bytes).unwrap(),
+            Nso::parse(&Layout::default().bytes()).unwrap()
+        );
+        // The same frames with bit 7 clear are not LZ4 blocks of the size.
+        let mut lz4 = bytes.clone();
+        lz4[0xc] = 0b111;
+        assert!(matches!(
+            Nso::parse(&lz4),
+            Err(NsoError::Decompress {
+                error: SegmentError::Lz4(_),
+                ..
+            })
+        ));
+        // A ZBIC frame cut short.
+        let layout = Layout {
+            compressed: FLAG_ZBIC | 0b001,
+            ..Layout::default()
+        };
+        let mut bytes = layout.bytes();
+        bytes[0x60] -= 1;
+        let error = Nso::parse(&bytes).unwrap_err();
+        assert!(matches!(
+            error,
+            NsoError::Decompress {
+                segment: "text",
+                error: SegmentError::Zbic(_)
+            }
+        ));
+        assert!(
+            error
+                .to_string()
+                .starts_with("the NSO text segment: ZBIC: zstd: "),
+            "{error}"
         );
     }
 
@@ -417,10 +469,10 @@ pub mod tests {
             Nso::parse(&bytes),
             Err(NsoError::Decompress {
                 segment: "ro",
-                error: Lz4Error::WrongSize {
+                error: SegmentError::Lz4(Lz4Error::WrongSize {
                     size: 0x1001,
                     actual: 0x1000
-                },
+                }),
             })
         );
     }
