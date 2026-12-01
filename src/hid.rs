@@ -31,6 +31,13 @@
 //! controller are those of Ryujinx (NpadDevices.cs, SetupNpad and
 //! UpdateInput). Npads without a controller keep empty LIFOs, where
 //! Ryujinx writes empty entries at each update.
+//!
+//! Each controller has six-axis sensors (motion): one, or two for a Joy-Con
+//! pair. `Input` has the acceleration and angular velocity of each sensor,
+//! and the update writes them to the six-axis LIFO of the style, with the
+//! angle and direction that it integrates from the angular velocity
+//! (`Orientation`). The program finds the LIFO from the handle that libnx
+//! hidGetSixAxisSensorHandles makes, without IPC.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -87,6 +94,30 @@ const LIFO_ENTRY_COUNT: usize = 0x18;
 const LIFO_STORAGE: usize = 0x20;
 const LIFO_ENTRY_SIZE: usize = 0x30;
 const ENTRIES: u64 = 17;
+
+// The six-axis LIFOs of an npad entry (HidNpadInternalState): FullKey,
+// Handheld, JoyDual left, JoyDual right, JoyLeft and JoyRight, each a
+// HidNpadSixAxisSensorLifo: the header of the LIFOs above, then 17
+// HidSixAxisSensorStateAtomicStorage.
+const SIX_AXIS_LIFOS: usize = 0x1758;
+const SIX_AXIS_LIFO_SIZE: usize = 0x708;
+const SIX_AXIS_LIFO_COUNT: usize = 6;
+const SIX_AXIS_ENTRY_SIZE: usize = 0x68;
+const SIX_AXIS_JOY_DUAL_RIGHT: usize = 3;
+
+// HidSixAxisSensorState, after the sampling number of its atomic storage.
+const SIX_AXIS_DELTA_TIME: usize = 0x0;
+const SIX_AXIS_SAMPLING: usize = 0x8;
+const SIX_AXIS_ACCELERATION: usize = 0x10;
+const SIX_AXIS_ANGULAR_VELOCITY: usize = 0x1c;
+const SIX_AXIS_ANGLE: usize = 0x28;
+const SIX_AXIS_DIRECTION: usize = 0x34;
+const SIX_AXIS_ATTRIBUTES: usize = 0x58;
+const SIX_AXIS_IS_CONNECTED: u32 = 1 << 0;
+
+/// The six-axis sensors of a controller: the sensor of the controller, or
+/// the left and the right Joy-Con of a pair.
+pub const SENSORS: usize = 2;
 
 /// HidNpadStyleTag values of libnx hid.h; the five standard styles are
 /// the styles that Ryujinx supports until the program sets them.
@@ -152,6 +183,8 @@ struct TypeValues {
     footer: u8,
     /// The LIFO of the style.
     lifo: usize,
+    /// The six-axis LIFO of each sensor of the controller.
+    six_axis: [Option<usize>; SENSORS],
     attributes: u32,
     /// The Joy-Con assignment mode (Ryujinx NpadJoyAssignmentMode): Dual
     /// (0), or Single (1) for one Joy-Con.
@@ -218,12 +251,19 @@ impl ControllerType {
             self,
             ControllerType::JoyConLeft | ControllerType::JoyConRight
         );
+        // The six-axis LIFOs in the order of the LIFOs of the styles, and
+        // the right Joy-Con of a pair (libnx hidGetSixAxisSensorStates).
+        let six_axis = match self {
+            ControllerType::JoyConPair => [Some(2), Some(SIX_AXIS_JOY_DUAL_RIGHT)],
+            _ => [Some([0, 1, 2, 4, 5][lifo]), None],
+        };
         TypeValues {
             style,
             device_type,
             properties: PROPERTIES_POWERED | properties,
             footer,
             lifo,
+            six_axis,
             attributes: ATTRIBUTE_IS_CONNECTED | attributes,
             assignment: u32::from(single),
         }
@@ -237,6 +277,27 @@ pub struct PadState {
     pub buttons: u64,
     pub stick_l: (i32, i32),
     pub stick_r: (i32, i32),
+}
+
+/// The motion of a six-axis sensor, in the axes of the controller:
+/// the acceleration in g and the angular velocity in rotations per second
+/// (libnx HidSixAxisSensorState; the units of Ryujinx NpadController,
+/// GetHLEMotionState, and of yuzu).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    pub acceleration: [f32; 3],
+    pub angular_velocity: [f32; 3],
+}
+
+impl Default for Motion {
+    /// A controller at rest, face up: 1 g along -z, and no rotation (yuzu
+    /// six_axis.cpp, the state of a sensor without motion).
+    fn default() -> Motion {
+        Motion {
+            acceleration: [0.0, 0.0, -1.0],
+            angular_velocity: [0.0; 3],
+        }
+    }
 }
 
 /// The state that the service and the update task share.
@@ -253,6 +314,8 @@ struct Shared {
     docked: bool,
     /// The controller of each player, and its state.
     players: [(Option<ControllerType>, PadState); PLAYERS],
+    /// The motion of the sensors of each player.
+    motion: [[Motion; SENSORS]; PLAYERS],
 }
 
 impl Default for Shared {
@@ -268,6 +331,7 @@ impl Default for Shared {
             supported_players: None,
             docked: true,
             players,
+            motion: [[Motion::default(); SENSORS]; PLAYERS],
         }
     }
 }
@@ -302,12 +366,13 @@ impl Shared {
             .then_some((entry, controller))
     }
 
-    /// The connected controller of each npad entry, and its state.
-    fn npads(&self) -> [Option<(ControllerType, PadState)>; NPAD_COUNT] {
+    /// The connected controller of each npad entry, its state and its
+    /// motion.
+    fn npads(&self) -> [Option<(ControllerType, PadState, [Motion; SENSORS])>; NPAD_COUNT] {
         let mut npads = [None; NPAD_COUNT];
         for player in 0..PLAYERS {
             if let Some((entry, controller)) = self.npad(player) {
-                npads[entry] = Some((controller, self.players[player].1));
+                npads[entry] = Some((controller, self.players[player].1, self.motion[player]));
             }
         }
         npads
@@ -331,6 +396,17 @@ impl Input {
     /// The state of the controller of `player`.
     pub fn get(&self, player: usize) -> PadState {
         self.lock().players[player].1
+    }
+
+    /// Sets the motion of the sensor `sensor` (below `SENSORS`) of the
+    /// controller of `player`, which the next update writes.
+    pub fn set_motion(&self, player: usize, sensor: usize, motion: Motion) {
+        self.lock().motion[player][sensor] = motion;
+    }
+
+    /// The motion of the sensor `sensor` of the controller of `player`.
+    pub fn motion(&self, player: usize, sensor: usize) -> Motion {
+        self.lock().motion[player][sensor]
     }
 
     /// Gives `player` (0 for player 1) the controller `controller`, or no
@@ -376,20 +452,22 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
         let (connected, docked) = (shared.npads(), shared.docked);
         drop(shared);
         for (entry, ((controller, npad), now)) in npads.iter_mut().zip(connected).enumerate() {
-            let type_now = now.map(|(controller, _)| controller);
+            let type_now = now.map(|(controller, _, _)| controller);
             if *controller != type_now {
                 // As Ryujinx SetupNpad, a new controller starts from a new
                 // npad, and a disconnected one leaves an empty npad.
                 *controller = type_now;
-                npad.words = match type_now {
-                    Some(controller) => Npad::new(controller, docked).words,
-                    None => Npad::empty().words,
+                let new = match type_now {
+                    Some(controller) => Npad::new(controller, docked),
+                    None => Npad::empty(),
                 };
+                npad.words = new.words;
+                npad.orientations = new.orientations;
             } else if type_now.is_none() {
                 continue;
             }
-            if let Some((controller, state)) = now {
-                npad.update(state, controller.values(docked));
+            if let Some((controller, state, motion)) = now {
+                npad.update(state, motion, controller.values(docked));
             }
             let offset = NPAD_OFFSET + (entry * NPAD_ENTRY_SIZE) as u64;
             for words in npad.steps() {
@@ -403,12 +481,131 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
     })
 }
 
+/// A LIFO of an npad entry: its offset and the size of its entries.
+#[derive(Clone, Copy, Debug)]
+struct Lifo {
+    offset: usize,
+    entry_size: usize,
+}
+
+impl Lifo {
+    /// The LIFO of the style with index `lifo` (HidNpadCommonLifo).
+    fn common(lifo: usize) -> Lifo {
+        Lifo {
+            offset: LIFOS + LIFO_SIZE * lifo,
+            entry_size: LIFO_ENTRY_SIZE,
+        }
+    }
+
+    /// The six-axis LIFO with index `lifo` (HidNpadSixAxisSensorLifo).
+    fn six_axis(lifo: usize) -> Lifo {
+        Lifo {
+            offset: SIX_AXIS_LIFOS + SIX_AXIS_LIFO_SIZE * lifo,
+            entry_size: SIX_AXIS_ENTRY_SIZE,
+        }
+    }
+
+    /// All LIFOs of an npad entry.
+    fn all() -> impl Iterator<Item = Lifo> + Clone {
+        let common = (0..LIFO_COUNT).map(Lifo::common);
+        common.chain((0..SIX_AXIS_LIFO_COUNT).map(Lifo::six_axis))
+    }
+
+    /// The offset of the entry with index `index`.
+    fn entry(self, index: u64) -> usize {
+        self.offset + LIFO_STORAGE + self.entry_size * index as usize
+    }
+}
+
+/// The orientation of a sensor, which the update integrates from its
+/// angular velocity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Orientation {
+    /// The rotation from the axes of the controller to its start, as a
+    /// unit quaternion: w, x, y, z.
+    rotation: [f32; 4],
+    /// The angle about each axis in rotations (HidSixAxisSensorState
+    /// angle): the sum of the angular velocity over time, as Ryujinx
+    /// MotionInput and yuzu MotionInput (UpdateRotation) give it.
+    angle: [f32; 3],
+}
+
+impl Default for Orientation {
+    fn default() -> Orientation {
+        Orientation {
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            angle: [0.0; 3],
+        }
+    }
+}
+
+impl Orientation {
+    /// Turns the sensor with `angular_velocity` (rotations per second) for
+    /// `seconds`: the rotation about its axis in the axes of the
+    /// controller, which is exact for a constant angular velocity.
+    fn turn(&mut self, angular_velocity: [f32; 3], seconds: f32) {
+        for (angle, velocity) in self.angle.iter_mut().zip(angular_velocity) {
+            *angle += velocity * seconds;
+        }
+        let [x, y, z] = angular_velocity.map(|velocity| velocity * std::f32::consts::TAU);
+        let speed = (x * x + y * y + z * z).sqrt();
+        if speed == 0.0 {
+            return;
+        }
+        let half = speed * seconds / 2.0;
+        let (sin, cos) = half.sin_cos();
+        let step = [cos, x / speed * sin, y / speed * sin, z / speed * sin];
+        let [w, x, y, z] = multiply(self.rotation, step);
+        let norm = (w * w + x * x + y * y + z * z).sqrt();
+        self.rotation = [w / norm, x / norm, y / norm, z / norm];
+    }
+
+    /// The direction (HidSixAxisSensorState direction): row i is axis i of
+    /// the controller in the axes of its start, as Ryujinx writes the rows
+    /// of Matrix4x4.CreateFromQuaternion (NpadController.cs,
+    /// GetHLEMotionState).
+    fn direction(&self) -> [[f32; 3]; 3] {
+        let [w, x, y, z] = self.rotation;
+        [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y + w * z),
+                2.0 * (x * z - w * y),
+            ],
+            [
+                2.0 * (x * y - w * z),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z + w * x),
+            ],
+            [
+                2.0 * (x * z + w * y),
+                2.0 * (y * z - w * x),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ]
+    }
+}
+
+/// The Hamilton product of the quaternions `a` and `b` (w, x, y, z).
+fn multiply(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [aw, ax, ay, az] = a;
+    let [bw, bx, by, bz] = b;
+    [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ]
+}
+
 /// The image of an npad entry, as 64-bit words.
 struct Npad {
     words: Vec<u64>,
     /// The words in the shared memory: the image of the last update that
     /// the task wrote.
     published: Vec<u64>,
+    /// The orientation of each sensor.
+    orientations: [Orientation; SENSORS],
 }
 
 impl Npad {
@@ -417,6 +614,7 @@ impl Npad {
         Npad {
             words: vec![0; NPAD_ENTRY_SIZE / 8],
             published: vec![0; NPAD_ENTRY_SIZE / 8],
+            orientations: [Orientation::default(); SENSORS],
         }
     }
 
@@ -439,8 +637,8 @@ impl Npad {
             npad.put32(BATTERY_LEVEL + 4 * i, BATTERY_FULL);
         }
         npad.put8(APPLET_FOOTER_UI_TYPE, values.footer);
-        for lifo in 0..LIFO_COUNT {
-            npad.put64(LIFOS + LIFO_SIZE * lifo + LIFO_BUFFER_COUNT, ENTRIES);
+        for lifo in Lifo::all() {
+            npad.put64(lifo.offset + LIFO_BUFFER_COUNT, ENTRIES);
         }
         npad
     }
@@ -472,6 +670,12 @@ impl Npad {
         self.put_bytes(offset, &[value]);
     }
 
+    fn put_floats(&mut self, offset: usize, values: &[f32]) {
+        for (i, value) in values.iter().enumerate() {
+            self.put_bytes(offset + 4 * i, &value.to_le_bytes());
+        }
+    }
+
     /// The images to write, in order, to change the shared memory from the
     /// published image to the new one. `update_shared_memory` writes the
     /// words of each image from the highest address to the lowest, so the
@@ -484,14 +688,15 @@ impl Npad {
     /// 3. the count of each LIFO, after its index (RingLifo.Write).
     fn steps(&self) -> [Vec<u64>; 3] {
         let mut step = self.published.clone();
-        let lifos = (0..LIFO_COUNT).map(|lifo| LIFOS + LIFO_SIZE * lifo);
-        for lifo in lifos.clone() {
-            let tail = self.get64(lifo + LIFO_TAIL) as usize;
-            let sampling = (lifo + LIFO_STORAGE + LIFO_ENTRY_SIZE * tail) / 8;
+        for lifo in Lifo::all() {
+            let tail = self.get64(lifo.offset + LIFO_TAIL);
+            let sampling = lifo.entry(tail) / 8;
             step[sampling] = self.words[sampling];
         }
         let first = step.clone();
-        let counts: Vec<usize> = lifos.map(|lifo| (lifo + LIFO_ENTRY_COUNT) / 8).collect();
+        let counts: Vec<usize> = Lifo::all()
+            .map(|lifo| (lifo.offset + LIFO_ENTRY_COUNT) / 8)
+            .collect();
         for (i, word) in self.words.iter().enumerate() {
             if !counts.contains(&i) {
                 step[i] = *word;
@@ -502,40 +707,72 @@ impl Npad {
 
     /// Writes a new entry to each LIFO, as Ryujinx does at each update:
     /// `state` with the attributes of the controller to the LIFO of its
-    /// style and to the SystemExt LIFO, and an empty state to the others.
-    fn update(&mut self, state: PadState, values: TypeValues) {
+    /// style and to the SystemExt LIFO, and an empty state to the others;
+    /// the `motion` of each sensor to its six-axis LIFO, and an empty state
+    /// to the others (NpadDevices.cs, UpdateSixAxis). Each sensor turns for
+    /// one update period first.
+    fn update(&mut self, state: PadState, motion: [Motion; SENSORS], values: TypeValues) {
         for lifo in 0..LIFO_COUNT {
             let used = lifo == values.lifo || lifo == SYSTEM_EXT_LIFO;
             let state = if used { state } else { PadState::default() };
             let attributes = if used { values.attributes } else { 0 };
-            self.write_entry(LIFOS + LIFO_SIZE * lifo, state, attributes);
+            self.push(Lifo::common(lifo), |npad, at, sampling| {
+                // HidNpadCommonState: the sampling number, the buttons, the
+                // left and the right stick, and the attributes.
+                npad.put64(at, sampling);
+                npad.put64(at + 0x8, state.buttons);
+                let stick = |(x, y): (i32, i32)| u64::from(x as u32) | u64::from(y as u32) << 32;
+                npad.put64(at + 0x10, stick(state.stick_l));
+                npad.put64(at + 0x18, stick(state.stick_r));
+                npad.put64(at + 0x20, u64::from(attributes));
+            });
+        }
+        let period = UPDATE_PERIOD.as_secs_f32();
+        for (orientation, motion) in self.orientations.iter_mut().zip(motion) {
+            orientation.turn(motion.angular_velocity, period);
+        }
+        for lifo in 0..SIX_AXIS_LIFO_COUNT {
+            let sensor = values.six_axis.iter().position(|&used| used == Some(lifo));
+            let sensor = sensor.map(|sensor| (motion[sensor], self.orientations[sensor]));
+            self.push(Lifo::six_axis(lifo), |npad, at, sampling| {
+                npad.put64(at + SIX_AXIS_SAMPLING, sampling);
+                let Some((motion, orientation)) = sensor else {
+                    return;
+                };
+                // yuzu writes its update period as the delta time
+                // (six_axis.cpp, OnUpdate).
+                npad.put64(at + SIX_AXIS_DELTA_TIME, UPDATE_PERIOD.as_nanos() as u64);
+                npad.put_floats(at + SIX_AXIS_ACCELERATION, &motion.acceleration);
+                npad.put_floats(at + SIX_AXIS_ANGULAR_VELOCITY, &motion.angular_velocity);
+                npad.put_floats(at + SIX_AXIS_ANGLE, &orientation.angle);
+                npad.put_floats(
+                    at + SIX_AXIS_DIRECTION,
+                    orientation.direction().as_flattened(),
+                );
+                npad.put32(at + SIX_AXIS_ATTRIBUTES, SIX_AXIS_IS_CONNECTED);
+            });
         }
     }
 
-    /// Writes an entry to the LIFO at `lifo`, as Ryujinx RingLifo.Write
-    /// does: at the index after the newest entry, with the sampling number
-    /// of the newest entry plus one; then the index of the new entry, and
-    /// the count plus one if the count is below 16.
-    fn write_entry(&mut self, lifo: usize, state: PadState, attributes: u32) {
-        let tail = self.get64(lifo + LIFO_TAIL);
-        let newest = lifo + LIFO_STORAGE + LIFO_ENTRY_SIZE * tail as usize;
-        let sampling = self.get64(newest) + 1;
+    /// Writes an entry to `lifo`, as Ryujinx RingLifo.Write does: at the
+    /// index after the newest entry, an empty entry with the sampling
+    /// number of the newest entry plus one, then `state` writes the state
+    /// at the offset that it gets, with that sampling number; then the
+    /// index of the new entry, and the count plus one if the count is
+    /// below 16.
+    fn push(&mut self, lifo: Lifo, state: impl FnOnce(&mut Npad, usize, u64)) {
+        let tail = self.get64(lifo.offset + LIFO_TAIL);
+        let sampling = self.get64(lifo.entry(tail)) + 1;
         let index = (tail + 1) % ENTRIES;
-        let entry = lifo + LIFO_STORAGE + LIFO_ENTRY_SIZE * index as usize;
-        // HidNpadCommonStateAtomicStorage: the sampling number, then
-        // HidNpadCommonState: the sampling number, the buttons, the left
-        // and the right stick, and the attributes.
+        let entry = lifo.entry(index);
+        self.words[entry / 8..(entry + lifo.entry_size) / 8].fill(0);
+        // The atomic storage: the sampling number, then the state.
         self.put64(entry, sampling);
-        self.put64(entry + 8, sampling);
-        self.put64(entry + 0x10, state.buttons);
-        let stick = |(x, y): (i32, i32)| u64::from(x as u32) | u64::from(y as u32) << 32;
-        self.put64(entry + 0x18, stick(state.stick_l));
-        self.put64(entry + 0x20, stick(state.stick_r));
-        self.put64(entry + 0x28, u64::from(attributes));
-        self.put64(lifo + LIFO_TAIL, index);
-        let count = self.get64(lifo + LIFO_ENTRY_COUNT);
+        state(self, entry + 8, sampling);
+        self.put64(lifo.offset + LIFO_TAIL, index);
+        let count = self.get64(lifo.offset + LIFO_ENTRY_COUNT);
         if count < ENTRIES - 1 {
-            self.put64(lifo + LIFO_ENTRY_COUNT, count + 1);
+            self.put64(lifo.offset + LIFO_ENTRY_COUNT, count + 1);
         }
     }
 }
@@ -591,6 +828,22 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// StartSixAxisSensor and StopSixAxisSensor: take a six-axis sensor
+    /// handle and the applet resource user ID (libnx hid.c,
+    /// hidStartSixAxisSensor). The update writes the sensors of each
+    /// controller at all times, so they only check the handle, as Ryujinx
+    /// gives success without an effect (IHidServer.cs, StartSixAxisSensor
+    /// and StopSixAxisSensor).
+    fn start_six_axis(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        six_axis_handle("StartSixAxisSensor", request)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    fn stop_six_axis(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        six_axis_handle("StopSixAxisSensor", request)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// ActivateNpadWithRevision: takes the revision and the applet resource
     /// user ID, and activates the npads.
     fn activate_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -607,6 +860,16 @@ impl Service for Hid {
             id: 0,
             name: "CreateAppletResource",
             handler: Hid::create_applet_resource,
+        },
+        Command {
+            id: 66,
+            name: "StartSixAxisSensor",
+            handler: Hid::start_six_axis,
+        },
+        Command {
+            id: 67,
+            name: "StopSixAxisSensor",
+            handler: Hid::stop_six_axis,
         },
         Command {
             id: 100,
@@ -637,6 +900,22 @@ fn input_u32(command: &str, request: &Request) -> Result<u32, Error> {
                 request.data.len()
             ))
         })
+}
+
+/// The six-axis sensor handle at the start of the input of `command`, if
+/// libnx hidGetSixAxisSensorHandles can make it: a u8 style index from 3
+/// (FullKey) to 7 (JoyRight), a u8 npad ID of players 1 to 8 or Handheld,
+/// and a u8 device index up to 2.
+fn six_axis_handle(command: &str, request: &Request) -> Result<u32, Error> {
+    let handle = input_u32(command, request)?;
+    let [style, npad, device, _] = handle.to_le_bytes();
+    let npad_known = usize::from(npad) < PLAYERS || u32::from(npad) == NPAD_ID_HANDHELD;
+    if !(3..=7).contains(&style) || !npad_known || device > 2 {
+        return Err(Error::Unsupported(format!(
+            "hid {command} with the six-axis sensor handle {handle:#x}"
+        )));
+    }
+    Ok(handle)
 }
 
 /// The IAppletResource of hid.
@@ -713,7 +992,7 @@ mod tests {
             stick_r: (0, -1),
         };
         for _ in 0..20 {
-            npad.update(state, pro.values(true));
+            npad.update(state, REST, pro.values(true));
         }
         let full_key = 0x28;
         assert_eq!(npad.get64(full_key + 0x10), 20 % 17);
@@ -742,19 +1021,111 @@ mod tests {
         );
     }
 
+    /// The motion of a controller at rest.
+    const REST: [Motion; SENSORS] = [Motion {
+        acceleration: [0.0, 0.0, -1.0],
+        angular_velocity: [0.0; 3],
+    }; SENSORS];
+
+    fn floats_at(npad: &Npad, offset: usize, count: usize) -> Vec<f32> {
+        (0..count)
+            .map(|i| f32::from_bits(u32_at(npad, offset + 4 * i)))
+            .collect()
+    }
+
+    /// Each update writes the motion of each sensor to its six-axis LIFO:
+    /// a Joy-Con pair has the left and the right one, and the other
+    /// six-axis LIFOs get empty states.
+    #[test]
+    fn updates_write_the_six_axis_lifos() {
+        let pair = ControllerType::JoyConPair;
+        let mut npad = Npad::new(pair, true);
+        let left = Motion {
+            acceleration: [0.5, 0.0, -1.0],
+            angular_velocity: [0.25, 0.0, 0.0],
+        };
+        let right = Motion {
+            acceleration: [0.0, 1.0, 0.0],
+            angular_velocity: [0.0, 0.0, -0.5],
+        };
+        npad.update(PadState::default(), [left, right], pair.values(true));
+        npad.update(PadState::default(), [left, right], pair.values(true));
+        let entry = |lifo: usize| 0x1758 + 0x708 * lifo + 0x20 + 0x68 * 2;
+        for (lifo, motion) in [(2, left), (3, right)] {
+            let at = entry(lifo);
+            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            // The delta time in nanoseconds and the sampling number.
+            assert_eq!(npad.get64(at + 8), 4_000_000);
+            assert_eq!(npad.get64(at + 0x10), 2);
+            assert_eq!(floats_at(&npad, at + 0x18, 3), motion.acceleration);
+            assert_eq!(floats_at(&npad, at + 0x24, 3), motion.angular_velocity);
+            let angle = motion.angular_velocity.map(|velocity| velocity * 0.008);
+            assert_eq!(floats_at(&npad, at + 0x30, 3), angle);
+            assert_eq!(u32_at(&npad, at + 0x60), 1);
+        }
+        for lifo in [0, 1, 4, 5] {
+            let at = entry(lifo);
+            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            assert_eq!(npad.get64(at + 0x10), 2);
+            let state = &npad.words[at / 8 + 1..(at + 0x68) / 8];
+            assert_eq!(state.iter().filter(|&&word| word != 0).count(), 1);
+        }
+        // A right Joy-Con has its one sensor in the JoyRight LIFO.
+        let right_joy_con = ControllerType::JoyConRight.values(true);
+        assert_eq!(right_joy_con.six_axis, [Some(5), None]);
+    }
+
+    fn assert_near(actual: [[f32; 3]; 3], expected: [[f32; 3]; 3]) {
+        let near = actual
+            .as_flattened()
+            .iter()
+            .zip(expected.as_flattened())
+            .all(|(a, e)| (a - e).abs() < 1e-4);
+        assert!(near, "{actual:?} is not {expected:?}");
+    }
+
+    /// A quarter rotation about z turns the x axis of the controller to y,
+    /// and its y axis to -x; one about x turns y to z, and z to -y. The
+    /// angle is the sum of the angular velocity over time.
+    #[test]
+    fn the_orientation_follows_the_angular_velocity() {
+        let mut orientation = Orientation::default();
+        assert_near(
+            orientation.direction(),
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+        // One second of 4 ms updates at a quarter rotation per second.
+        for _ in 0..250 {
+            orientation.turn([0.0, 0.0, 0.25], 0.004);
+        }
+        assert!((orientation.angle[2] - 0.25).abs() < 1e-4);
+        assert_near(
+            orientation.direction(),
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+        let mut orientation = Orientation::default();
+        for _ in 0..250 {
+            orientation.turn([0.25, 0.0, 0.0], 0.004);
+        }
+        assert_near(
+            orientation.direction(),
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+        );
+    }
+
     /// The first step writes only the sampling numbers of the new entries,
     /// the second everything but the counts, the third the counts.
     #[test]
     fn steps_write_sampling_numbers_then_states_then_counts() {
         let values = ControllerType::ProController.values(true);
         let mut npad = Npad::new(ControllerType::ProController, true);
-        npad.update(PadState::default(), values);
+        npad.update(PadState::default(), REST, values);
         npad.published = npad.words.clone();
         let state = PadState {
             buttons: 1,
             ..PadState::default()
         };
-        npad.update(state, values);
+        npad.update(state, REST, values);
         let [first, second, third] = npad.steps();
         let changed = |a: &[u64], b: &[u64]| -> Vec<usize> {
             (0..a.len())
@@ -762,11 +1133,18 @@ mod tests {
                 .map(|i| 8 * i)
                 .collect()
         };
-        // The second update writes entry 2 of each LIFO.
-        let lifos: Vec<usize> = (0..7).map(|lifo| 0x28 + 0x350 * lifo).collect();
-        let samplings: Vec<usize> = lifos.iter().map(|lifo| lifo + 0x20 + 0x30 * 2).collect();
+        // The second update writes entry 2 of each LIFO: the 7 LIFOs of
+        // the styles, then the 6 six-axis LIFOs.
+        let lifos: Vec<(usize, usize)> = (0..7)
+            .map(|lifo| (0x28 + 0x350 * lifo, 0x30))
+            .chain((0..6).map(|lifo| (0x1758 + 0x708 * lifo, 0x68)))
+            .collect();
+        let samplings: Vec<usize> = lifos
+            .iter()
+            .map(|(lifo, size)| lifo + 0x20 + size * 2)
+            .collect();
         assert_eq!(changed(&npad.published, &first), samplings);
-        let counts: Vec<usize> = lifos.iter().map(|lifo| lifo + 0x18).collect();
+        let counts: Vec<usize> = lifos.iter().map(|(lifo, _)| lifo + 0x18).collect();
         assert_eq!(changed(&second, &third), counts);
         assert_eq!(third, npad.words);
     }
@@ -901,7 +1279,7 @@ mod tests {
         assert_eq!(npads.iter().filter(|npad| npad.is_some()).count(), 1);
         assert_eq!(
             npads[HANDHELD_ENTRY],
-            Some((ControllerType::Handheld, PadState::default()))
+            Some((ControllerType::Handheld, PadState::default(), REST))
         );
     }
 

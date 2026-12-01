@@ -463,6 +463,64 @@ mod needs_devkitpro {
             );
         }
 
+        /// motion reads the six-axis sensors of three players through the
+        /// handles of libnx hidGetSixAxisSensorHandles, after
+        /// StartSixAxisSensor (66), and stops them with StopSixAxisSensor
+        /// (67). Each sensor has its motion in the LIFO of its style: the
+        /// Pro Controller of player 1 in FullKey, the left and the right
+        /// Joy-Con of player 2's pair in JoyDual, and the right Joy-Con of
+        /// player 3 in JoyRight; the delta time is the update period. Player
+        /// 1 does not turn, so its angle is zero and its direction is the
+        /// identity.
+        #[test]
+        fn motion_reaches_the_six_axis_sensors() {
+            use smac::hid::{ControllerType, Motion};
+            let run = run_nro_with_setup(&homebrew::nro("motion"), |kernel| {
+                let input = kernel.hid_input();
+                input.connect(1, Some(ControllerType::JoyConPair)).unwrap();
+                input.connect(2, Some(ControllerType::JoyConRight)).unwrap();
+                let motion = |acceleration, angular_velocity| Motion {
+                    acceleration,
+                    angular_velocity,
+                };
+                input.set_motion(0, 0, motion([0.5, 0.0, -1.0], [0.0; 3]));
+                input.set_motion(1, 0, motion([0.0, 0.0, -1.0], [0.25, 0.0, 0.0]));
+                input.set_motion(1, 1, motion([0.0, 1.0, 0.0], [0.0, 0.0, -0.5]));
+                input.set_motion(2, 0, motion([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]));
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let state = |name: &str, motion: &str| {
+                format!("{name}: 1 state, {motion}, delta 4000000 ns, attributes 0x1")
+            };
+            assert_eq!(
+                run.debug_output,
+                [
+                    state(
+                        "player 1",
+                        "acceleration 0.50 0.00 -1.00, angular velocity 0.00 0.00 0.00"
+                    ),
+                    "player 1: angle 0.00 0.00 0.00, direction 1.00 0.00 0.00 / 0.00 1.00 0.00 \
+                     / 0.00 0.00 1.00"
+                        .into(),
+                    state(
+                        "player 2 left",
+                        "acceleration 0.00 0.00 -1.00, angular velocity 0.25 0.00 0.00"
+                    ),
+                    state(
+                        "player 2 right",
+                        "acceleration 0.00 1.00 0.00, angular velocity 0.00 0.00 -0.50"
+                    ),
+                    state(
+                        "player 3",
+                        "acceleration 0.00 0.00 1.00, angular velocity 1.00 0.00 0.00"
+                    ),
+                    "stopped".into(),
+                ]
+            );
+        }
+
         /// The milestone 12 test: a fake host gamepad drives player 1 with a
         /// mapping that swaps A and B of the default gamepad mapping. Its
         /// east button, A by default, reaches the
