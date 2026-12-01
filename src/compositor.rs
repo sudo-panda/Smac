@@ -293,8 +293,19 @@ pub fn task(display: &Display, nvmap: &Nvmap, screen: &Screen) -> Task {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A frame of one black pixel with the number `number`.
+    pub fn frame(number: u64) -> Frame {
+        Frame {
+            number,
+            width: 1,
+            height: 1,
+            layout: Layout::Pitch { pitch: 4 },
+            bytes: vec![0; 4],
+        }
+    }
 
     /// Converts linear rows of `pitch` bytes to the block-linear layout, as
     /// libnx does (display/framebuffer.c, _convertToBlocklinear and

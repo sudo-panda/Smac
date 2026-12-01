@@ -10,17 +10,21 @@ publish = false
 [workspace.dependencies]
 cc = "1.12.0"
 objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false }
+objc2-quartz-core = { version = "0.3.2", default-features = false }
 sha2 = "0.11.3"
+winit = { version = "=0.31.0-beta.4", default-features = false }
 
 [dependencies]
 sha2 = { workspace = true }
 
-# Metal, through the objc2 bindings.
+# The window: winit, and Metal through the objc2 bindings.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSError", "NSString"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSResponder", "NSView", "objc2-quartz-core"] }
+objc2-foundation = { workspace = true, features = ["std", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, features = [
     "std",
     "MTLAllocation",
@@ -28,6 +32,7 @@ objc2-metal = { workspace = true, features = [
     "MTLCommandEncoder",
     "MTLCommandQueue",
     "MTLDevice",
+    "MTLDrawable",
     "MTLLibrary",
     "MTLPixelFormat",
     "MTLRenderCommandEncoder",
@@ -37,6 +42,8 @@ objc2-metal = { workspace = true, features = [
     "MTLTexture",
     "MTLTypes",
 ] }
+objc2-quartz-core = { workspace = true, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
+winit = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }

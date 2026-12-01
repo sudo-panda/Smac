@@ -9,21 +9,28 @@
 //! ```
 //!
 //! `<path>` is an NRO file or a loose ExeFS folder (see `smac::program`).
-//! Each text that the program outputs with svcOutputDebugString goes to
-//! standard output. `SMAC_TRACE_SVC=1` and `SMAC_TRACE_IPC=1` write trace
-//! lines to standard error. `--seconds` stops the run after `<n>` seconds,
-//! with an error. `--headless` writes each frame that the program shows to
-//! `<folder>/frame-<number>.png`, with six digits, and prints a line with
-//! its SHA-256 hash: `frame <number>: <width>x<height> sha256 <hash>`. The
-//! hash is of the RGBA pixels, row by row. The exit status is 0 if the
-//! program ended, 1 for an error, which goes to standard error, and 2 for
-//! a bad command line.
+//! A window shows the frames of the program. Closing the window ends
+//! Smac. Each text that the program outputs with svcOutputDebugString goes
+//! to standard output. `SMAC_TRACE_SVC=1` and `SMAC_TRACE_IPC=1` write
+//! trace lines to standard error. `--seconds` stops the run after `<n>`
+//! seconds, with an error.
+//!
+//! `--headless` opens no window. It writes each frame that the program
+//! shows to `<folder>/frame-<number>.png`, with six digits, and prints a
+//! line with its SHA-256 hash: `frame <number>: <width>x<height> sha256
+//! <hash>`. The hash is of the RGBA pixels, row by row.
+//!
+//! The exit status is 0 if the program ended or the user closed the
+//! window, 1 for an error, which goes to standard error, and 2 for a bad
+//! command line.
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+
+type BoxError = Box<dyn Error + Send + Sync>;
 
 const USAGE: &str = "usage: smac [--seconds <n>] [--headless <folder>] <path>";
 
@@ -133,39 +140,97 @@ fn frame_writer(
     Ok((sender, writer))
 }
 
+/// Runs `program` until it ends, or until `limit`. `setup` can change the
+/// kernel before the run.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run(options: Options) -> Result<(), Box<dyn Error>> {
+fn emulate(
+    program: smac::program::Program,
+    limit: Option<Duration>,
+    setup: impl FnOnce(&mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>),
+) -> Result<(), BoxError> {
     use smac::hv::Vm;
     use smac::kernel::Kernel;
     use smac::process::Process;
     use smac::romfs::RomFs;
-    use smac::{cores, fsp, program};
+    use smac::{cores, fsp};
 
-    let program = program::load(&options.path)?;
     let romfs = program.romfs.as_ref().map(RomFs::from_tree).transpose()?;
     let vm = Vm::new()?;
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     fsp::register(kernel.registry_mut(), romfs);
     kernel.set_debug_sink(|text| println!("{text}"));
-    let writer = options.headless.map(frame_writer).transpose()?;
-    if let Some((sender, _)) = &writer {
-        let sender = sender.clone();
+    setup(&mut kernel);
+    let (kernel, result) = cores::run(&process, kernel, limit);
+    // The kernel has the sink of the screen.
+    drop(kernel);
+    Ok(result?)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run(options: Options) -> Result<(), BoxError> {
+    // A program that does not load opens no window.
+    let program = smac::program::load(&options.path)?;
+    match options.headless {
+        Some(folder) => run_headless(program, options.limit, folder),
+        None => run_windowed(program, options.limit),
+    }
+}
+
+/// Runs the program, and writes its frames to PNG files in `folder`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_headless(
+    program: smac::program::Program,
+    limit: Option<Duration>,
+    folder: PathBuf,
+) -> Result<(), BoxError> {
+    let (sender, writer) = frame_writer(folder)?;
+    let result = emulate(program, limit, |kernel| {
         // The writer ends only after the run.
         kernel.screen().set_sink(move |frame| {
             let _ = sender.send(frame);
         });
-    }
-    let (kernel, result) = cores::run(&process, kernel, options.limit);
-    // The kernel has the sink of the screen.
-    drop(kernel);
-    let written = writer.map(|(sender, writer)| {
-        drop(sender);
-        writer.join().expect("the frame writer does not panic")
     });
+    let written = writer.join().expect("the frame writer does not panic");
     result?;
-    written.transpose()?;
-    Ok(())
+    Ok(written?)
+}
+
+/// Runs the program on other threads, and shows its frames in a window on
+/// this thread, the main thread. Closing the window ends Smac.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Result<(), BoxError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smac::window::{self, Closed, Mailbox, Program};
+    use winit::event_loop::EventLoop;
+
+    let event_loop = EventLoop::new()?;
+    let proxy = event_loop.create_proxy();
+    let mailbox = Mailbox::default();
+    let ended = Arc::new(AtomicBool::new(false));
+    let side = Program {
+        mailbox: mailbox.clone(),
+        ended: Arc::clone(&ended),
+    };
+    let emulator = std::thread::spawn(move || {
+        let waker = proxy.clone();
+        let result = emulate(program, limit, |kernel| {
+            kernel.screen().set_sink(move |frame| {
+                mailbox.put(frame);
+                proxy.wake_up();
+            });
+        });
+        ended.store(true, Ordering::Release);
+        waker.wake_up();
+        result
+    });
+    match window::run(event_loop, side)? {
+        // The threads of the program end with the process.
+        Closed::ByUser => Ok(()),
+        Closed::Ended => emulator.join().expect("the run does not panic"),
+    }
 }
 
 #[cfg(test)]

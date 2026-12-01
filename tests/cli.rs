@@ -68,15 +68,17 @@ mod needs_vm {
     use super::*;
 
     /// The binary needs the hypervisor entitlement, so the test signs it
-    /// with the Cargo runner script.
+    /// with the Cargo runner script. In headless mode, it opens no window.
     #[test]
     fn smac_runs_an_nro_and_prints_its_debug_output() {
-        let nro = folder("nro").join("hello.nro");
+        let folder = folder("nro");
+        let nro = folder.join("hello.nro");
         std::fs::write(&nro, common::nro(hello())).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-and-run.sh");
         let output = Command::new(script)
             .arg(env!("CARGO_BIN_EXE_smac"))
-            .args(["--seconds", "10"])
+            .args(["--seconds", "10", "--headless"])
+            .arg(folder.join("frames"))
             .arg(&nro)
             .output()
             .unwrap();
