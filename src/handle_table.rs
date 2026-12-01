@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use crate::loader::MAIN_THREAD_HANDLE;
 use crate::scheduler::ThreadId;
 use crate::sessions::SessionId;
+use crate::shared_memory::SharedMemory;
 
 /// A kernel object.
 pub enum Object {
@@ -23,6 +24,7 @@ pub enum Object {
     Thread(ThreadId),
     /// A client handle of a session (`crate::sessions`).
     Session(SessionId),
+    SharedMemory(SharedMemory),
 }
 
 /// The number of objects that a handle table holds: the size that Ryujinx
@@ -64,6 +66,14 @@ impl HandleTable {
     pub fn thread(&self, handle: u32) -> Option<ThreadId> {
         match self.objects.get(&handle) {
             Some(&Object::Thread(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The shared memory of `handle`, if `handle` names shared memory.
+    pub fn shared_memory(&self, handle: u32) -> Option<SharedMemory> {
+        match self.objects.get(&handle) {
+            Some(&Object::SharedMemory(shared)) => Some(shared),
             _ => None,
         }
     }

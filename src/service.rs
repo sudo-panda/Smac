@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
+use crate::memory_map::Permission;
 
 /// A command of a service of type `S`.
 pub struct Command<S> {
@@ -95,6 +96,20 @@ pub trait Context {
     /// Copies `bytes` to the guest virtual address `address` of the
     /// client, for example into a receive buffer of the request.
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Gives a new handle of the client to the shared memory `name` of the
+    /// services, which the client maps with `permission`
+    /// (svcMapSharedMemory). The first call creates the memory: `size`
+    /// bytes, a multiple of the 4 KiB page size, with the bytes of
+    /// `contents` at the start and zeros after them. The service puts the
+    /// handle in the copy handles of its reply.
+    fn shared_memory(
+        &mut self,
+        name: &'static str,
+        size: u64,
+        permission: Permission,
+        contents: &dyn Fn() -> Vec<u8>,
+    ) -> Result<u32, Error>;
 }
 
 /// The services that sessions can open, by name.
@@ -167,6 +182,16 @@ mod tests {
 
         fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
             Ok(())
+        }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("the services of the tests have no shared memory")
         }
     }
 

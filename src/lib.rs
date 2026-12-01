@@ -60,6 +60,9 @@ pub mod handle_table;
 pub mod sessions;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod shared_memory;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
 
 pub mod version;

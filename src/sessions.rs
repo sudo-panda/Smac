@@ -23,7 +23,9 @@ use crate::ipc::{
     TYPE_CONTROL_WITH_CONTEXT, parse_request, reply_message,
 };
 use crate::kernel::UserMemory;
+use crate::memory_map::Permission;
 use crate::service::{Context, Registry, Session};
+use crate::shared_memory::SharedMemories;
 
 /// The ID of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -290,6 +292,7 @@ impl Sessions {
             memory,
             handles,
             registry,
+            shared_memories,
         } = server;
         let mut service = self
             .objects
@@ -311,6 +314,7 @@ impl Sessions {
                 memory,
                 handles: &mut *handles,
                 registry,
+                shared_memories,
                 objects: Vec::new(),
             };
             service
@@ -454,11 +458,13 @@ fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
 }
 
 /// The parts of the kernel that a request to a session uses: the memory and
-/// the handle table of the client, and the services that sessions open.
+/// the handle table of the client, the services that sessions open, and
+/// the shared memory of the services.
 pub struct Server<'a> {
     pub memory: &'a dyn UserMemory,
     pub handles: &'a mut HandleTable,
     pub registry: &'a Registry,
+    pub shared_memories: &'a mut SharedMemories,
 }
 
 /// The kernel as services see it.
@@ -467,6 +473,7 @@ struct ServiceContext<'a> {
     memory: &'a dyn UserMemory,
     handles: &'a mut HandleTable,
     registry: &'a Registry,
+    shared_memories: &'a mut SharedMemories,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -488,6 +495,27 @@ impl Context for ServiceContext<'_> {
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
         self.memory.write(address, bytes)
     }
+
+    fn shared_memory(
+        &mut self,
+        name: &'static str,
+        size: u64,
+        permission: Permission,
+        contents: &dyn Fn() -> Vec<u8>,
+    ) -> Result<u32, Error> {
+        let shared =
+            self.shared_memories
+                .get_or_create(self.memory, name, size, permission, contents)?;
+        // As for a new session: Ryujinx throws for a full handle table.
+        self.handles
+            .add(Object::SharedMemory(shared))
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "a handle to the shared memory {name} with a full handle table ({} handles)",
+                    handle_table::SIZE
+                ))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -499,11 +527,13 @@ mod tests {
     use crate::memory_map::{MemoryInfo, Permission};
     use crate::scheduler::ThreadId;
     use crate::service::{Command, Service};
+    use crate::shared_memory::SharedMemoryId;
     use crate::sm::Sm;
 
     /// A service whose command 0 gives its number and the value of its
     /// counter, and adds one to the counter. Command 1 gives a new object
-    /// with the next number.
+    /// with the next number. Command 2 gives a copy handle to the shared
+    /// memory "counter", 0x4000 bytes that start with 1, 2, 3.
     #[derive(Default)]
     struct Counter {
         number: u32,
@@ -517,6 +547,19 @@ mod tests {
             data.extend_from_slice(&self.count.to_le_bytes());
             Ok(Reply {
                 data,
+                ..Reply::default()
+            })
+        }
+
+        fn shared_memory(
+            &mut self,
+            context: &mut dyn Context,
+            _: &Request,
+        ) -> Result<Reply, Error> {
+            let handle =
+                context.shared_memory("counter", 0x4000, Permission::READ, &|| vec![1, 2, 3])?;
+            Ok(Reply {
+                copy_handles: vec![handle],
                 ..Reply::default()
             })
         }
@@ -543,14 +586,22 @@ mod tests {
                 name: "Split",
                 handler: Counter::split,
             },
+            Command {
+                id: 2,
+                name: "SharedMemory",
+                handler: Counter::shared_memory,
+            },
         ];
     }
 
     /// The memory of a client: it records the writes, and it has no bytes
-    /// to read.
+    /// to read. It records the size of each shared memory object, and the
+    /// writes to them.
     #[derive(Default)]
     struct TestMemory {
         writes: RefCell<Vec<(u64, Vec<u8>)>>,
+        shared: RefCell<Vec<u64>>,
+        shared_writes: RefCell<Vec<(SharedMemoryId, u64, Vec<u8>)>>,
     }
 
     impl UserMemory for TestMemory {
@@ -593,6 +644,37 @@ mod tests {
         fn unmap_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
             unreachable!()
         }
+
+        fn create_shared_memory(&self, size: u64) -> Result<SharedMemoryId, Error> {
+            let mut shared = self.shared.borrow_mut();
+            shared.push(size);
+            Ok(SharedMemoryId(shared.len() - 1))
+        }
+
+        fn write_shared_memory(
+            &self,
+            id: SharedMemoryId,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<(), Error> {
+            let write = (id, offset, bytes.to_vec());
+            self.shared_writes.borrow_mut().push(write);
+            Ok(())
+        }
+
+        fn map_shared_memory(
+            &self,
+            _: SharedMemoryId,
+            _: u64,
+            _: u64,
+            _: Permission,
+        ) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn unmap_shared_memory(&self, _: SharedMemoryId, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a
@@ -602,6 +684,7 @@ mod tests {
         memory: TestMemory,
         handles: HandleTable,
         registry: Registry,
+        shared_memories: SharedMemories,
     }
 
     impl TestKernel {
@@ -613,6 +696,7 @@ mod tests {
                 memory: TestMemory::default(),
                 handles: HandleTable::new(ThreadId(1)),
                 registry,
+                shared_memories: SharedMemories::default(),
             }
         }
 
@@ -626,6 +710,7 @@ mod tests {
                 memory: &self.memory,
                 handles: &mut self.handles,
                 registry: &self.registry,
+                shared_memories: &mut self.shared_memories,
             };
             self.sessions.request(id, message, 0x51, server, None)
         }
@@ -723,6 +808,34 @@ mod tests {
         let reply = server.reply(new_id, &message(TYPE_REQUEST, 0, None));
         assert_eq!(reply[8..10], [1, 1]);
         assert_eq!(server.sessions.len(), 2);
+    }
+
+    /// Each request gives a new copy handle, and all handles name the one
+    /// shared memory object that the first request created and filled.
+    #[test]
+    fn a_shared_memory_is_created_once_for_all_sessions() {
+        let mut server = TestKernel::new();
+        let (first, _) = server.counter();
+        let (second, _) = server.counter();
+        let mut handles = Vec::new();
+        for id in [first, second, first] {
+            let reply = server.reply(id, &message(TYPE_REQUEST, 2, None));
+            // One copy handle in the special header at 8.
+            assert_eq!(reply[2], 1 << 1);
+            handles.push(reply[3]);
+        }
+        // After the main thread (1) and the two sessions (2, 3).
+        assert_eq!(handles, [4, 5, 6]);
+        let objects: Vec<_> = handles
+            .iter()
+            .map(|&handle| server.handles.shared_memory(handle).unwrap())
+            .collect();
+        assert!(objects.iter().all(|object| *object == objects[0]));
+        assert_eq!(objects[0].size, 0x4000);
+        assert_eq!(objects[0].permission, Permission::READ);
+        assert_eq!(*server.memory.shared.borrow(), [0x4000]);
+        let writes = server.memory.shared_writes.borrow();
+        assert_eq!(*writes, [(objects[0].id, 0, vec![1, 2, 3])]);
     }
 
     /// ConvertCurrentObjectToDomain gives the object ID 1. Requests then go

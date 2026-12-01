@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::layout::{ALIAS_REGION, HEAP_REGION, Region, STACK_REGION};
+use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, Region, STACK_REGION};
 use crate::mmu::{Access, GRANULE};
 
 /// Horizon kernel Result codes that the memory SVCs give, from the
@@ -69,6 +69,8 @@ impl MemoryState {
     pub const NORMAL: MemoryState = MemoryState(0x077e_bd05);
     pub const STACK: MemoryState = MemoryState(0x045c_3c0b);
     pub const THREAD_LOCAL: MemoryState = MemoryState(0x0440_200c);
+    /// Memory of a shared memory object (svcMapSharedMemory).
+    pub const SHARED: MemoryState = MemoryState(0x0440_2006);
     pub const INACCESSIBLE: MemoryState = MemoryState(0x0000_0010);
 
     /// The MemoryType that svcQueryMemory gives: bits [7:0].
@@ -84,6 +86,7 @@ pub struct Permission(pub u32);
 impl Permission {
     pub const NONE: Permission = Permission(0);
     pub const READ: Permission = Permission(1);
+    pub const WRITE: Permission = Permission(2);
     pub const READ_WRITE: Permission = Permission(3);
     pub const READ_EXECUTE: Permission = Permission(5);
 
@@ -172,6 +175,8 @@ impl Block {
 /// The regions of an address space that the memory SVCs check.
 #[derive(Clone, Copy, Debug)]
 pub struct Regions {
+    /// The ASLR region: the alias code region of Horizon.
+    pub aslr: Region,
     pub alias: Region,
     pub heap: Region,
     pub stack: Region,
@@ -180,10 +185,23 @@ pub struct Regions {
 impl Regions {
     /// The regions of a process (smac::layout).
     pub const PROCESS: Regions = Regions {
+        aslr: ASLR_REGION,
         alias: ALIAS_REGION,
         heap: HEAP_REGION,
         stack: STACK_REGION,
     };
+
+    /// True if shared memory can be at `address..end`: in the alias code
+    /// region, and outside the heap and alias regions (Eden
+    /// k_page_table_base.cpp, CanContain and GetRegionAddress, for
+    /// KMemoryState::Shared). The caller checked that `address < end`.
+    pub fn can_contain_shared(&self, address: u64, end: u64) -> bool {
+        let outside = |region: Region| end <= region.start || address >= region.end();
+        address >= self.aslr.start
+            && end <= self.aslr.end()
+            && outside(self.heap)
+            && outside(self.alias)
+    }
 }
 
 /// The memory map of the addresses in one address space. Addresses that
@@ -565,17 +583,83 @@ impl MemoryMap {
             block.permission = Permission::READ_WRITE;
             block.attribute &= !ATTRIBUTE_LOCKED;
         });
-        self.split_at(dst);
-        self.split_at(dst_end);
+        self.unmap(dst, dst_end);
+        Ok(())
+    }
+
+    /// svcMapSharedMemory: maps the `size` bytes at `address` as shared
+    /// memory with `permission`, or gives the Result code of the error. The
+    /// kernel checked the arguments. The range must be where shared memory
+    /// can be, and free (Eden k_page_table_base.cpp, MapPageGroup).
+    pub fn map_shared_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<(), u32> {
+        let end = address
+            .checked_add(size)
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let free = RangeCheck {
+            state_mask: u32::MAX,
+            state: MemoryState::FREE.0,
+            permission_mask: PERMISSION_ALL,
+            permission: Permission::NONE.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: 0,
+            attribute_ignored: 0,
+        };
+        if !self.regions.can_contain_shared(address, end) || !self.check_range(address, end, free) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.map(address, size, MemoryState::SHARED, permission);
+        Ok(())
+    }
+
+    /// svcUnmapSharedMemory: unmaps the `size` bytes of shared memory at
+    /// `address`, or gives the Result code of the error. As in Eden
+    /// (k_page_table_base.cpp, UnmapPageGroup), the range must be where
+    /// shared memory can be, then shared memory with no attributes, then
+    /// `same_pages` must tell that the pages there are those of the shared
+    /// memory object. Each error is InvalidCurrentMemory.
+    pub fn unmap_shared_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+        same_pages: impl FnOnce() -> bool,
+    ) -> Result<(), u32> {
+        let end = address
+            .checked_add(size)
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let shared = RangeCheck {
+            state_mask: u32::MAX,
+            state: MemoryState::SHARED.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: 0,
+            ..RangeCheck::ANY
+        };
+        if !self.regions.can_contain_shared(address, end)
+            || !self.check_range(address, end, shared)
+            || !same_pages()
+        {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.unmap(address, end);
+        Ok(())
+    }
+
+    /// Makes `address..end` free.
+    fn unmap(&mut self, address: u64, end: u64) {
+        self.split_at(address);
+        self.split_at(end);
         let starts: Vec<u64> = self
             .blocks
-            .range(dst..dst_end)
+            .range(address..end)
             .map(|(start, _)| *start)
             .collect();
         for start in starts {
             self.blocks.remove(&start);
         }
-        Ok(())
     }
 
     /// The argument checks of svcMapMemory and svcUnmapMemory, in the order
@@ -596,7 +680,9 @@ impl MemoryMap {
         if !self.contains(src, src_end) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
-        let Regions { alias, heap, stack } = self.regions;
+        let Regions {
+            alias, heap, stack, ..
+        } = self.regions;
         let overlaps = |region: Region| dst < region.end() && region.start < dst_end;
         if dst < stack.start || dst_end > stack.end() || overlaps(heap) || overlaps(alias) {
             return Err(RESULT_INVALID_MEMORY_REGION);
@@ -771,7 +857,12 @@ mod tests {
     };
 
     /// The stack region holds the stack mappings of `map()`.
+    /// The ASLR region ends 16 MiB before the address space.
     const REGIONS: Regions = Regions {
+        aslr: Region {
+            start: 0x1000_0000,
+            size: 0xf00_0000,
+        },
         alias: Region {
             start: 0x1c00_0000,
             size: 0x100_0000,
@@ -1173,6 +1264,90 @@ mod tests {
         let heap = REGIONS.heap.start;
         map.map(heap, 0x4000, MemoryState::NORMAL, Permission::READ_WRITE);
         map
+    }
+
+    /// Shared memory can be in the ASLR region outside the heap and alias
+    /// regions, where the pages are free. Unmapped, the pages are free
+    /// again.
+    #[test]
+    fn shared_memory_maps_into_free_pages_where_it_can_be() {
+        let mut map = map();
+        let address = 0x1100_0000;
+        map.map_shared_memory(address, 0x3000, Permission::READ)
+            .unwrap();
+        let info = map.query(address + 0x1000);
+        assert_eq!((info.address, info.size), (address, 0x3000));
+        assert_eq!(info.state, MemoryState::SHARED);
+        assert_eq!(info.state.memory_type(), 6);
+        assert_eq!(info.permission, Permission::READ);
+        // Mapped pages, the heap and alias regions, and the end of the ASLR
+        // region.
+        let error = Err(0xd401);
+        let map_at = |map: &mut MemoryMap, address: u64| {
+            map.map_shared_memory(address, 0x2000, Permission::READ)
+        };
+        assert_eq!(map_at(&mut map, address + 0x2000), error);
+        assert_eq!(map_at(&mut map, 0x1000_0000), error);
+        assert_eq!(map_at(&mut map, REGIONS.heap.start - 0x1000), error);
+        assert_eq!(map_at(&mut map, REGIONS.alias.end() - 0x1000), error);
+        assert_eq!(map_at(&mut map, REGIONS.aslr.end() - 0x1000), error);
+        map.unmap_shared_memory(address, 0x3000, /* same_pages= */ || true)
+            .unwrap();
+        assert_eq!(map.query(address).state, MemoryState::FREE);
+    }
+
+    #[test]
+    fn shared_memory_can_be_in_the_aslr_region_outside_heap_and_alias() {
+        let regions = REGIONS;
+        let can = |address: u64, size: u64| regions.can_contain_shared(address, address + size);
+        assert!(can(regions.aslr.start, 0x1000));
+        assert!(can(regions.aslr.end() - 0x1000, 0x1000));
+        assert!(!can(regions.aslr.start - 0x1000, 0x2000));
+        assert!(!can(regions.aslr.end() - 0x1000, 0x2000));
+        assert!(!can(regions.heap.start, 0x1000));
+        assert!(!can(regions.alias.end() - 0x1000, 0x1000));
+        // The stack region is in the ASLR region.
+        assert!(can(regions.stack.start, 0x1000));
+        // The kernel code page of a process is below its ASLR region.
+        let process = Regions::PROCESS;
+        assert!(!process.can_contain_shared(
+            crate::layout::KERNEL_CODE,
+            crate::layout::KERNEL_CODE + 0x1000
+        ));
+    }
+
+    /// Each error of an unmap is InvalidCurrentMemory, in the order of
+    /// Eden: the region, the state, then the pages.
+    #[test]
+    fn unmap_shared_memory_errors() {
+        let mut map = map();
+        let address = 0x1100_0000;
+        let error = Err(0xd401);
+        // Free pages, code pages, and pages past the ASLR region: the pages
+        // are not checked.
+        let unexpected = || -> bool { panic!("the pages are checked") };
+        assert_eq!(map.unmap_shared_memory(address, 0x1000, unexpected), error);
+        assert_eq!(
+            map.unmap_shared_memory(0x1000_0000, 0x1000, unexpected),
+            error
+        );
+        let past = REGIONS.aslr.end();
+        assert_eq!(map.unmap_shared_memory(past, 0x1000, unexpected), error);
+        map.map_shared_memory(address, 0x2000, Permission::READ)
+            .unwrap();
+        // More pages than the shared memory.
+        assert_eq!(map.unmap_shared_memory(address, 0x3000, unexpected), error);
+        // Pages of other memory.
+        assert_eq!(
+            map.unmap_shared_memory(address, 0x2000, /* same_pages= */ || false),
+            error
+        );
+        // With an attribute.
+        map.change(address, address + 0x1000, |block| {
+            block.attribute = ATTRIBUTE_LOCKED;
+        });
+        assert_eq!(map.unmap_shared_memory(address, 0x2000, unexpected), error);
+        assert_eq!(map.query(address).state, MemoryState::SHARED);
     }
 
     #[test]

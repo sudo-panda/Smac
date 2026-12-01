@@ -22,11 +22,17 @@ use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
-use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE, RESULT_OUT_OF_MEMORY};
+use crate::memory_map::{
+    MemoryInfo, Permission, RESULT_INVALID_ADDRESS, RESULT_INVALID_CURRENT_MEMORY,
+    RESULT_INVALID_MEMORY_REGION, RESULT_INVALID_NEW_MEMORY_PERMISSION, RESULT_INVALID_SIZE,
+    RESULT_OUT_OF_MEMORY, Regions,
+};
+use crate::mmu;
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Registry, Service};
 use crate::sessions::{Outcome, Server, Sessions};
+use crate::shared_memory::{SharedMemories, SharedMemoryId};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
@@ -64,6 +70,13 @@ pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
 /// returns a Result code.
 pub const SVC_MAP_MEMORY: u16 = 0x04;
 pub const SVC_UNMAP_MEMORY: u16 = 0x05;
+
+/// svcMapSharedMemory (`svc 0x13` in libnx svc.s): W0 is the handle of
+/// the shared memory, X1 the address, X2 the size and W3 the permission.
+/// svcUnmapSharedMemory (`svc 0x14`) takes the first three. W0 returns a
+/// Result code.
+pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
+pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
@@ -240,6 +253,33 @@ pub trait UserMemory {
 
     /// svcUnmapMemory of `size` bytes mapped from `src` to `dst`.
     fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
+
+    /// Creates the memory of a shared memory object: `size` bytes, a
+    /// multiple of the 4 KiB page size, that are zero.
+    fn create_shared_memory(&self, size: u64) -> Result<SharedMemoryId, Error>;
+
+    /// Copies `bytes` into shared memory `id` at `offset`.
+    fn write_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error>;
+
+    /// The memory part of svcMapSharedMemory: maps all of shared memory
+    /// `id`, `size` bytes, at `va` with `permission`, and gives the Result
+    /// code. The kernel checked the arguments and the object.
+    fn map_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error>;
+
+    /// The memory part of svcUnmapSharedMemory: unmaps shared memory `id`,
+    /// `size` bytes, from `va`, and gives the Result code.
+    fn unmap_shared_memory(&self, id: SharedMemoryId, va: u64, size: u64) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -277,6 +317,33 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn unmap_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
         (**self).unmap_memory(dst, src, size)
+    }
+
+    fn create_shared_memory(&self, size: u64) -> Result<SharedMemoryId, Error> {
+        (**self).create_shared_memory(size)
+    }
+
+    fn write_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        (**self).write_shared_memory(id, offset, bytes)
+    }
+
+    fn map_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error> {
+        (**self).map_shared_memory(id, va, size, permission)
+    }
+
+    fn unmap_shared_memory(&self, id: SharedMemoryId, va: u64, size: u64) -> Result<u32, Error> {
+        (**self).unmap_shared_memory(id, va, size)
     }
 }
 
@@ -325,6 +392,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_MAP_MEMORY => "MapMemory",
         SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
+        SVC_MAP_SHARED_MEMORY => "MapSharedMemory",
+        SVC_UNMAP_SHARED_MEMORY => "UnmapSharedMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
@@ -406,6 +475,7 @@ pub struct Kernel<M> {
     handles: HandleTable,
     sessions: Sessions,
     registry: Registry,
+    shared_memories: SharedMemories,
     debug_output: VecDeque<String>,
     exited: bool,
     svc_history: VecDeque<SvcCall>,
@@ -450,6 +520,7 @@ impl<M: UserMemory> Kernel<M> {
             handles: HandleTable::new(MAIN_THREAD),
             sessions: Sessions::default(),
             registry: Registry::default(),
+            shared_memories: SharedMemories::default(),
             debug_output: VecDeque::new(),
             exited: false,
             svc_history: VecDeque::new(),
@@ -586,6 +657,61 @@ impl<M: UserMemory> Kernel<M> {
         } else {
             self.memory.unmap_memory(dst, src, size)?
         };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// svcMapSharedMemory or svcUnmapSharedMemory, with the checks of Eden
+    /// in their order (svc/svc_shared_memory.cpp; k_shared_memory.cpp, Map
+    /// and Unmap): address and size alignment, wrap, a read or read-write
+    /// permission, the handle, the region of shared memory, the size of the
+    /// object and its permission. The memory checks the pages.
+    fn map_or_unmap_shared_memory(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        map: bool,
+    ) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let address = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?;
+        let permission = Permission(vcpu.reg(Reg::x(3))? as u32);
+        let result = (|| {
+            if !address.is_multiple_of(mmu::GRANULE) {
+                return Ok(RESULT_INVALID_ADDRESS);
+            }
+            if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+                return Ok(RESULT_INVALID_SIZE);
+            }
+            let Some(end) = address.checked_add(size) else {
+                return Ok(RESULT_INVALID_CURRENT_MEMORY);
+            };
+            // Read or read and write (IsValidSharedMemoryPermission).
+            if map && !matches!(permission, Permission::READ | Permission::READ_WRITE) {
+                return Ok(RESULT_INVALID_NEW_MEMORY_PERMISSION);
+            }
+            let Some(shared) = self.handles.shared_memory(handle) else {
+                return Ok(RESULT_INVALID_HANDLE);
+            };
+            if !Regions::PROCESS.can_contain_shared(address, end) {
+                return Ok(RESULT_INVALID_MEMORY_REGION);
+            }
+            if size != shared.size {
+                return Ok(RESULT_INVALID_SIZE);
+            }
+            if map {
+                if permission != shared.permission {
+                    return Ok(RESULT_INVALID_NEW_MEMORY_PERMISSION);
+                }
+                self.memory
+                    .map_shared_memory(shared.id, address, size, permission)
+            } else {
+                self.memory.unmap_shared_memory(shared.id, address, size)
+            }
+        })()?;
         if result == RESULT_SUCCESS {
             // The page tables changed: return through the TLB flush stub.
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
@@ -1014,6 +1140,10 @@ impl<M: UserMemory> Kernel<M> {
             SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
             SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false)?,
             SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
+            SVC_MAP_SHARED_MEMORY => self.map_or_unmap_shared_memory(vcpu, /* map= */ true)?,
+            SVC_UNMAP_SHARED_MEMORY => {
+                self.map_or_unmap_shared_memory(vcpu, /* map= */ false)?
+            }
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
@@ -1056,6 +1186,10 @@ impl<M: UserMemory> Kernel<M> {
                 self.sessions.close_handle(id);
                 RESULT_SUCCESS
             }
+            // The services keep their shared memory, so its memory stays
+            // for the life of the process, also where the process mapped
+            // it.
+            Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -1112,6 +1246,7 @@ impl<M: UserMemory> Kernel<M> {
             memory: &self.memory,
             handles: &mut self.handles,
             registry: &self.registry,
+            shared_memories: &mut self.shared_memories,
         };
         let outcome = self
             .sessions
@@ -1379,6 +1514,28 @@ mod tests {
         }
 
         fn unmap_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn create_shared_memory(&self, _: u64) -> Result<SharedMemoryId, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn write_shared_memory(&self, _: SharedMemoryId, _: u64, _: &[u8]) -> Result<(), Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn map_shared_memory(
+            &self,
+            _: SharedMemoryId,
+            _: u64,
+            _: u64,
+            _: Permission,
+        ) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unmap_shared_memory(&self, _: SharedMemoryId, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
     }

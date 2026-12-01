@@ -179,6 +179,16 @@ mod tests {
             self.writes.push((address, bytes.to_vec()));
             Ok(())
         }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: crate::memory_map::Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("fsp-srv has no shared memory")
+        }
     }
 
     fn storage() -> (TestFolder, Storage) {

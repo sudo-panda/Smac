@@ -17,11 +17,13 @@ use crate::memory_map::{
     ATTRIBUTE_UNCACHED, HeapChange, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
 };
 use crate::mmu::{self, Access, GRANULE, PageTables};
+use crate::shared_memory::SharedMemoryId;
 use crate::{boot, vectors};
 
 /// The IPA of the first guest memory block. Each mapping gets its own
 /// block at the next free IPA, and the page tables come after the last
-/// block. The heap window comes after the page tables.
+/// block. The heap window comes after the page tables, and the shared
+/// memory window after the heap window.
 const IPA_START: u64 = 0x4000_0000;
 
 /// The offset of the boot stub in the kernel code page, after the vector
@@ -278,6 +280,11 @@ struct Blocks<'vm> {
     /// its end, so it gives back their host memory, and the heap needs no
     /// more IPAs than its window.
     heap: Vec<GuestMemory<'vm>>,
+    /// The IPA of the shared memory window, after the heap window.
+    shared_ipa: u64,
+    /// The block of each shared memory object, by `SharedMemoryId`, one
+    /// after another from `shared_ipa`.
+    shared: Vec<GuestMemory<'vm>>,
 }
 
 impl<'vm> Blocks<'vm> {
@@ -286,6 +293,9 @@ impl<'vm> Blocks<'vm> {
         let contains = |block: &&mut GuestMemory<'vm>| {
             ipa >= block.ipa() && ipa - block.ipa() < block.size() as u64
         };
+        if ipa >= self.shared_ipa {
+            return self.shared.iter_mut().find(contains);
+        }
         if ipa >= self.heap_ipa {
             let index = (ipa - self.heap_ipa) / HEAP_BLOCK_SIZE;
             return self.heap.get_mut(index as usize).filter(contains);
@@ -297,7 +307,8 @@ impl<'vm> Blocks<'vm> {
 impl<'vm> ProcessMemory<'vm> {
     /// The memory of a process in `vm`. The heap window starts at
     /// `heap_ipa`, after the IPAs of `blocks` and of the table memory, and
-    /// is as large as the heap region.
+    /// is as large as the heap region. The shared memory window comes
+    /// after it.
     pub fn new(
         vm: &'vm Vm,
         tables: PageTables,
@@ -306,6 +317,7 @@ impl<'vm> ProcessMemory<'vm> {
         map: MemoryMap,
         heap_ipa: u64,
     ) -> ProcessMemory<'vm> {
+        let shared_ipa = heap_ipa + map.heap_region().size;
         ProcessMemory {
             vm,
             tables: Mutex::new(tables),
@@ -314,6 +326,8 @@ impl<'vm> ProcessMemory<'vm> {
                 image: blocks,
                 heap_ipa,
                 heap: Vec::new(),
+                shared_ipa,
+                shared: Vec::new(),
             }),
             map: Mutex::new(map),
         }
@@ -490,6 +504,77 @@ impl UserMemory for ProcessMemory<'_> {
         tables
             .protect(src, size, Access::UserReadWrite)
             .map_err(Error::Map)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    /// The block of the new object comes after the last shared memory
+    /// block, so each object has its own IPAs for the life of the process.
+    fn create_shared_memory(&self, size: u64) -> Result<SharedMemoryId, Error> {
+        let mut blocks = lock(&self.blocks);
+        let ipa = blocks
+            .shared
+            .last()
+            .map_or(blocks.shared_ipa, |block| block.ipa() + block.size() as u64);
+        let block = GuestMemory::new(
+            self.vm,
+            ipa,
+            block_size(size) as usize,
+            Permissions::READ | Permissions::WRITE,
+        )?;
+        blocks.shared.push(block);
+        Ok(SharedMemoryId(blocks.shared.len() - 1))
+    }
+
+    fn write_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let mut blocks = lock(&self.blocks);
+        let block = &mut blocks.shared[id.0];
+        let ipa = block.ipa() + offset;
+        block.write(ipa, bytes)
+    }
+
+    fn map_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error> {
+        let mut map = lock(&self.map);
+        if let Err(result) = map.map_shared_memory(va, size, permission) {
+            return Ok(result);
+        }
+        let access = permission
+            .user_access()
+            .expect("the kernel accepts only permissions with an access");
+        let mut tables = lock(&self.tables);
+        let ipa = lock(&self.blocks).shared[id.0].ipa();
+        tables.map(va, ipa, size, access).map_err(Error::Map)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn unmap_shared_memory(&self, id: SharedMemoryId, va: u64, size: u64) -> Result<u32, Error> {
+        let same_pages = || {
+            let tables = lock(&self.tables);
+            let ipa = lock(&self.blocks).shared[id.0].ipa();
+            (0..size).step_by(GRANULE as usize).all(|offset| {
+                tables
+                    .translate(va + offset)
+                    .map(|translation| translation.ipa)
+                    == Some(ipa + offset)
+            })
+        };
+        if let Err(result) = lock(&self.map).unmap_shared_memory(va, size, same_pages) {
+            return Ok(result);
+        }
+        let mut tables = lock(&self.tables);
+        tables.unmap(va, size).map_err(Error::Map)?;
         write_tables(&mut lock(&self.table_memory), &tables)?;
         Ok(RESULT_SUCCESS)
     }

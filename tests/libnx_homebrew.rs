@@ -82,7 +82,9 @@ mod needs_devkitpro {
         use super::super::common::nup::{
             BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
         };
-        use super::super::common::{DEADLINE, homebrew, run_nro, run_program};
+        use super::super::common::{
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_program,
+        };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
         /// does not implement. The SVC numbers are from libnx svc.s, and
@@ -252,6 +254,36 @@ mod needs_devkitpro {
                 1
             );
             assert!(count("ipc IStorage Read (0)") >= 2, "{lines:#?}");
+        }
+
+        /// shared_memory gets a copy handle to the shared memory of smac:t
+        /// (command 2), maps it with shmemMap (svcMapSharedMemory, 0x13, at
+        /// an address from virtmemFindAslr) and prints its text. Then the
+        /// Result codes, as Eden gives them (svc/svc_shared_memory.cpp,
+        /// k_shared_memory.cpp and k_page_table_base.cpp):
+        ///
+        /// 1. the pages are mapped: InvalidCurrentMemory (0xd401);
+        /// 2. half the size: InvalidSize (0xca01);
+        /// 3. read and write: InvalidNewMemoryPermission (0xd801);
+        /// 4. in the heap region: InvalidMemoryRegion (0xdc01);
+        /// 5. at the kernel code page, below the ASLR region:
+        ///    InvalidMemoryRegion;
+        /// 6. no handle: InvalidHandle (0xe401);
+        /// 7. shmemUnmap (svcUnmapSharedMemory, 0x14): success;
+        /// 8. again, where no pages are mapped: InvalidCurrentMemory;
+        /// 9. svcCloseHandle: success.
+        #[test]
+        fn shared_memory_maps_the_shared_memory_of_a_service() {
+            let run = run_nro(&homebrew::nro("shared_memory")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    TEST_SHARED_MEMORY_TEXT,
+                    "results: 0xd401 0xca01 0xd801 0xdc01 0xdc01 0xe401 0x0 0xd401 0x0"
+                ]
+            );
         }
 
         /// The files of the host folder `folder`, as files of a package, with
