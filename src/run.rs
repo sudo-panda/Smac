@@ -1,0 +1,197 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Runs a program: the kernel and the cores, with the controllers of the
+//! players from the input config (smac::profile). The command-line binary
+//! and the GUI binary share it.
+
+use std::any::Any;
+use std::error::Error;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::hid::{self, ControllerType, PLAYERS};
+use crate::hv::Vm;
+use crate::kernel::Kernel;
+use crate::mapping::{DeviceKind, Mapping};
+use crate::process::{Process, ProcessMemory};
+use crate::profile::{InputConfig, Profile, Profiles};
+use crate::program::Program;
+use crate::romfs::RomFs;
+use crate::window::Mailbox;
+use crate::{cores, fsp};
+
+pub type BoxError = Box<dyn Error + Send + Sync>;
+
+/// The controllers of the players: docked or handheld mode, and the
+/// profile of each player that has one.
+pub struct Controllers {
+    docked: bool,
+    /// Each player with a profile, its profile, and the name of its
+    /// gamepad.
+    players: Vec<(usize, Profile, Option<String>)>,
+}
+
+impl Controllers {
+    /// The controllers for the program with the program ID `program_id`,
+    /// from the input config and the profiles in the data folder
+    /// `data_dir`, with the checks that the config does not make: only
+    /// player 1 can have a handheld controller, only in handheld mode, and
+    /// only a gamepad profile can name a gamepad.
+    pub fn load(data_dir: &Path, program_id: Option<u64>) -> Result<Controllers, BoxError> {
+        let config = InputConfig::load(data_dir, program_id)?;
+        let profiles = Profiles::new(data_dir);
+        let mut players = Vec::new();
+        for (player, settings) in config.players.iter().enumerate() {
+            let Some(settings) = settings else {
+                continue;
+            };
+            let profile = profiles.load(&settings.profile)?;
+            if profile.controller == ControllerType::Handheld && player != 0 {
+                return Err(format!(
+                    "player {} has the profile \"{}\" of a handheld controller, which only \
+                     player 1 can have",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            if profile.controller == ControllerType::Handheld && config.docked {
+                return Err(format!(
+                    "player 1 has the profile \"{}\" of a handheld controller, which connects \
+                     only in handheld mode: set docked = false in the input config",
+                    settings.profile
+                )
+                .into());
+            }
+            if settings.device.is_some() && profile.mapping.kind != DeviceKind::Gamepad {
+                return Err(format!(
+                    "player {} has a device, but the profile \"{}\" is not a gamepad profile",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            players.push((player, profile, settings.device.clone()));
+        }
+        Ok(Controllers {
+            docked: config.docked,
+            players,
+        })
+    }
+
+    /// Gives the players their controllers in `input`.
+    pub fn connect(&self, input: &hid::Input) {
+        input.set_docked(self.docked);
+        for player in 0..PLAYERS {
+            let controller = self
+                .players
+                .iter()
+                .find(|(p, _, _)| *p == player)
+                .map(|(_, profile, _)| profile.controller);
+            input
+                .connect(player, controller)
+                .expect("load checks the players");
+        }
+    }
+
+    /// The players with keyboard profiles, and their mappings.
+    pub fn keyboards(&self) -> Vec<(usize, Mapping)> {
+        self.players
+            .iter()
+            .filter(|(_, profile, _)| profile.mapping.kind == DeviceKind::Keyboard)
+            .map(|(player, profile, _)| (*player, profile.mapping.clone()))
+            .collect()
+    }
+
+    /// The players with gamepad profiles, their mappings, and the names
+    /// of their gamepads.
+    pub fn gamepads(&self) -> Vec<(usize, Mapping, Option<String>)> {
+        self.players
+            .iter()
+            .filter(|(_, profile, _)| profile.mapping.kind == DeviceKind::Gamepad)
+            .map(|(player, profile, device)| (*player, profile.mapping.clone(), device.clone()))
+            .collect()
+    }
+}
+
+/// Runs `program` until it ends, or until `limit`. `setup` can change the
+/// kernel before the run; its error ends the run before it starts.
+pub fn emulate(
+    program: Program,
+    limit: Option<Duration>,
+    setup: impl FnOnce(&mut Kernel<&ProcessMemory<'_>>) -> Result<(), BoxError>,
+) -> Result<(), BoxError> {
+    let romfs = program.romfs.as_ref().map(RomFs::from_tree).transpose()?;
+    let vm = Vm::new()?;
+    let process = Process::new(&vm, &program.image)?;
+    let mut kernel = Kernel::new(process.memory(), program.image.settings);
+    fsp::register(kernel.registry_mut(), romfs);
+    kernel.set_debug_sink(|text| println!("{text}"));
+    setup(&mut kernel)?;
+    let (kernel, result) = cores::run(&process, kernel, limit);
+    // The kernel has the sink of the screen.
+    drop(kernel);
+    Ok(result?)
+}
+
+/// A run of a program on a thread of its own, for a window.
+pub struct BackgroundRun {
+    /// The last frame of the program.
+    pub mailbox: Mailbox,
+    /// The input of the controllers, once the kernel exists.
+    pub inputs: mpsc::Receiver<hid::Input>,
+    /// True when the run ended.
+    pub ended: Arc<AtomicBool>,
+    pub thread: JoinHandle<Result<(), BoxError>>,
+}
+
+/// Starts `program` on a new thread, until it ends or until `limit`, with
+/// `controllers`. Its frames go to the mailbox. `wake` runs after each
+/// frame, when the input of the controllers is ready, and when the run
+/// ends. `setup` gets the input of the controllers before the run, and
+/// gives a value that the thread keeps until the run ends, such as a
+/// thread that reads host gamepads.
+pub fn start(
+    program: Program,
+    limit: Option<Duration>,
+    controllers: Controllers,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    setup: impl FnOnce(&hid::Input) -> Result<Box<dyn Any + Send>, BoxError> + Send + 'static,
+) -> BackgroundRun {
+    let mailbox = Mailbox::default();
+    let ended = Arc::new(AtomicBool::new(false));
+    let (inputs_sender, inputs) = mpsc::channel();
+    let (frames, ending) = (mailbox.clone(), Arc::clone(&ended));
+    let thread = thread::spawn(move || {
+        let mut kept = None;
+        let sink_wake = Arc::clone(&wake);
+        let result = emulate(program, limit, |kernel| {
+            let input = kernel.hid_input();
+            controllers.connect(&input);
+            kept = Some(setup(&input)?);
+            // The window can end before the program.
+            let _ = inputs_sender.send(input);
+            wake();
+            kernel.screen().set_sink(move |frame| {
+                frames.put(frame);
+                sink_wake();
+            });
+            Ok(())
+        });
+        drop(kept);
+        ending.store(true, Ordering::Release);
+        wake();
+        result
+    });
+    BackgroundRun {
+        mailbox,
+        inputs,
+        ended,
+        thread,
+    }
+}

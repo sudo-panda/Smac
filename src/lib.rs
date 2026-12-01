@@ -91,6 +91,9 @@ pub mod egui_input;
 pub mod gui;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod run;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod window;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
