@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Loads a program from a path that the user gives: an NRO file, or a
-//! loose ExeFS folder.
+//! Loads a program from a path that the user gives: an NRO file, a loose
+//! ExeFS folder, or a NUP file (`crate::nup`).
 //!
 //! An ExeFS folder holds `main.npdm` and the NSO modules `rtld`, `main`,
 //! `subsdk0` to `subsdk9` and `sdk`. The loader loads the modules that the
@@ -17,18 +17,27 @@
 //! deconstructed_rom_directory.cpp, FindLooseRomFS), or in the ExeFS
 //! folder next to `main`.
 //!
-//! Smac loads only extracted dumps. It does not decrypt anything, so a
-//! container file (NCA, NSP, XCI, and their compressed forms NCZ, NSZ and
-//! XCZ) gives an error that says so.
+//! A NUP holds packages, and the loader chooses them as Eglantine does
+//! (src/core/loader/nup.cpp): the ExeFS of the update with the highest
+//! version if it has one, else the ExeFS of the base program; and the RomFS
+//! of the base program with the RomFS of that update over it.
+//!
+//! Smac loads only decrypted dumps: extracted ones, or NUP packages of
+//! them. It does not decrypt anything, so a container file (NCA, NSP, XCI,
+//! and their compressed forms NCZ, NSZ and XCZ) gives an error that says
+//! so.
 
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::loader::{self, Image};
 use crate::npdm::{Npdm, NpdmError};
 use crate::nro::{Nro, NroError};
 use crate::nso::{Nso, NsoError};
+use crate::nup::{self, Node, Nup, NupError, PackageKind};
+use crate::romfs::Tree;
 
 /// The modules of an ExeFS, in their load order.
 pub const MODULES: [&str; 13] = [
@@ -40,8 +49,8 @@ pub const MODULES: [&str; 13] = [
 #[derive(Clone, Debug)]
 pub struct Program {
     pub image: Image,
-    /// The folder of the RomFS, if the program has one.
-    pub romfs: Option<PathBuf>,
+    /// The files of the RomFS, if the program has one.
+    pub romfs: Option<Tree>,
 }
 
 /// Why a program cannot be loaded.
@@ -76,6 +85,15 @@ pub enum LoadError {
         path: PathBuf,
         error: NpdmError,
     },
+    Nup(NupError),
+    /// A file of a NUP that the program needs.
+    MissingFile {
+        path: PathBuf,
+    },
+    /// The RomFS folder cannot be read.
+    RomFs {
+        error: String,
+    },
 }
 
 impl fmt::Display for LoadError {
@@ -102,6 +120,9 @@ impl fmt::Display for LoadError {
             LoadError::Nro { path, error } => write!(f, "{}: {error}", path.display()),
             LoadError::Nso { path, error } => write!(f, "{}: {error}", path.display()),
             LoadError::Npdm { path, error } => write!(f, "{}: {error}", path.display()),
+            LoadError::Nup(error) => write!(f, "{error}"),
+            LoadError::MissingFile { path } => write!(f, "{} does not exist", path.display()),
+            LoadError::RomFs { error } => write!(f, "{error}"),
         }
     }
 }
@@ -127,6 +148,9 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     // The start of the file tells its kind, so a large file that is not an
     // NRO is not read whole.
     let start = read_start(path, 0x1104)?;
+    if nup::is_nup(&start) {
+        return load_nup(path);
+    }
     if let Some(kind) = container_kind(path, &start) {
         return Err(LoadError::Container {
             path: path.to_path_buf(),
@@ -208,9 +232,91 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
     if let Some(parent) = exefs.parent() {
         romfs_folders.push(parent.join("romfs"));
     }
+    let romfs = match romfs_folders.into_iter().find(|folder| folder.is_dir()) {
+        Some(folder) => Some(
+            Tree::from_folder(&folder).map_err(|error| LoadError::RomFs {
+                error: error.to_string(),
+            })?,
+        ),
+        None => None,
+    };
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
-        romfs: romfs_folders.into_iter().find(|folder| folder.is_dir()),
+        romfs,
+    })
+}
+
+/// Loads the program in the NUP at `path`.
+fn load_nup(path: &Path) -> Result<Program, LoadError> {
+    let nup = Arc::new(Nup::open(path).map_err(LoadError::Nup)?);
+    let packages = nup.packages();
+    let base = packages
+        .iter()
+        .find(|package| package.kind == PackageKind::Base);
+    // The first update with the highest version (FindBestUpdatePackage in
+    // src/core/file_sys/nup_container.cpp of Eglantine).
+    let update = packages
+        .iter()
+        .filter(|package| package.kind == PackageKind::Update)
+        .reduce(|best, package| {
+            if package.version > best.version {
+                package
+            } else {
+                best
+            }
+        });
+    let exefs = update
+        .and_then(|package| package.exefs)
+        .or(base.and_then(|package| package.exefs))
+        .ok_or_else(|| LoadError::NoExeFs {
+            path: path.to_path_buf(),
+        })?;
+    let exefs_path = path.join(nup.folder_name(exefs));
+    let file = |name: &str| match nup.find(exefs, name) {
+        Some(Node::File(file)) => Some(file),
+        _ => None,
+    };
+    let npdm_path = exefs_path.join("main.npdm");
+    let npdm_file = file("main.npdm").ok_or_else(|| LoadError::MissingFile {
+        path: npdm_path.clone(),
+    })?;
+    let npdm_bytes = nup.read(npdm_file).map_err(LoadError::Nup)?;
+    let npdm = Npdm::parse(&npdm_bytes).map_err(|error| LoadError::Npdm {
+        path: npdm_path,
+        error,
+    })?;
+    let mut modules = Vec::new();
+    for name in MODULES {
+        let Some(module) = file(name) else {
+            continue;
+        };
+        let bytes = nup.read(module).map_err(LoadError::Nup)?;
+        let nso = Nso::parse(&bytes).map_err(|error| LoadError::Nso {
+            path: exefs_path.join(name),
+            error,
+        })?;
+        modules.push(nso);
+    }
+    if file("main").is_none() {
+        return Err(LoadError::MissingFile {
+            path: exefs_path.join("main"),
+        });
+    }
+    let romfs_of = |package: Option<&nup::Package>| {
+        package
+            .and_then(|package| package.romfs)
+            .map(|folder| Tree::from_nup(&nup, folder))
+    };
+    let romfs = match (romfs_of(base), romfs_of(update)) {
+        (Some(mut base), Some(update)) => {
+            base.overlay(update);
+            Some(base)
+        }
+        (base, update) => base.or(update),
+    };
+    Ok(Program {
+        image: loader::exefs_image(&modules, &npdm),
+        romfs,
     })
 }
 
@@ -239,10 +345,13 @@ fn io_error(path: &Path, error: std::io::Error) -> LoadError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
     use crate::layout::CODE_START;
+    use crate::nup::writer::{BASE, TestFile, TestPackage, UPDATE};
+    use crate::romfs::tests::files as romfs_files;
     use crate::{npdm, nro, nso};
 
     /// A new empty folder for a test, in the temporary folder of the host.
@@ -326,7 +435,7 @@ mod tests {
         folder.write("exefs/main", &module(b'm'));
         let program = load(&folder.0).unwrap();
         assert_eq!(text_bytes(&program.image), b"rm");
-        assert_eq!(program.romfs, None);
+        assert!(program.romfs.is_none());
     }
 
     #[test]
@@ -334,13 +443,135 @@ mod tests {
         let folder = Folder::new();
         folder.write("exefs/main.npdm", &npdm());
         folder.write("exefs/main", &module(b'm'));
-        folder.write("romfs/file", b"");
-        let romfs = Some(folder.0.join("romfs"));
-        assert_eq!(load(&folder.0).unwrap().romfs, romfs);
-        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, romfs);
-        folder.write("exefs/romfs/file", b"");
-        let inner = Some(folder.0.join("exefs/romfs"));
-        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, inner);
+        folder.write("romfs/file", b"next to the ExeFS");
+        let files = |path: &Path| romfs_files(&load(path).unwrap().romfs.unwrap());
+        let next_to = BTreeMap::from([("file".to_string(), b"next to the ExeFS".to_vec())]);
+        assert_eq!(files(&folder.0), next_to);
+        assert_eq!(files(&folder.0.join("exefs")), next_to);
+        folder.write("exefs/romfs/file", b"in the ExeFS");
+        let inner = BTreeMap::from([("file".to_string(), b"in the ExeFS".to_vec())]);
+        assert_eq!(files(&folder.0.join("exefs")), inner);
+    }
+
+    /// A NUP package with an ExeFS of `rtld` and `main` with text bytes
+    /// `rtld` and `main`, and with `romfs` files.
+    fn package(
+        kind: u8,
+        version: u32,
+        exefs: Option<(u8, u8)>,
+        romfs: &[(&str, &str)],
+    ) -> TestPackage {
+        let mut files = Vec::new();
+        if let Some((rtld, main)) = exefs {
+            files.push(TestFile::new("exefs/main.npdm", &npdm(), false));
+            files.push(TestFile::new("exefs/rtld", &module(rtld), false));
+            // The main module in zstd, as dumps can store it.
+            files.push(TestFile::new("exefs/main", &module(main), true));
+        }
+        for (path, text) in romfs {
+            files.push(TestFile::new(
+                &format!("romfs/{path}"),
+                text.as_bytes(),
+                false,
+            ));
+        }
+        TestPackage {
+            kind,
+            version,
+            files,
+        }
+    }
+
+    fn text(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+        files
+            .iter()
+            .map(|(path, bytes)| (path.to_string(), bytes.as_bytes().to_vec()))
+            .collect()
+    }
+
+    fn load_nup(folder: &Folder, packages: &[TestPackage]) -> Result<Program, LoadError> {
+        let path = folder.write("game.nup", &nup::tests::nup(packages));
+        load(&path)
+    }
+
+    /// The ExeFS of the update with the highest version, and the RomFS of
+    /// the base program with the RomFS of that update over it.
+    #[test]
+    fn a_nup_runs_its_update_over_its_base() {
+        let folder = Folder::new();
+        let base = package(
+            BASE,
+            0,
+            Some((b'r', b'm')),
+            &[("a", "base a"), ("b", "base b")],
+        );
+        let old = package(UPDATE, 0x10000, Some((b'o', b'o')), &[("a", "old a")]);
+        let new = package(
+            UPDATE,
+            0x20000,
+            Some((b'R', b'M')),
+            &[("b", "new b"), ("c", "new c")],
+        );
+        let program = load_nup(&folder, &[base, new, old]).unwrap();
+        assert_eq!(text_bytes(&program.image), b"RM");
+        assert_eq!(
+            romfs_files(&program.romfs.unwrap()),
+            text(&[("a", "base a"), ("b", "new b"), ("c", "new c")])
+        );
+    }
+
+    /// An update without an ExeFS keeps the ExeFS of the base program, and
+    /// a standalone update with an ExeFS needs no base.
+    #[test]
+    fn a_nup_takes_the_exefs_that_it_has() {
+        let folder = Folder::new();
+        let base = package(BASE, 0, Some((b'r', b'm')), &[]);
+        let update = package(UPDATE, 0x10000, None, &[("a", "update a")]);
+        let program = load_nup(&folder, &[base, update]).unwrap();
+        assert_eq!(text_bytes(&program.image), b"rm");
+        assert_eq!(
+            romfs_files(&program.romfs.unwrap()),
+            text(&[("a", "update a")])
+        );
+
+        let standalone = package(UPDATE, 0x10000, Some((b'R', b'M')), &[]);
+        let program = load_nup(&folder, &[standalone]).unwrap();
+        assert_eq!(text_bytes(&program.image), b"RM");
+        assert!(program.romfs.is_none());
+    }
+
+    #[test]
+    fn a_nup_needs_an_exefs_with_main_and_an_npdm() {
+        let folder = Folder::new();
+        let path = folder.0.join("game.nup");
+        let romfs_only = package(BASE, 0, None, &[("a", "a")]);
+        assert_eq!(
+            load_nup(&folder, &[romfs_only]).unwrap_err(),
+            LoadError::NoExeFs { path: path.clone() }
+        );
+        let mut no_npdm = package(BASE, 0, Some((b'r', b'm')), &[]);
+        no_npdm.files.remove(0);
+        assert_eq!(
+            load_nup(&folder, &[no_npdm]).unwrap_err(),
+            LoadError::MissingFile {
+                path: path.join("exefs/main.npdm")
+            }
+        );
+        let mut no_main = package(BASE, 0, Some((b'r', b'm')), &[]);
+        no_main.files.remove(2);
+        assert_eq!(
+            load_nup(&folder, &[no_main]).unwrap_err(),
+            LoadError::MissingFile {
+                path: path.join("exefs/main")
+            }
+        );
+        let mut bad_rtld = package(BASE, 0, Some((b'r', b'm')), &[]);
+        bad_rtld.files[1].bytes = b"NSO1".to_vec();
+        let error = load_nup(&folder, &[bad_rtld]).unwrap_err();
+        assert!(
+            matches!(&error, LoadError::Nso { path: rtld, .. } if *rtld == path.join("exefs/rtld")),
+            "{error:?}"
+        );
     }
 
     #[test]

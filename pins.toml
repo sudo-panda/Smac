@@ -14,3 +14,13 @@ devkita64-binutils = "2.46.0-1"
 devkita64-newlib = "4.6.0.20260123-4"
 libnx = "4.12.0-1"
 switch-tools = "1.13.1-1"
+
+# The zstd source with ZBIC support of kinnay/zbic (GPL-2.0; its zstd files
+# come from Atmosphère). build.rs downloads src/zstd.c, src/zstd.h and
+# src/zstd_errors.h at this commit, and checks their SHA-256. Smac binaries
+# that contain it fall under GPL-2.0; the source of Smac stays MPL-2.0.
+[zbic]
+commit = "11b08f2712264bbed731545085cbd9702096ceb7"
+"zstd.c" = "6f8e89a93f760ab2e9e48f8bbac766e254aa748a343e495eaa896ac441772e1f"
+"zstd.h" = "787f615a8d12e62811dc198c3003bccf035756da1a953ee5d182ca92849b276a"
+"zstd_errors.h" = "8336c9edf7c11fa7e3730efb05895d4619148f215849a820705e2e3819238cb2"

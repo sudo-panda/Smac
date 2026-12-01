@@ -1,13 +1,15 @@
 target/
 .DS_Store
 
-# Keys, game containers and GPU captures never go into the repository.
+# Keys, game containers, game packages and GPU captures never go into the
+# repository.
 *.keys
 *.nca
 *.nsp
 *.nsz
 *.xci
 *.xcz
+*.nup
 *.rdc
 
 # Game folders are allowed only for test homebrew that we build from source.

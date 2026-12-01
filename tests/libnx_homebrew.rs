@@ -69,6 +69,9 @@ mod needs_devkitpro {
     }
 
     mod needs_vm {
+        use std::fs;
+        use std::path::Path;
+
         use smac::console::Console;
         use smac::hv::Error;
         use smac::kernel::Trace;
@@ -76,6 +79,9 @@ mod needs_devkitpro {
         use smac::loader::STACK_SIZE;
         use smac::nro::Nro;
 
+        use super::super::common::nup::{
+            BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
+        };
         use super::super::common::{DEADLINE, homebrew, run_nro, run_program};
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -246,6 +252,66 @@ mod needs_devkitpro {
                 1
             );
             assert!(count("ipc IStorage Read (0)") >= 2, "{lines:#?}");
+        }
+
+        /// The files of the host folder `folder`, as files of a package, with
+        /// their paths from `folder`.
+        fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {
+            for entry in fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let path = format!("{prefix}{name}");
+                if entry.file_type().unwrap().is_dir() {
+                    package_files(&entry.path(), &format!("{path}/"), files);
+                } else {
+                    let bytes = fs::read(entry.path()).unwrap();
+                    files.push(TestFile::new(&path, &bytes, false));
+                }
+            }
+        }
+
+        /// Step 8a: the test ExeFS read_romfs runs from a NUP with a base
+        /// package and an update. The base has the ExeFS, with main in a
+        /// zstd frame, and the RomFS with an old hello.txt. The update has
+        /// the new hello.txt in a zstd frame, which the program reads.
+        #[test]
+        fn read_romfs_runs_from_a_nup_with_an_update() {
+            let folder = homebrew::exefs("read_romfs");
+            let mut files = Vec::new();
+            package_files(&folder.join("exefs"), "exefs/", &mut files);
+            package_files(&folder.join("romfs"), "romfs/", &mut files);
+            for file in &mut files {
+                file.zstd = file.path == "exefs/main";
+            }
+            let hello = files
+                .iter_mut()
+                .find(|file| file.path == "romfs/hello.txt")
+                .unwrap();
+            let text = std::mem::replace(&mut hello.bytes, b"An old text.\n".to_vec());
+            let base = TestPackage {
+                kind: BASE,
+                version: 0,
+                files,
+            };
+            let update = TestPackage {
+                kind: UPDATE,
+                version: 0x10000,
+                files: vec![TestFile::new("romfs/hello.txt", &text, true)],
+            };
+            let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("read_romfs.nup");
+            fs::write(&path, nup(&[base, update], raw_block_frame)).unwrap();
+            let program = smac::program::load(&path).unwrap();
+            let (run, _) = run_program(&program, Trace::default(), DEADLINE).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "main started",
+                    "Hello from the RomFS of a test ExeFS.\n",
+                    "A file in a folder of the RomFS.\n"
+                ]
+            );
         }
     }
 }

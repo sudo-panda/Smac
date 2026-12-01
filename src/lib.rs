@@ -22,6 +22,8 @@ pub mod nro;
 
 pub mod lz4;
 
+pub mod zstd;
+
 pub mod nso;
 
 pub mod npdm;
@@ -29,6 +31,8 @@ pub mod npdm;
 pub mod console;
 
 pub mod program;
+
+pub mod nup;
 
 pub mod romfs;
 

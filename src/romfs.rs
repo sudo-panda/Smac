@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A RomFS image of a host folder: the read-only file system of a
-//! program, which the program reads through fsp-srv as one storage.
+//! A RomFS image: the read-only file system of a program, which the
+//! program reads through fsp-srv as one storage. Smac builds it from a
+//! tree of files (`Tree`), for example the tree of a host folder.
 //!
 //! The format is that of the RomFS readers in libnx
 //! (nx/include/switch/runtime/devices/romfs_dev.h and
@@ -15,18 +16,22 @@
 //! number of hash buckets.
 //!
 //! The image is virtual: Smac builds the header and the tables when it
-//! builds the image, and reads the bytes of a file from the host file when
-//! the program reads them.
+//! builds the image, and reads the bytes of a file from its source when the
+//! program reads them.
 //!
 //! macOS writes Finder data in `.DS_Store` files, and AppleDouble files
 //! whose names start with `._` on volumes without extended attributes. A
 //! program never has them, so the image leaves them out.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::nup::{FolderId, Node, Nup, NupError};
 
 /// The size of the header.
 const HEADER_SIZE: u64 = 0x50;
@@ -44,7 +49,7 @@ const FILE_ENTRY_SIZE: usize = 0x20;
 /// The offset of no entry: the end of a list or an empty hash bucket.
 const NONE: u32 = u32::MAX;
 
-/// The RomFS image of a host folder.
+/// A RomFS image.
 #[derive(Debug)]
 pub struct RomFs {
     /// The header and the tables, at 0 and at `tables_offset`.
@@ -52,8 +57,89 @@ pub struct RomFs {
     tables_offset: u64,
     tables: Vec<u8>,
     /// The files in the order of their data: where each one starts in the
-    /// image, its size, and its host path.
-    files: Vec<(u64, u64, PathBuf)>,
+    /// image, its size, and its source.
+    files: Vec<(u64, u64, Source)>,
+}
+
+/// Where the bytes of a file of an image come from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A host file.
+    Host(PathBuf),
+    /// A member file of a NUP.
+    Nup(Arc<Nup>, crate::nup::FileId),
+}
+
+/// The folders and the files of an image, by name, before Smac builds the
+/// image. Each folder lists its folders and its files in the byte order of
+/// their names.
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    pub folders: BTreeMap<Vec<u8>, Tree>,
+    /// Each file: its size, and the source of its bytes.
+    pub files: BTreeMap<Vec<u8>, (u64, Source)>,
+}
+
+impl Tree {
+    /// The tree of the host folder `path`.
+    pub fn from_folder(path: &Path) -> Result<Tree, RomFsError> {
+        let io_error = |path: &Path| {
+            let path = path.to_path_buf();
+            move |error| RomFsError::Io { path, error }
+        };
+        let mut tree = Tree::default();
+        for entry in fs::read_dir(path).map_err(io_error(path))? {
+            let entry = entry.map_err(io_error(path))?;
+            let name = entry.file_name().as_bytes().to_vec();
+            if name == b".DS_Store" || name.starts_with(b"._") {
+                continue;
+            }
+            let entry_path = entry.path();
+            let metadata = fs::symlink_metadata(&entry_path).map_err(io_error(&entry_path))?;
+            if metadata.is_dir() {
+                tree.folders.insert(name, Tree::from_folder(&entry_path)?);
+            } else if metadata.is_file() {
+                let source = Source::Host(entry_path);
+                tree.files.insert(name, (metadata.len(), source));
+            } else {
+                return Err(RomFsError::NotAFileOrFolder(entry_path));
+            }
+        }
+        Ok(tree)
+    }
+
+    /// The tree of `folder` of `nup`.
+    pub fn from_nup(nup: &Arc<Nup>, folder: FolderId) -> Tree {
+        let mut tree = Tree::default();
+        for node in nup.entries(folder) {
+            match node {
+                Node::Folder(child) => {
+                    let name = nup.folder_name(child).as_bytes().to_vec();
+                    tree.folders.insert(name, Tree::from_nup(nup, child));
+                }
+                Node::File(file) => {
+                    let name = nup.file_name(file).as_bytes().to_vec();
+                    let source = Source::Nup(Arc::clone(nup), file);
+                    tree.files.insert(name, (nup.file_size(file), source));
+                }
+            }
+        }
+        tree
+    }
+
+    /// Lays `overlay` over this tree: each file of `overlay` takes the place
+    /// of the file with its path, and the folders with the same path merge.
+    /// A file and a folder with the same name stay side by side, as files
+    /// and folders have separate tables in an image. This is how an update
+    /// changes the RomFS of its base program in Eglantine
+    /// (src/core/loader/nup.cpp, ReadRomFS, and
+    /// src/core/file_sys/nup_container.cpp, MergeShadowDirs).
+    pub fn overlay(&mut self, overlay: Tree) {
+        for (name, folder) in overlay.folders {
+            self.folders.entry(name).or_default().overlay(folder);
+        }
+        self.files.extend(overlay.files);
+    }
 }
 
 /// Why a RomFS image cannot be built or read.
@@ -69,6 +155,7 @@ pub enum RomFsError {
     TooManyEntries,
     /// A file is shorter than when the image was built.
     FileChanged(PathBuf),
+    Nup(NupError),
 }
 
 impl fmt::Display for RomFsError {
@@ -86,6 +173,7 @@ impl fmt::Display for RomFsError {
                 "{} is shorter than when Smac built the RomFS",
                 path.display()
             ),
+            RomFsError::Nup(error) => write!(f, "{error}"),
         }
     }
 }
@@ -105,13 +193,17 @@ struct File {
     name: Vec<u8>,
     parent: usize,
     size: u64,
-    path: PathBuf,
+    source: Source,
 }
 
 impl RomFs {
-    /// The image of `folder`. Each folder lists its folders and its files
-    /// in the byte order of their names.
+    /// The image of the host folder `folder`.
     pub fn build(folder: &Path) -> Result<RomFs, RomFsError> {
+        RomFs::from_tree(&Tree::from_folder(folder)?)
+    }
+
+    /// The image of `tree`.
+    pub fn from_tree(tree: &Tree) -> Result<RomFs, RomFsError> {
         let mut folders = vec![Folder {
             name: Vec::new(),
             parent: 0,
@@ -119,7 +211,7 @@ impl RomFs {
             files: Vec::new(),
         }];
         let mut files = Vec::new();
-        collect(folder, 0, &mut folders, &mut files)?;
+        collect(tree, 0, &mut folders, &mut files);
 
         // The folders and the files in depth-first order: each folder, then
         // the folders in it.
@@ -240,13 +332,13 @@ impl RomFs {
         }
         header.extend_from_slice(&FILE_DATA_OFFSET.to_le_bytes());
 
-        let mut image_files: Vec<(u64, u64, PathBuf)> = file_order
+        let mut image_files: Vec<(u64, u64, Source)> = file_order
             .iter()
             .map(|&index| {
                 (
                     FILE_DATA_OFFSET + data_offsets[index],
                     files[index].size,
-                    files[index].path.clone(),
+                    files[index].source.clone(),
                 )
             })
             .collect();
@@ -274,66 +366,47 @@ impl RomFs {
         let first = self
             .files
             .partition_point(|&(start, size, _)| start + size <= offset);
-        for (start, size, path) in &self.files[first..] {
+        for (start, size, source) in &self.files[first..] {
             if *start >= end {
                 break;
             }
             let from = offset.max(*start);
             let to = end.min(start + size);
             let part = &mut buffer[(from - offset) as usize..(to - offset) as usize];
-            read_file(path, from - start, part)?;
+            match source {
+                Source::Host(path) => read_file(path, from - start, part)?,
+                Source::Nup(nup, file) => nup
+                    .read_at(*file, from - start, part)
+                    .map_err(RomFsError::Nup)?,
+            }
         }
         Ok(())
     }
 }
 
-/// Adds the folders and the files in `path` to `folders` and `files`, in
-/// folder `parent`, in the byte order of their names.
-fn collect(
-    path: &Path,
-    parent: usize,
-    folders: &mut Vec<Folder>,
-    files: &mut Vec<File>,
-) -> Result<(), RomFsError> {
-    let io_error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |error| RomFsError::Io { path, error }
-    };
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(path).map_err(io_error(path))? {
-        let entry = entry.map_err(io_error(path))?;
-        let name = entry.file_name().as_bytes().to_vec();
-        if name == b".DS_Store" || name.starts_with(b"._") {
-            continue;
-        }
-        entries.push((name, entry.path()));
+/// Adds the folders and the files of `tree` to `folders` and `files`, in
+/// folder `parent`.
+fn collect(tree: &Tree, parent: usize, folders: &mut Vec<Folder>, files: &mut Vec<File>) {
+    for (name, folder) in &tree.folders {
+        let index = folders.len();
+        folders.push(Folder {
+            name: name.clone(),
+            parent,
+            folders: Vec::new(),
+            files: Vec::new(),
+        });
+        folders[parent].folders.push(index);
+        collect(folder, index, folders, files);
     }
-    entries.sort();
-    for (name, entry_path) in entries {
-        let metadata = fs::symlink_metadata(&entry_path).map_err(io_error(&entry_path))?;
-        if metadata.is_dir() {
-            let index = folders.len();
-            folders.push(Folder {
-                name,
-                parent,
-                folders: Vec::new(),
-                files: Vec::new(),
-            });
-            folders[parent].folders.push(index);
-            collect(&entry_path, index, folders, files)?;
-        } else if metadata.is_file() {
-            folders[parent].files.push(files.len());
-            files.push(File {
-                name,
-                parent,
-                size: metadata.len(),
-                path: entry_path,
-            });
-        } else {
-            return Err(RomFsError::NotAFileOrFolder(entry_path));
-        }
+    for (name, (size, source)) in &tree.files {
+        folders[parent].files.push(files.len());
+        files.push(File {
+            name: name.clone(),
+            parent,
+            size: *size,
+            source: source.clone(),
+        });
     }
-    Ok(())
 }
 
 /// The size of an entry with `name`: the fixed part, then the name padded
@@ -549,6 +622,11 @@ pub mod tests {
         image
     }
 
+    /// All the files of the image of `tree`, by path.
+    pub fn files(tree: &Tree) -> BTreeMap<String, Vec<u8>> {
+        Reader::new(image(&RomFs::from_tree(tree).unwrap())).tree()
+    }
+
     /// Three files in three folders, with names of other lengths.
     fn folder() -> TestFolder {
         let folder = TestFolder::new();
@@ -713,6 +791,70 @@ pub mod tests {
         let ours = Reader::new(image(&RomFs::build(&folder.0).unwrap())).tree();
         assert_eq!(theirs.len(), 4);
         assert_eq!(theirs, ours);
+    }
+
+    fn text(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+        files
+            .iter()
+            .map(|(path, bytes)| (path.to_string(), bytes.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The files of a NUP folder are read from their members, raw or zstd.
+    #[test]
+    fn a_tree_of_a_nup_reads_its_members() {
+        use crate::nup::writer::{BASE, TestFile, TestPackage};
+        let folder = TestFolder::new();
+        let package = TestPackage {
+            kind: BASE,
+            version: 0,
+            files: vec![
+                TestFile::new("romfs/raw.txt", b"raw member", false),
+                TestFile::new("romfs/a/zstd.txt", b"zstd member", true),
+                TestFile::new("romfs/a/empty", b"", false),
+                TestFile::new("exefs/main", b"not in the RomFS", false),
+            ],
+        };
+        folder.write("test.nup", &crate::nup::tests::nup(&[package]));
+        let nup = Arc::new(Nup::open(&folder.0.join("test.nup")).unwrap());
+        let tree = Tree::from_nup(&nup, nup.packages()[0].romfs.unwrap());
+        let expected = text(&[
+            ("a/empty", ""),
+            ("a/zstd.txt", "zstd member"),
+            ("raw.txt", "raw member"),
+        ]);
+        assert_eq!(files(&tree), expected);
+    }
+
+    /// The files of the overlay take the place of those with their paths,
+    /// and folders merge. A file and a folder with the same name stay.
+    #[test]
+    fn an_overlay_replaces_files_and_merges_folders() {
+        let base = TestFolder::new();
+        base.write("same", b"base same");
+        base.write("changed", b"base changed");
+        base.write("a/kept", b"base kept");
+        base.write("a/b/changed", b"base deep");
+        base.write("both", b"base file");
+        let update = TestFolder::new();
+        update.write("changed", b"update changed");
+        update.write("added", b"update added");
+        update.write("a/b/changed", b"update deep");
+        update.write("a/c/added", b"update new folder");
+        update.write("both/file", b"update folder");
+        let mut tree = Tree::from_folder(&base.0).unwrap();
+        tree.overlay(Tree::from_folder(&update.0).unwrap());
+        let expected = text(&[
+            ("a/b/changed", "update deep"),
+            ("a/c/added", "update new folder"),
+            ("a/kept", "base kept"),
+            ("added", "update added"),
+            ("both", "base file"),
+            ("both/file", "update folder"),
+            ("changed", "update changed"),
+            ("same", "base same"),
+        ]);
+        assert_eq!(files(&tree), expected);
     }
 
     #[test]

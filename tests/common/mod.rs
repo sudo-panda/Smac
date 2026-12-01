@@ -7,6 +7,7 @@
 #![allow(dead_code, unused_macros, unused_imports)]
 
 pub mod homebrew;
+pub mod nup;
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -450,7 +451,7 @@ pub fn run_program(
     let romfs = program
         .romfs
         .as_ref()
-        .map(|folder| RomFs::build(folder).unwrap());
+        .map(|tree| RomFs::from_tree(tree).unwrap());
     run_image_with(&program.image, trace, limit, |registry| {
         fsp::register(registry, romfs)
     })

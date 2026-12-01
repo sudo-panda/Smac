@@ -12,8 +12,9 @@ needs no firmware.
 You must supply your own games. Dump them from your own console, then decrypt
 and extract them with your own tools. Smac loads only a decrypted, extracted
 dump: a loose ExeFS folder (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk*`)
-with a `romfs/` folder next to it. Smac does not decrypt anything and does
-not use keys or firmware. It rejects encrypted containers (NCA, NSP, XCI).
+with a `romfs/` folder next to it, or a NUP file that packs such folders.
+Smac does not decrypt anything and does not use keys or firmware. It rejects
+encrypted containers (NCA, NSP, XCI).
 
 For example:
 
@@ -28,8 +29,14 @@ game/
   romfs/
 ```
 
-Smac also loads homebrew NRO files. It does not load NSO modules that use
-ZBIC compression.
+A NUP file is a package of the
+[Eglantine](https://github.com/Eglantine-Community/Eglantine) emulator. It
+is not encrypted. It holds the loose folders of a game, and can hold its
+updates. Smac runs the ExeFS of the update with the highest version, or of
+the game if that update has none. It lays the RomFS of the update over the
+RomFS of the game.
+
+Smac also loads homebrew NRO files.
 
 ## Run
 
@@ -38,8 +45,8 @@ cargo run -- path/to/game
 cargo run -- --seconds 10 path/to/program.nro
 ```
 
-The path is a loose ExeFS folder, the folder that holds it as `exefs/`, or an
-NRO file. The texts that the program outputs with `svcOutputDebugString` go
+The path is a loose ExeFS folder, the folder that holds it as `exefs/`, a
+NUP file, or an NRO file. The texts that the program outputs with `svcOutputDebugString` go
 to standard output. `--seconds` stops the run after that time, with an
 error. Smac stops at the first SVC or service command that it does not
 implement, and gives an error that names it. The exit status is 0 if the
@@ -57,6 +64,9 @@ git config core.hooksPath .githooks
 cargo build
 cargo test
 ```
+
+The first build downloads the zstd source that Smac uses for ZBIC and NUP
+files (see `pins.toml`), so it needs the network once.
 
 Hypervisor.framework requires the `com.apple.security.hypervisor`
 entitlement. `cargo run` and `cargo test` sign each binary with
@@ -110,10 +120,10 @@ This repository must stay clean. This rule has priority over all other rules.
 - Logs, traces and dumps from commercial games do not go into the repository,
   issues or pull requests.
 
-The pre-commit hook in `.githooks/` rejects key files, game containers, GPU
-captures, `exefs/` and `romfs/` folders outside `tests/homebrew/`, files
-larger than 5 MiB, and lines that look like key entries. It cannot see into
-compressed files. CI runs the same hook on the whole tree. The hook is a
+The pre-commit hook in `.githooks/` rejects key files, game containers, NUP
+packages, GPU captures, `exefs/` and `romfs/` folders outside
+`tests/homebrew/`, files larger than 5 MiB, and lines that look like key
+entries. It cannot see into compressed files. CI runs the same hook on the whole tree. The hook is a
 second check, not the only check.
 
 ## License
@@ -121,3 +131,8 @@ second check, not the only check.
 Smac is licensed under the Mozilla Public License, version 2.0. See
 [LICENSE](LICENSE). If you contribute to Smac, you license your
 contribution under the same license.
+
+A Smac build contains the zstd library of
+[kinnay/zbic](https://github.com/kinnay/zbic), which is licensed under the
+GNU General Public License, version 2. So Smac binaries that you distribute
+fall under GPL-2.0. The source of Smac stays under MPL-2.0.

@@ -74,7 +74,7 @@ fn run(path: PathBuf, limit: Option<Duration>) -> Result<(), Box<dyn Error>> {
     use smac::{cores, fsp, program};
 
     let program = program::load(&path)?;
-    let romfs = program.romfs.as_deref().map(RomFs::build).transpose()?;
+    let romfs = program.romfs.as_ref().map(RomFs::from_tree).transpose()?;
     let vm = Vm::new()?;
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
