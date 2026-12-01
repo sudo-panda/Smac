@@ -22,6 +22,8 @@ pub mod nro;
 
 pub mod lz4;
 
+pub mod zstd;
+
 pub mod nso;
 
 pub mod npdm;

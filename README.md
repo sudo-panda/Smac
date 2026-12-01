@@ -58,6 +58,9 @@ cargo build
 cargo test
 ```
 
+The first build downloads the zstd source that Smac uses for ZBIC and NUP
+files (see `pins.toml`), so it needs the network once.
+
 Hypervisor.framework requires the `com.apple.security.hypervisor`
 entitlement. `cargo run` and `cargo test` sign each binary with
 `entitlements.plist` before it runs (see `.cargo/config.toml` and
@@ -121,3 +124,8 @@ second check, not the only check.
 Smac is licensed under the Mozilla Public License, version 2.0. See
 [LICENSE](LICENSE). If you contribute to Smac, you license your
 contribution under the same license.
+
+A Smac build contains the zstd library of
+[kinnay/zbic](https://github.com/kinnay/zbic), which is licensed under the
+GNU General Public License, version 2. So Smac binaries that you distribute
+fall under GPL-2.0. The source of Smac stays under MPL-2.0.
