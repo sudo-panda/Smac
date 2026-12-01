@@ -104,6 +104,12 @@ Host gamepads go to the players with gamepad profiles, in the order in
 which the gamepads connect. A player with a `device` gets only the gamepad
 with that name.
 
+A game can select its own profiles: `games/<program ID>.toml`, with the
+program ID of its NPDM in 16 lowercase hexadecimal digits
+(`0100000000001234.toml`), has the same keys and replaces `input.toml` for
+that game. NRO files have
+no program ID, so they use `input.toml`.
+
 A profile in `profiles/<name>.toml` has the type of the controller
 (`pro_controller`, `handheld`, `joy_con_pair`, `joy_con_left` or
 `joy_con_right`), the kind of host device (`keyboard` or `gamepad`), and a

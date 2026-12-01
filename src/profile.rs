@@ -10,7 +10,11 @@
 //!   mapping (smac::mapping);
 //! - `input.toml`: docked or handheld mode, and the profile of each player,
 //!   with the name of its gamepad for a gamepad profile (any gamepad
-//!   without a name).
+//!   without a name);
+//! - `games/<program ID>.toml`: the same for one game, which selects its
+//!   own profiles: it replaces `input.toml` for the program with that
+//!   program ID, in 16 lowercase hexadecimal digits
+//!   (`0100000000001234.toml`).
 //!
 //! Two profiles need no file: "keyboard", the default keyboard mapping,
 //! and "gamepad", the default gamepad mapping. A file with the same name
@@ -348,21 +352,36 @@ struct InputFile {
 }
 
 impl InputConfig {
-    /// The path of the config in the data folder `data_dir`.
-    fn path(data_dir: &Path) -> PathBuf {
-        data_dir.join("input.toml")
+    /// The path of the config in the data folder `data_dir`: the config of
+    /// the game with the program ID `program_id`, or the config of all
+    /// programs.
+    fn path(data_dir: &Path, program_id: Option<u64>) -> PathBuf {
+        match program_id {
+            Some(id) => data_dir.join(format!("games/{id:016x}.toml")),
+            None => data_dir.join("input.toml"),
+        }
     }
 
-    /// The config in the data folder `data_dir`, or the default config if
-    /// it has none.
-    pub fn load(data_dir: &Path) -> Result<InputConfig, String> {
-        let path = InputConfig::path(data_dir);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(InputConfig::default());
+    /// The config of the program with the program ID `program_id`, or of a
+    /// program without one, in the data folder `data_dir`: the config of
+    /// the game, if there is one, else the config of all programs, else the
+    /// default config.
+    pub fn load(data_dir: &Path, program_id: Option<u64>) -> Result<InputConfig, String> {
+        let game = program_id.map(|id| InputConfig::path(data_dir, Some(id)));
+        let paths = game.into_iter().chain([InputConfig::path(data_dir, None)]);
+        let mut found = None;
+        for path in paths {
+            match fs::read_to_string(&path) {
+                Ok(text) => {
+                    found = Some((path, text));
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", path.display())),
             }
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+        let Some((path, text)) = found else {
+            return Ok(InputConfig::default());
         };
         let parse = || -> Result<InputConfig, String> {
             let file: InputFile = toml::from_str(&text).map_err(|error| error.to_string())?;
@@ -383,8 +402,9 @@ impl InputConfig {
         parse().map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    /// Saves the config in the data folder `data_dir`.
-    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+    /// Saves the config in the data folder `data_dir`: for the game with
+    /// the program ID `program_id`, or for all programs.
+    pub fn save(&self, data_dir: &Path, program_id: Option<u64>) -> Result<(), String> {
         let file = InputFile {
             docked: self.docked,
             players: self
@@ -401,9 +421,9 @@ impl InputConfig {
                 })
                 .collect(),
         };
-        let path = InputConfig::path(data_dir);
+        let path = InputConfig::path(data_dir, program_id);
         let text = toml::to_string(&file).map_err(|error| error.to_string())?;
-        fs::create_dir_all(data_dir)
+        fs::create_dir_all(path.parent().unwrap())
             .and_then(|()| fs::write(&path, text))
             .map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -536,10 +556,35 @@ mod tests {
         }
     }
 
+    /// A game selects its profiles with its own config.
+    #[test]
+    fn a_game_has_its_own_config() {
+        let folder = data_dir("game");
+        let id = 0x0100_0000_0000_1234;
+        let mut game = InputConfig::default();
+        game.players[0].as_mut().unwrap().profile = "gamepad".into();
+        game.save(&folder, Some(id)).unwrap();
+        assert!(folder.join("games/0100000000001234.toml").exists());
+        InputConfig::default().save(&folder, None).unwrap();
+        assert_eq!(InputConfig::load(&folder, Some(id)).unwrap(), game);
+        let other = Some(id + 1);
+        assert_eq!(
+            InputConfig::load(&folder, other).unwrap(),
+            InputConfig::default()
+        );
+        assert_eq!(
+            InputConfig::load(&folder, None).unwrap(),
+            InputConfig::default()
+        );
+    }
+
     #[test]
     fn the_input_config_has_the_players() {
         let folder = data_dir("input");
-        assert_eq!(InputConfig::load(&folder).unwrap(), InputConfig::default());
+        assert_eq!(
+            InputConfig::load(&folder, None).unwrap(),
+            InputConfig::default()
+        );
         let mut config = InputConfig {
             docked: false,
             ..InputConfig::default()
@@ -548,14 +593,17 @@ mod tests {
             profile: "gamepad".into(),
             device: Some("Pro Controller".into()),
         });
-        config.save(&folder).unwrap();
-        assert_eq!(InputConfig::load(&folder).unwrap(), config);
+        config.save(&folder, None).unwrap();
+        assert_eq!(InputConfig::load(&folder, None).unwrap(), config);
+        // A game without its own config has the config of all programs.
+        let id = Some(0x0100_0000_0000_1234);
+        assert_eq!(InputConfig::load(&folder, id).unwrap(), config);
         fs::write(
             folder.join("input.toml"),
             "[players.9]\nprofile = \"keyboard\"\n",
         )
         .unwrap();
-        let error = InputConfig::load(&folder).unwrap_err();
+        let error = InputConfig::load(&folder, None).unwrap_err();
         assert!(error.contains("there is no player \"9\""), "{error}");
     }
 }

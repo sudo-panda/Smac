@@ -51,6 +51,9 @@ pub struct Program {
     pub image: Image,
     /// The files of the RomFS, if the program has one.
     pub romfs: Option<Tree>,
+    /// The program ID of the NPDM (ACI0), if the program has one: NRO
+    /// files have none.
+    pub program_id: Option<u64>,
 }
 
 /// Why a program cannot be loaded.
@@ -170,6 +173,7 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     Ok(Program {
         image: loader::nro_image(&nro),
         romfs: None,
+        program_id: None,
     })
 }
 
@@ -243,6 +247,7 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
         romfs,
+        program_id: Some(npdm.program_id),
     })
 }
 
@@ -317,6 +322,7 @@ fn load_nup(path: &Path) -> Result<Program, LoadError> {
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
         romfs,
+        program_id: Some(npdm.program_id),
     })
 }
 
@@ -425,6 +431,8 @@ mod tests {
         let program = load(&folder.0).unwrap();
         assert_eq!(text_bytes(&program.image), b"rm1k");
         assert_eq!(program.image.entry.pc, CODE_START);
+        let program_id = npdm::tests::Settings::default().program_id;
+        assert_eq!(program.program_id, Some(program_id));
     }
 
     #[test]
@@ -514,6 +522,8 @@ mod tests {
         );
         let program = load_nup(&folder, &[base, new, old]).unwrap();
         assert_eq!(text_bytes(&program.image), b"RM");
+        let program_id = npdm::tests::Settings::default().program_id;
+        assert_eq!(program.program_id, Some(program_id));
         assert_eq!(
             romfs_files(&program.romfs.unwrap()),
             text(&[("a", "base a"), ("b", "new b"), ("c", "new c")])
@@ -617,6 +627,7 @@ mod tests {
         let program = load(&path).unwrap();
         let image = loader::nro_image(&Nro::parse(&bytes).unwrap());
         assert_eq!(program.image.settings, image.settings);
+        assert_eq!(program.program_id, None);
         // The loader page follows the BSS.
         assert_eq!(program.image.entry.x30, CODE_START + 0x3000);
     }

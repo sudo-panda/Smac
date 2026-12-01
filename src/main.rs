@@ -174,7 +174,7 @@ fn emulate(
 fn run(options: Options) -> Result<(), BoxError> {
     // A program that does not load, or a bad input config, opens no window.
     let program = smac::program::load(&options.path)?;
-    let controllers = Controllers::load()?;
+    let controllers = Controllers::load(program.program_id)?;
     match options.headless {
         Some(folder) => run_headless(program, options.limit, &controllers, folder),
         None => run_windowed(program, options.limit, controllers),
@@ -194,13 +194,14 @@ struct Controllers {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Controllers {
-    fn load() -> Result<Controllers, BoxError> {
+    /// The controllers for the program with the program ID `program_id`.
+    fn load(program_id: Option<u64>) -> Result<Controllers, BoxError> {
         use smac::hid::ControllerType;
         use smac::mapping::DeviceKind;
         use smac::profile::{InputConfig, Profiles};
 
         let data_dir = smac::data_dir::data_dir()?;
-        let config = InputConfig::load(&data_dir)?;
+        let config = InputConfig::load(&data_dir, program_id)?;
         let profiles = Profiles::new(&data_dir);
         let mut players = Vec::new();
         for (player, settings) in config.players.iter().enumerate() {
