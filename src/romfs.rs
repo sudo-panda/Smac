@@ -29,6 +29,9 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::nup::{FolderId, Node, Nup, NupError};
 
 /// The size of the header.
 const HEADER_SIZE: u64 = 0x50;
@@ -63,12 +66,14 @@ pub struct RomFs {
 pub enum Source {
     /// A host file.
     Host(PathBuf),
+    /// A member file of a NUP.
+    Nup(Arc<Nup>, crate::nup::FileId),
 }
 
 /// The folders and the files of an image, by name, before Smac builds the
 /// image. Each folder lists its folders and its files in the byte order of
 /// their names.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub folders: BTreeMap<Vec<u8>, Tree>,
     /// Each file: its size, and the source of its bytes.
@@ -102,6 +107,39 @@ impl Tree {
         }
         Ok(tree)
     }
+
+    /// The tree of `folder` of `nup`.
+    pub fn from_nup(nup: &Arc<Nup>, folder: FolderId) -> Tree {
+        let mut tree = Tree::default();
+        for node in nup.entries(folder) {
+            match node {
+                Node::Folder(child) => {
+                    let name = nup.folder_name(child).as_bytes().to_vec();
+                    tree.folders.insert(name, Tree::from_nup(nup, child));
+                }
+                Node::File(file) => {
+                    let name = nup.file_name(file).as_bytes().to_vec();
+                    let source = Source::Nup(Arc::clone(nup), file);
+                    tree.files.insert(name, (nup.file_size(file), source));
+                }
+            }
+        }
+        tree
+    }
+
+    /// Lays `overlay` over this tree: each file of `overlay` takes the place
+    /// of the file with its path, and the folders with the same path merge.
+    /// A file and a folder with the same name stay side by side, as files
+    /// and folders have separate tables in an image. This is how an update
+    /// changes the RomFS of its base program in Eglantine
+    /// (src/core/loader/nup.cpp, ReadRomFS, and
+    /// src/core/file_sys/nup_container.cpp, MergeShadowDirs).
+    pub fn overlay(&mut self, overlay: Tree) {
+        for (name, folder) in overlay.folders {
+            self.folders.entry(name).or_default().overlay(folder);
+        }
+        self.files.extend(overlay.files);
+    }
 }
 
 /// Why a RomFS image cannot be built or read.
@@ -117,6 +155,7 @@ pub enum RomFsError {
     TooManyEntries,
     /// A file is shorter than when the image was built.
     FileChanged(PathBuf),
+    Nup(NupError),
 }
 
 impl fmt::Display for RomFsError {
@@ -134,6 +173,7 @@ impl fmt::Display for RomFsError {
                 "{} is shorter than when Smac built the RomFS",
                 path.display()
             ),
+            RomFsError::Nup(error) => write!(f, "{error}"),
         }
     }
 }
@@ -335,6 +375,9 @@ impl RomFs {
             let part = &mut buffer[(from - offset) as usize..(to - offset) as usize];
             match source {
                 Source::Host(path) => read_file(path, from - start, part)?,
+                Source::Nup(nup, file) => nup
+                    .read_at(*file, from - start, part)
+                    .map_err(RomFsError::Nup)?,
             }
         }
         Ok(())
@@ -579,6 +622,11 @@ pub mod tests {
         image
     }
 
+    /// All the files of the image of `tree`, by path.
+    pub fn files(tree: &Tree) -> BTreeMap<String, Vec<u8>> {
+        Reader::new(image(&RomFs::from_tree(tree).unwrap())).tree()
+    }
+
     /// Three files in three folders, with names of other lengths.
     fn folder() -> TestFolder {
         let folder = TestFolder::new();
@@ -743,6 +791,70 @@ pub mod tests {
         let ours = Reader::new(image(&RomFs::build(&folder.0).unwrap())).tree();
         assert_eq!(theirs.len(), 4);
         assert_eq!(theirs, ours);
+    }
+
+    fn text(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+        files
+            .iter()
+            .map(|(path, bytes)| (path.to_string(), bytes.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The files of a NUP folder are read from their members, raw or zstd.
+    #[test]
+    fn a_tree_of_a_nup_reads_its_members() {
+        use crate::nup::writer::{BASE, TestFile, TestPackage};
+        let folder = TestFolder::new();
+        let package = TestPackage {
+            kind: BASE,
+            version: 0,
+            files: vec![
+                TestFile::new("romfs/raw.txt", b"raw member", false),
+                TestFile::new("romfs/a/zstd.txt", b"zstd member", true),
+                TestFile::new("romfs/a/empty", b"", false),
+                TestFile::new("exefs/main", b"not in the RomFS", false),
+            ],
+        };
+        folder.write("test.nup", &crate::nup::tests::nup(&[package]));
+        let nup = Arc::new(Nup::open(&folder.0.join("test.nup")).unwrap());
+        let tree = Tree::from_nup(&nup, nup.packages()[0].romfs.unwrap());
+        let expected = text(&[
+            ("a/empty", ""),
+            ("a/zstd.txt", "zstd member"),
+            ("raw.txt", "raw member"),
+        ]);
+        assert_eq!(files(&tree), expected);
+    }
+
+    /// The files of the overlay take the place of those with their paths,
+    /// and folders merge. A file and a folder with the same name stay.
+    #[test]
+    fn an_overlay_replaces_files_and_merges_folders() {
+        let base = TestFolder::new();
+        base.write("same", b"base same");
+        base.write("changed", b"base changed");
+        base.write("a/kept", b"base kept");
+        base.write("a/b/changed", b"base deep");
+        base.write("both", b"base file");
+        let update = TestFolder::new();
+        update.write("changed", b"update changed");
+        update.write("added", b"update added");
+        update.write("a/b/changed", b"update deep");
+        update.write("a/c/added", b"update new folder");
+        update.write("both/file", b"update folder");
+        let mut tree = Tree::from_folder(&base.0).unwrap();
+        tree.overlay(Tree::from_folder(&update.0).unwrap());
+        let expected = text(&[
+            ("a/b/changed", "update deep"),
+            ("a/c/added", "update new folder"),
+            ("a/kept", "base kept"),
+            ("added", "update added"),
+            ("both", "base file"),
+            ("both/file", "update folder"),
+            ("changed", "update changed"),
+            ("same", "base same"),
+        ]);
+        assert_eq!(files(&tree), expected);
     }
 
     #[test]
