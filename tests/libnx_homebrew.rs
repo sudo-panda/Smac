@@ -711,8 +711,14 @@ mod needs_devkitpro {
         /// type). Then the test takes the amiibo away: the program gets the
         /// deactivate event, GetModelInfo gives TagRemoved (0xc273), and
         /// the device state is TagRemoved (3). A mount before a tag gives
-        /// WrongDeviceState (0x9273), and another device handle
-        /// DeviceNotFound (0x8073).
+        /// WrongDeviceState (0x9273), a mount of another device type
+        /// InvalidArgument (0x8273), and another device handle
+        /// DeviceNotFound (0x8073). With the tag mounted, the program reads
+        /// the common info (15), makes an application area (12), which a
+        /// second time gives ApplicationAreaExist (0x15073), opens it (7;
+        /// another access ID gives WrongApplicationAreaId, 0x13073), reads
+        /// it (8), writes it (9) and flushes it (10): the file of the amiibo
+        /// gets the area and two writes.
         #[test]
         fn an_amiibo_on_the_reader_reaches_the_program() {
             use smac::amiibo::Amiibo;
@@ -723,11 +729,18 @@ mod needs_devkitpro {
             dump[0x1d4..0x1dc].copy_from_slice(&[0x04, 0x11, 0x22, 0xbb, 0x33, 0x44, 0x55, 0x66]);
             dump[0x1dc..0x1e4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02]);
             let amiibo = Amiibo::load(&dump, None).unwrap();
-            let events = vec![Some(amiibo), None];
+            let path = std::env::temp_dir().join(format!("smac-amiibo-{}.bin", std::process::id()));
+            std::fs::write(&path, &dump).unwrap();
+            let file = smac::nfp::AmiiboFile {
+                path: path.clone(),
+                keys: None,
+            };
+            let events = vec![Some((amiibo, file)), None];
             let run = run_nro_feeding(&homebrew::nro("amiibo"), events, |kernel| {
                 let reader = kernel.nfc_reader();
+                reader.set_program_id(Some(0x0100_0000_0000_1000));
                 Box::new(move |amiibo| match amiibo {
-                    Some(amiibo) => reader.place(amiibo),
+                    Some((amiibo, file)) => reader.place(amiibo, Some(file)),
                     None => reader.remove(),
                 })
             })
@@ -737,13 +750,23 @@ mod needs_devkitpro {
             assert_eq!(
                 run.debug_output,
                 [
-                    "devices 1, npad 0, state 1; mount without a tag 0x9273, other device 0x8073",
+                    "devices 1, npad 0, state 1; mount without a tag 0x9273, of another type \
+                     0x8273, other device 0x8073",
                     "ready",
                     "found: uid 04112233445566, length 7, protocol 1, type 2; character 0102, \
                      variant 3, series 7, number 1286, figure type 4",
+                    "common: date 2000-1-1, writes 0, version 0, area size 0xd8",
+                    "area: created 0x0, other ID 0x13073, again 0x15073, read 0xd8 bytes \"hello\"",
                     "removed: model info 0xc273, state 3",
                 ]
             );
+            // The flushes wrote the area and two writes to the file.
+            let written = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let amiibo = Amiibo::load(&written, None).unwrap();
+            assert_eq!(amiibo.application_area_id(), Some(0xc0ffee));
+            assert_eq!(&amiibo.application_area()[..8], b"world!\0\0");
+            assert_eq!(written[0x29..0x2b], [0, 2]);
         }
 
         /// The milestone 12 test: a fake host gamepad drives player 1 with a

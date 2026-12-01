@@ -151,6 +151,8 @@ pub fn emulate(
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     fsp::register(kernel.registry_mut(), romfs);
+    // The application areas of amiibo keep the program ID.
+    kernel.nfc_reader().set_program_id(program.program_id);
     kernel.set_debug_sink(|text| println!("{text}"));
     setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);

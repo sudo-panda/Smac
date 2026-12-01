@@ -81,6 +81,35 @@ const UID: usize = 0x1d4;
 const AMIIBO_ID: usize = 0x1dc;
 const KEYGEN_SALT: usize = 0x1e8;
 
+// Offsets of the owner data in the plain order (yuzu nfp_types.h,
+// NTAG215File).
+const VERSION: usize = 0x02b;
+const SETTINGS: usize = 0x02c;
+const WRITE_DATE: usize = 0x032;
+const OWNER_MII: usize = 0x04c;
+const APPLICATION_ID: usize = 0x0ac;
+const APPLICATION_WRITE_COUNTER: usize = 0x0b4;
+const APPLICATION_AREA_ID: usize = 0x0b6;
+const APPLICATION_ID_BYTE: usize = 0x0ba;
+const UNKNOWN: usize = 0x0bb;
+const MII_EXTENSION: usize = 0x0bc;
+const UNKNOWN2: usize = 0x0c4;
+const REGISTER_INFO_CRC: usize = 0x0d8;
+const APPLICATION_AREA: usize = 0x0dc;
+
+/// The size of an application area.
+pub const APPLICATION_AREA_SIZE: usize = 0xd8;
+
+/// The flag of the settings for an application area that exists (yuzu
+/// Settings, appdata_initialized).
+const APPLICATION_AREA_EXISTS: u8 = 1 << 5;
+
+/// The bit of an application ID where yuzu keeps the version of the
+/// application area, and the version of a Switch application area (yuzu
+/// nfp_types.h, application_id_version_offset and AppAreaVersion).
+const APPLICATION_ID_VERSION_OFFSET: u32 = 0x1c;
+const SWITCH_APPLICATION_AREA: u64 = 3;
+
 // Offsets in the order of the tag.
 const TAG_STATIC_LOCK: usize = 0x00a;
 const TAG_CAPABILITY_CONTAINER: usize = 0x00c;
@@ -381,6 +410,104 @@ impl Amiibo {
     pub fn amiibo_id(&self) -> [u8; 8] {
         self.data[AMIIBO_ID..AMIIBO_ID + 8].try_into().unwrap()
     }
+
+    fn u16_at(&self, offset: usize) -> u16 {
+        u16::from_be_bytes([self.data[offset], self.data[offset + 1]])
+    }
+
+    /// The version of the amiibo data.
+    pub fn version(&self) -> u8 {
+        self.data[VERSION]
+    }
+
+    /// The date of the last write: year, month and day, from its packed
+    /// form (yuzu AmiiboDate: the year from 2000 in bits 9 to 15, the month
+    /// in bits 5 to 8, the day in bits 0 to 4), or 2000-01-01 for a date
+    /// that is not valid, as yuzu gives it (GetWriteDate).
+    pub fn write_date(&self) -> (u16, u8, u8) {
+        let raw = self.u16_at(WRITE_DATE);
+        let (year, month, day) = (
+            2000 + (raw >> 9),
+            (raw >> 5 & 0xf) as u8,
+            (raw & 0x1f) as u8,
+        );
+        match (1..=12).contains(&month) && (1..=31).contains(&day) {
+            true => (year, month, day),
+            false => (2000, 1, 1),
+        }
+    }
+
+    /// The number of writes of the application area.
+    pub fn application_write_counter(&self) -> u16 {
+        self.u16_at(APPLICATION_WRITE_COUNTER)
+    }
+
+    /// The access ID of the application area, if it exists.
+    pub fn application_area_id(&self) -> Option<u32> {
+        let id = u32::from_be_bytes(
+            self.data[APPLICATION_AREA_ID..APPLICATION_AREA_ID + 4]
+                .try_into()
+                .unwrap(),
+        );
+        (self.data[SETTINGS] & APPLICATION_AREA_EXISTS != 0).then_some(id)
+    }
+
+    /// The application area.
+    pub fn application_area(&self) -> &[u8] {
+        &self.data[APPLICATION_AREA..APPLICATION_AREA + APPLICATION_AREA_SIZE]
+    }
+
+    /// Writes `bytes`, at most `APPLICATION_AREA_SIZE`, to the start of the
+    /// application area, and zeros after them, and counts the write, up to
+    /// 0xffff (yuzu SetApplicationArea and counter_limit). yuzu fills the
+    /// rest with random bytes.
+    pub fn set_application_area(&mut self, bytes: &[u8]) {
+        let area = &mut self.data[APPLICATION_AREA..APPLICATION_AREA + APPLICATION_AREA_SIZE];
+        area.fill(0);
+        area[..bytes.len()].copy_from_slice(bytes);
+        let count = self.application_write_counter().saturating_add(1);
+        self.data[APPLICATION_WRITE_COUNTER..APPLICATION_WRITE_COUNTER + 2]
+            .copy_from_slice(&count.to_be_bytes());
+    }
+
+    /// Makes the application area of the program with the program ID
+    /// `program_id` with the access ID `access_id` and `bytes`, as yuzu
+    /// RecreateApplicationArea does: the application ID without its
+    /// version nibble and with the version of a Switch application area,
+    /// the nibble apart, the flag of the area, and the CRC of the register
+    /// info.
+    pub fn create_application_area(&mut self, access_id: u32, bytes: &[u8], program_id: u64) {
+        self.set_application_area(bytes);
+        let nibble = 0xf << APPLICATION_ID_VERSION_OFFSET;
+        self.data[APPLICATION_ID_BYTE] = (program_id >> APPLICATION_ID_VERSION_OFFSET & 0xf) as u8;
+        let application_id =
+            program_id & !nibble | SWITCH_APPLICATION_AREA << APPLICATION_ID_VERSION_OFFSET;
+        self.data[APPLICATION_ID..APPLICATION_ID + 8]
+            .copy_from_slice(&application_id.to_be_bytes());
+        self.data[SETTINGS] |= APPLICATION_AREA_EXISTS;
+        self.data[APPLICATION_AREA_ID..APPLICATION_AREA_ID + 4]
+            .copy_from_slice(&access_id.to_be_bytes());
+        self.data[UNKNOWN] = 0;
+        self.data[UNKNOWN2..REGISTER_INFO_CRC].fill(0);
+        // yuzu UpdateRegisterInfoCrc: the CRC-32 of the owner Mii, the
+        // nibble, the unknown byte, the Mii extension and the unknown words.
+        let crc = crate::png::crc32(&[
+            &self.data[OWNER_MII..APPLICATION_ID],
+            &self.data[APPLICATION_ID_BYTE..MII_EXTENSION],
+            &self.data[MII_EXTENSION..REGISTER_INFO_CRC],
+        ]);
+        self.data[REGISTER_INFO_CRC..REGISTER_INFO_CRC + 4].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    /// Counts a write of the amiibo, as yuzu Flush and amiitool
+    /// (nfc3d_amiibo_copy_app_data) count it. The counter goes back to 0
+    /// after 0xffff, as the u16 of yuzu does. yuzu also sets the date of
+    /// the write and a CRC of the settings, from data that it does not
+    /// know; Smac keeps them, as amiitool does.
+    pub fn count_write(&mut self) {
+        let count = self.u16_at(WRITE_COUNTER).wrapping_add(1);
+        self.data[WRITE_COUNTER..WRITE_COUNTER + 2].copy_from_slice(&count.to_be_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -500,6 +627,42 @@ mod tests {
         let amiibo = Amiibo::load(&bytes, None).unwrap();
         assert_eq!((amiibo.format(), amiibo.readable()), (Format::Plain, true));
         assert_eq!(amiibo.save(None).unwrap(), bytes);
+    }
+
+    /// The owner data: a new application area has its ID, bytes, counter,
+    /// application ID and CRC; a write changes the bytes and counts; a
+    /// flush counts the writes of the amiibo; the write date comes from its
+    /// packed form.
+    #[test]
+    fn application_areas_are_made_and_written() {
+        let mut amiibo = Amiibo::load(&test_plain(), None).unwrap();
+        amiibo.data[SETTINGS] = 0;
+        amiibo.data[APPLICATION_WRITE_COUNTER..APPLICATION_WRITE_COUNTER + 2].fill(0);
+        assert_eq!(amiibo.application_area_id(), None);
+        amiibo.create_application_area(0x1234_5678, b"hello", 0x0100_0000_1234_5000);
+        assert_eq!(amiibo.application_area_id(), Some(0x1234_5678));
+        assert_eq!(&amiibo.application_area()[..6], b"hello\0");
+        assert_eq!(amiibo.application_write_counter(), 1);
+        // The version nibble of the program ID, 1, apart; 3 in its place.
+        assert_eq!(amiibo.data[APPLICATION_ID_BYTE], 1);
+        assert_eq!(
+            amiibo.data[APPLICATION_ID..APPLICATION_ID + 8],
+            0x0100_0000_3234_5000_u64.to_be_bytes()
+        );
+        let crc = crate::png::crc32(&[&amiibo.data[0x4c..0xac], &amiibo.data[0xba..0xd8]]);
+        assert_eq!(amiibo.data[0xd8..0xdc], crc.to_be_bytes());
+        amiibo.set_application_area(b"hi");
+        assert_eq!(&amiibo.application_area()[..6], b"hi\0\0\0\0");
+        assert_eq!(amiibo.application_write_counter(), 2);
+        let writes = amiibo.u16_at(WRITE_COUNTER);
+        amiibo.count_write();
+        assert_eq!(amiibo.u16_at(WRITE_COUNTER), writes.wrapping_add(1));
+        // 2024-07-15: 24 << 9 | 7 << 5 | 15.
+        amiibo.data[WRITE_DATE..WRITE_DATE + 2]
+            .copy_from_slice(&(24_u16 << 9 | 7 << 5 | 15).to_be_bytes());
+        assert_eq!(amiibo.write_date(), (2024, 7, 15));
+        amiibo.data[WRITE_DATE..WRITE_DATE + 2].fill(0);
+        assert_eq!(amiibo.write_date(), (2000, 1, 1));
     }
 
     /// Other files, sizes and keys are errors that say what is wrong.

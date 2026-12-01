@@ -9,7 +9,9 @@
 //! nfc.c), initializes it, lists the devices, and starts the detection.
 //! When the reader has an amiibo, the device finds the tag and signals
 //! its activate event; when the amiibo goes, it signals its deactivate
-//! event. A found tag gives its tag info; a mounted one its model info.
+//! event. A found tag gives its tag info; a mounted one its model info,
+//! and, with a mount of its RAM, its common info and the application area
+//! of the program, which Flush writes back to the dump of the amiibo.
 //! The states, commands and results are those of libnx (nfc.h, nfc.c) and
 //! yuzu (nfc/common/device.cpp, nfp_result.h).
 //!
@@ -19,7 +21,9 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::amiibo::Amiibo;
+use std::path::PathBuf;
+
+use crate::amiibo::{self, Amiibo, Keys};
 use crate::event::EventId;
 use crate::hid;
 use crate::hv::Error;
@@ -36,12 +40,22 @@ const fn nfp_result(description: u32) -> u32 {
     description << 9 | 115
 }
 const RESULT_DEVICE_NOT_FOUND: u32 = nfp_result(64);
+const RESULT_INVALID_ARGUMENT: u32 = nfp_result(65);
+const RESULT_WRONG_APPLICATION_AREA_SIZE: u32 = nfp_result(68);
 const RESULT_WRONG_DEVICE_STATE: u32 = nfp_result(73);
+const RESULT_WRITE_AMIIBO_FAILED: u32 = nfp_result(88);
 const RESULT_TAG_REMOVED: u32 = nfp_result(97);
+const RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED: u32 = nfp_result(128);
+const RESULT_WRONG_APPLICATION_AREA_ID: u32 = nfp_result(152);
+const RESULT_APPLICATION_AREA_EXIST: u32 = nfp_result(168);
 
-/// The size of an application area (yuzu nfp_types.h; libnx
-/// NfpCommonInfo application_area_size).
-const APPLICATION_AREA_SIZE: u32 = 0xd8;
+/// The size of an application area (libnx NfpCommonInfo
+/// application_area_size).
+const APPLICATION_AREA_SIZE: u32 = amiibo::APPLICATION_AREA_SIZE as u32;
+
+/// The mount target that includes the RAM, the owner data (libnx
+/// NfpMountTarget_Ram).
+const MOUNT_RAM: u32 = 1 << 1;
 
 // libnx NfcProtocol_TypeA and NfcTagType_Type2: an amiibo is an NTAG215.
 const PROTOCOL_TYPE_A: u32 = 1 << 0;
@@ -49,6 +63,23 @@ const TAG_TYPE_2: u32 = 1 << 1;
 
 const TAG_INFO_SIZE: usize = 0x58;
 const MODEL_INFO_SIZE: usize = 0x40;
+const COMMON_INFO_SIZE: usize = 0x40;
+
+/// The file of an amiibo, where Flush writes it: its path, and the keys
+/// that encrypt it again, if it is encrypted.
+#[derive(Clone)]
+pub struct AmiiboFile {
+    pub path: PathBuf,
+    pub keys: Option<Keys>,
+}
+
+impl std::fmt::Debug for AmiiboFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmiiboFile")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The states of a device (libnx NfpDeviceState).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +95,16 @@ pub enum DeviceState {
 /// The state that the service, the task and the host share.
 #[derive(Debug)]
 struct Shared {
-    /// The amiibo on the reader.
+    /// The amiibo on the reader, and its file.
     amiibo: Option<Amiibo>,
+    file: Option<AmiiboFile>,
+    /// The program ID of the program, for the application areas that it
+    /// makes.
+    program_id: Option<u64>,
+    /// The mount target of a mounted tag.
+    mount_target: u32,
+    /// True after OpenApplicationArea.
+    area_open: bool,
     /// True if the host changed the amiibo since the task ran.
     changed: bool,
     /// True between Initialize and Finalize.
@@ -80,6 +119,10 @@ impl Default for Shared {
     fn default() -> Shared {
         Shared {
             amiibo: None,
+            file: None,
+            program_id: None,
+            mount_target: 0,
+            area_open: false,
             changed: false,
             initialized: false,
             state: DeviceState::Initialized,
@@ -96,10 +139,12 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Puts `amiibo` on the reader, in place of the amiibo there.
-    pub fn place(&self, amiibo: Amiibo) {
+    /// Puts `amiibo` on the reader, in place of the amiibo there, with its
+    /// file, or none to keep its writes in memory.
+    pub fn place(&self, amiibo: Amiibo, file: Option<AmiiboFile>) {
         let mut shared = self.lock();
         shared.amiibo = Some(amiibo);
+        shared.file = file;
         shared.changed = true;
     }
 
@@ -107,7 +152,18 @@ impl Reader {
     pub fn remove(&self) {
         let mut shared = self.lock();
         shared.amiibo = None;
+        shared.file = None;
         shared.changed = true;
+    }
+
+    /// Sets the program ID of the program that runs, or none for an NRO.
+    pub fn set_program_id(&self, program_id: Option<u64>) {
+        self.lock().program_id = program_id;
+    }
+
+    /// The amiibo on the reader.
+    pub fn amiibo(&self) -> Option<Amiibo> {
+        self.lock().amiibo.clone()
     }
 
     /// The state of the device.
@@ -326,21 +382,28 @@ impl User {
 
     /// Mount: takes a device handle, the device type (0, an amiibo) and the
     /// mount target (ROM, RAM or both) (libnx nfpMount). A found tag is
-    /// mounted.
+    /// mounted; another device type gives InvalidArgument (yuzu
+    /// NfcDevice::Mount).
     fn mount(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
-        let device_type = request.bytes::<4>(8).map(u32::from_le_bytes);
-        if device_type != Some(0) {
+        let (Some(device_type), Some(target)) = (request.bytes::<4>(8), request.bytes::<4>(12))
+        else {
             return Err(Error::Unsupported(format!(
-                "nfp Mount of the device type {device_type:?}"
+                "nfp Mount with {} bytes of input",
+                request.data.len()
             )));
-        }
+        };
         let mut shared = match self.checked("Mount", request)? {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
+        if u32::from_le_bytes(device_type) != 0 {
+            return result(RESULT_INVALID_ARGUMENT);
+        }
         match shared.state {
             DeviceState::TagFound => {
                 shared.state = DeviceState::TagMounted;
+                shared.mount_target = u32::from_le_bytes(target);
+                shared.area_open = false;
                 result(RESULT_SUCCESS)
             }
             state => result(wrong_state(state)),
@@ -486,6 +549,188 @@ impl User {
         })
     }
 
+    /// The owner data of a tag that is mounted with its RAM, for `command`
+    /// (yuzu NfcDevice::GetCommonInfo and the commands of the application
+    /// area): TagRemoved or WrongDeviceState in another state or without
+    /// the RAM. An encrypted dump without the amiibo keys is an error.
+    fn owner_data<'a>(
+        &'a self,
+        command: &str,
+        request: &Request,
+    ) -> Result<Result<MutexGuard<'a, Shared>, u32>, Error> {
+        let shared = match self.checked(command, request)? {
+            Ok(shared) => shared,
+            Err(code) => return Ok(Err(code)),
+        };
+        if shared.state != DeviceState::TagMounted || shared.mount_target & MOUNT_RAM == 0 {
+            return Ok(Err(wrong_state(shared.state)));
+        }
+        if !shared.amiibo.as_ref().is_some_and(Amiibo::readable) {
+            return Err(Error::Unsupported(format!(
+                "nfp {command}: the amiibo dump is encrypted, and the data folder has no \
+                 amiibo keys (key_retail.bin)"
+            )));
+        }
+        Ok(Ok(shared))
+    }
+
+    /// GetCommonInfo: writes the common info (libnx NfpCommonInfo) to a
+    /// receive list buffer, as yuzu gives it (NfcDevice::GetCommonInfo):
+    /// the date of the last write, the write counter of the application
+    /// area, the version, and the size of an application area.
+    fn common_info(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let shared = match self.owner_data("GetCommonInfo", request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        let amiibo = shared.amiibo.as_ref().expect("owner_data gives an amiibo");
+        let mut info = [0; COMMON_INFO_SIZE];
+        let (year, month, day) = amiibo.write_date();
+        info[..2].copy_from_slice(&year.to_le_bytes());
+        info[2] = month;
+        info[3] = day;
+        info[4..6].copy_from_slice(&amiibo.application_write_counter().to_le_bytes());
+        info[6] = amiibo.version();
+        info[8..12].copy_from_slice(&APPLICATION_AREA_SIZE.to_le_bytes());
+        write_info("GetCommonInfo", context, request, &info)
+    }
+
+    /// OpenApplicationArea: takes a device handle and an access ID (libnx
+    /// nfpOpenApplicationArea), and opens the application area with that
+    /// ID: ApplicationAreaIsNotInitialized without an area, and
+    /// WrongApplicationAreaId for another ID (yuzu).
+    fn open_area(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let access_id = request.bytes::<4>(8).map(u32::from_le_bytes);
+        let mut shared = match self.owner_data("OpenApplicationArea", request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        match shared.amiibo.as_ref().and_then(Amiibo::application_area_id) {
+            None => result(RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED),
+            Some(id) if Some(id) != access_id => result(RESULT_WRONG_APPLICATION_AREA_ID),
+            Some(_) => {
+                shared.area_open = true;
+                result(RESULT_SUCCESS)
+            }
+        }
+    }
+
+    /// GetApplicationArea: writes the open application area to a receive
+    /// buffer, at most its size, and gives the size (yuzu).
+    fn get_area(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let shared = match self.owner_data("GetApplicationArea", request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        if !shared.area_open {
+            return result(RESULT_WRONG_DEVICE_STATE);
+        }
+        let buffer = request.receives.first().ok_or_else(|| {
+            Error::Unsupported("nfp GetApplicationArea without a receive buffer".into())
+        })?;
+        let area = shared
+            .amiibo
+            .as_ref()
+            .expect("owner_data gives an amiibo")
+            .application_area();
+        let size = area.len().min(buffer.size as usize);
+        context.write(buffer.address, &area[..size])?;
+        Ok(Reply {
+            data: (size as u32).to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
+    /// The bytes of the send buffer of `command`.
+    fn sent(command: &str, context: &mut dyn Context, request: &Request) -> Result<Vec<u8>, Error> {
+        let buffer = request
+            .sends
+            .first()
+            .ok_or_else(|| Error::Unsupported(format!("nfp {command} without a send buffer")))?;
+        let mut bytes = vec![0; buffer.size as usize];
+        context.read(buffer.address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// SetApplicationArea: writes the bytes of a send buffer to the open
+    /// application area (yuzu). More bytes than the area has are an error.
+    fn set_area(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let bytes = User::sent("SetApplicationArea", context, request)?;
+        let mut shared = match self.owner_data("SetApplicationArea", request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        if !shared.area_open {
+            return result(RESULT_WRONG_DEVICE_STATE);
+        }
+        if bytes.len() > amiibo::APPLICATION_AREA_SIZE {
+            return Err(Error::Unsupported(format!(
+                "nfp SetApplicationArea with {:#x} bytes, more than an application area",
+                bytes.len()
+            )));
+        }
+        let amiibo = shared.amiibo.as_mut().expect("owner_data gives an amiibo");
+        amiibo.set_application_area(&bytes);
+        result(RESULT_SUCCESS)
+    }
+
+    /// CreateApplicationArea: takes a device handle, an access ID and the
+    /// bytes of the area in a send buffer (libnx nfpCreateApplicationArea),
+    /// makes the application area of the program, and flushes the amiibo
+    /// (yuzu CreateApplicationArea and RecreateApplicationArea):
+    /// ApplicationAreaExist if it has one, WrongDeviceState while one is
+    /// open, and WrongApplicationAreaSize for too many bytes.
+    fn create_area(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let command = "CreateApplicationArea";
+        let access_id = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "nfp {command} with {} bytes of input",
+                    request.data.len()
+                ))
+            })?;
+        let bytes = User::sent(command, context, request)?;
+        let mut shared = match self.owner_data(command, request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        let program_id = shared.program_id.ok_or_else(|| {
+            Error::Unsupported(format!("nfp {command} for a program without a program ID"))
+        })?;
+        let amiibo = shared.amiibo.as_mut().expect("owner_data gives an amiibo");
+        if amiibo.application_area_id().is_some() {
+            return result(RESULT_APPLICATION_AREA_EXIST);
+        }
+        if shared.area_open {
+            return result(RESULT_WRONG_DEVICE_STATE);
+        }
+        if bytes.len() > amiibo::APPLICATION_AREA_SIZE {
+            return result(RESULT_WRONG_APPLICATION_AREA_SIZE);
+        }
+        let amiibo = shared.amiibo.as_mut().expect("owner_data gives an amiibo");
+        amiibo.create_application_area(access_id, &bytes, program_id);
+        result(flush(&mut shared))
+    }
+
+    /// Flush: writes the amiibo to its file, with one more write.
+    fn flush(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let mut shared = match self.owner_data("Flush", request)? {
+            Ok(shared) => shared,
+            Err(code) => return result(code),
+        };
+        result(flush(&mut shared))
+    }
+
     /// GetApplicationAreaSize: the size of an application area.
     fn application_area_size(
         &mut self,
@@ -509,6 +754,30 @@ fn wrong_state(state: DeviceState) -> u32 {
     match state {
         DeviceState::TagRemoved => RESULT_TAG_REMOVED,
         _ => RESULT_WRONG_DEVICE_STATE,
+    }
+}
+
+/// Counts a write of the mounted amiibo of `shared` and writes it to its
+/// file, as yuzu Flush does: WriteAmiiboFailed if the file cannot take it.
+/// An amiibo without a file keeps its writes in memory.
+fn flush(shared: &mut Shared) -> u32 {
+    let amiibo = shared.amiibo.as_mut().expect("a mounted tag has an amiibo");
+    amiibo.count_write();
+    let Some(file) = &shared.file else {
+        return RESULT_SUCCESS;
+    };
+    let written = amiibo
+        .save(file.keys.as_ref())
+        .and_then(|bytes| std::fs::write(&file.path, bytes).map_err(|error| error.to_string()));
+    match written {
+        Ok(()) => RESULT_SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "smac: the amiibo {} was not written: {error}",
+                file.path.display()
+            );
+            RESULT_WRITE_AMIIBO_FAILED
+        }
     }
 }
 
@@ -572,9 +841,39 @@ impl Service for User {
             handler: User::unmount,
         },
         Command {
+            id: 7,
+            name: "OpenApplicationArea",
+            handler: User::open_area,
+        },
+        Command {
+            id: 8,
+            name: "GetApplicationArea",
+            handler: User::get_area,
+        },
+        Command {
+            id: 9,
+            name: "SetApplicationArea",
+            handler: User::set_area,
+        },
+        Command {
+            id: 10,
+            name: "Flush",
+            handler: User::flush,
+        },
+        Command {
+            id: 12,
+            name: "CreateApplicationArea",
+            handler: User::create_area,
+        },
+        Command {
             id: 13,
             name: "GetTagInfo",
             handler: User::tag_info,
+        },
+        Command {
+            id: 15,
+            name: "GetCommonInfo",
+            handler: User::common_info,
         },
         Command {
             id: 16,
