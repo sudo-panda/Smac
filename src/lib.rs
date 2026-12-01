@@ -71,6 +71,8 @@ pub mod clock;
 
 pub mod tzdata;
 
+pub mod tz;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod context;
 
