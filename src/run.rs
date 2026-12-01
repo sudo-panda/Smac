@@ -258,6 +258,7 @@ mod tests {
         dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
         std::fs::write(folder.join("amiibo/figure.bin"), &dump).unwrap();
         std::fs::write(folder.join("amiibo/notes.txt"), "no").unwrap();
+        std::fs::write(folder.join("amiibo/.figure.bin.smac-new"), &dump).unwrap();
         assert_eq!(nfp::names(&folder).unwrap(), ["figure.bin"]);
         let controllers = Controllers::load(&folder, None).unwrap();
         let reader = nfp::Reader::default();

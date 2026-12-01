@@ -266,7 +266,10 @@ pub fn names(data_dir: &std::path::Path) -> Result<Vec<String>, String> {
         let entry = entry.map_err(|error| format!("{}: {error}", folder.display()))?;
         let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         let sized = (amiibo::DATA_SIZE as u64..=amiibo::TAG_SIZE as u64).contains(&size);
-        if let (true, Ok(name)) = (sized, entry.file_name().into_string()) {
+        // Hidden files, such as a new dump of Flush, are not amiibo.
+        if let (true, Ok(name)) = (sized, entry.file_name().into_string())
+            && !name.starts_with('.')
+        {
             names.push(name);
         }
     }
@@ -637,7 +640,8 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return Ok(Err(code)),
         };
-        if shared.state != DeviceState::TagMounted || shared.mount_target & MOUNT_RAM == 0 {
+        let mounted = shared.state == DeviceState::TagMounted && shared.amiibo.is_some();
+        if !mounted || shared.mount_target & MOUNT_RAM == 0 {
             return Ok(Err(wrong_state(shared.state)));
         }
         if !shared.amiibo.as_ref().is_some_and(Amiibo::readable) {
@@ -679,16 +683,25 @@ impl User {
     /// ID: ApplicationAreaIsNotInitialized without an area, and
     /// WrongApplicationAreaId for another ID (yuzu).
     fn open_area(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
-        let access_id = request.bytes::<4>(8).map(u32::from_le_bytes);
-        let mut shared = match self.owner_data("OpenApplicationArea", request)? {
+        let command = "OpenApplicationArea";
+        let access_id = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "nfp {command} with {} bytes of input",
+                    request.data.len()
+                ))
+            })?;
+        let mut shared = match self.owner_data(command, request)? {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
         match shared.amiibo.as_ref().and_then(Amiibo::application_area_id) {
             None => result(RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED),
-            Some(id) if Some(id) != access_id => result(RESULT_WRONG_APPLICATION_AREA_ID),
+            Some(id) if id != access_id => result(RESULT_WRONG_APPLICATION_AREA_ID),
             Some(_) => {
-                shared.area_open = access_id;
+                shared.area_open = Some(access_id);
                 result(RESULT_SUCCESS)
             }
         }
@@ -701,8 +714,8 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
-        if shared.area_open.is_none() {
-            return result(RESULT_WRONG_DEVICE_STATE);
+        if let Some(code) = open_area_result(&shared) {
+            return result(code);
         }
         let buffer = request.receives.first().ok_or_else(|| {
             Error::Unsupported("nfp GetApplicationArea without a receive buffer".into())
@@ -739,8 +752,8 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
-        if shared.area_open.is_none() {
-            return result(RESULT_WRONG_DEVICE_STATE);
+        if let Some(code) = open_area_result(&shared) {
+            return result(code);
         }
         if bytes.len() > amiibo::APPLICATION_AREA_SIZE {
             return Err(Error::Unsupported(format!(
@@ -832,6 +845,35 @@ fn wrong_state(state: DeviceState) -> u32 {
     }
 }
 
+/// The result of a command of the open application area if the area of
+/// the mounted amiibo is not the one that the program opened: none open
+/// gives WrongDeviceState, and an area that went
+/// ApplicationAreaIsNotInitialized, as yuzu checks them
+/// (GetApplicationArea and SetApplicationArea).
+fn open_area_result(shared: &Shared) -> Option<u32> {
+    let area = shared.amiibo.as_ref().and_then(Amiibo::application_area_id);
+    match (shared.area_open, area) {
+        (None, _) => Some(RESULT_WRONG_DEVICE_STATE),
+        (Some(open), Some(id)) if open == id => None,
+        (Some(_), Some(_)) => Some(RESULT_WRONG_DEVICE_STATE),
+        (Some(_), None) => Some(RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED),
+    }
+}
+
+/// Writes `bytes` to the file `path` through a new file next to it, which
+/// takes its place at the end, so a write that fails or stops keeps the
+/// old dump.
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let new = path.with_file_name(format!(".{name}.smac-new"));
+    std::fs::write(&new, bytes)
+        .and_then(|()| std::fs::rename(&new, path))
+        .map_err(|error| error.to_string())
+}
+
 /// Counts a write of the mounted amiibo of `shared` and writes it to its
 /// file, as yuzu Flush does: WriteAmiiboFailed if the file cannot take it.
 /// An amiibo without a file keeps its writes in memory.
@@ -843,7 +885,7 @@ fn flush(shared: &mut Shared) -> u32 {
     };
     let written = amiibo
         .save(file.keys.as_ref())
-        .and_then(|bytes| std::fs::write(&file.path, bytes).map_err(|error| error.to_string()));
+        .and_then(|bytes| replace_file(&file.path, &bytes));
     match written {
         Ok(()) => RESULT_SUCCESS,
         Err(error) => {
@@ -1068,6 +1110,39 @@ mod tests {
             amiibo.create_application_area(0xabc, b"A", 0x0100_0000_0000_1000);
         }
         amiibo
+    }
+
+    /// A file takes new bytes through a new file, which goes.
+    #[test]
+    fn flush_replaces_the_file() {
+        let folder = std::env::temp_dir().join(format!("smac-nfp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("figure.bin");
+        std::fs::write(&path, b"old").unwrap();
+        replace_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The commands of the open area check the area of the amiibo again.
+    #[test]
+    fn the_open_area_must_be_the_area_of_the_amiibo() {
+        let mut shared = Shared {
+            amiibo: Some(amiibo(true)),
+            ..Shared::default()
+        };
+        assert_eq!(open_area_result(&shared), Some(RESULT_WRONG_DEVICE_STATE));
+        shared.area_open = Some(0xabc);
+        assert_eq!(open_area_result(&shared), None);
+        shared.area_open = Some(0xdef);
+        assert_eq!(open_area_result(&shared), Some(RESULT_WRONG_DEVICE_STATE));
+        shared.amiibo = Some(amiibo(false));
+        assert_eq!(
+            open_area_result(&shared),
+            Some(RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED)
+        );
     }
 
     /// Invokes `command` of `user` with the device handle of player 1 and
