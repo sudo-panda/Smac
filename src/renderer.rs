@@ -237,6 +237,12 @@ impl Renderer {
             .ok_or_else(|| error(format!("no {width} by {height} texture")))
     }
 
+    /// Removes the frame: the renderer draws black under the user
+    /// interface. A command buffer that reads the frame keeps its texture.
+    pub fn clear_frame(&mut self) {
+        self.frame = None;
+    }
+
     /// Makes `pixels`, RGBA rows of a `width` by `height` frame, the frame
     /// that the renderer draws. It waits until the last draw of the frame
     /// before ends.

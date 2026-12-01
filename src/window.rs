@@ -41,7 +41,7 @@ use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
 /// of a libnx framebuffer and of Ryujinx's window.
-const START_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
+pub const START_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
 /// The last frame that the compositor showed, until the window draws it.
 /// Clones share it.
@@ -60,7 +60,7 @@ impl Mailbox {
 }
 
 /// The mouse button of the mappings for a button of winit, if it has one.
-fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
+pub fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
     use winit::event::MouseButton as W;
     Some(match button {
         W::Left => MouseButton::Left,
@@ -102,7 +102,7 @@ fn view_of(pointer: NonNull<c_void>) -> Retained<NSView> {
 
 /// Makes a CAMetalLayer the layer of the view of `window`, for the device
 /// of `renderer`.
-fn attach_layer(
+pub fn attach_layer(
     window: &dyn Window,
     renderer: &Renderer,
 ) -> Result<Retained<CAMetalLayer>, String> {
@@ -126,7 +126,7 @@ fn attach_layer(
 
 /// Gives `layer` the scale and the size in pixels of the surface of
 /// `window`.
-fn fit_layer(layer: &CAMetalLayer, window: &dyn Window) {
+pub fn fit_layer(layer: &CAMetalLayer, window: &dyn Window) {
     let size = window.surface_size();
     layer.setContentsScale(window.scale_factor());
     layer.setDrawableSize(NSSize::new(f64::from(size.width), f64::from(size.height)));
