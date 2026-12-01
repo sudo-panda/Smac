@@ -494,11 +494,12 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u and pl:u.
+    /// time:u, pl:u and set:sys.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::pl::PlatformServiceManager>();
+        registry.register::<crate::set_sys::SystemSettingsServer>();
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);

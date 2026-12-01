@@ -374,6 +374,27 @@ mod needs_devkitpro {
             "........#.....",
         ];
 
+        /// firmware gets the firmware version from set:sys with
+        /// GetFirmwareVersion2 (4, which libnx setsysGetFirmwareVersion sends
+        /// on 3.0.0+) and GetFirmwareVersion (3). Both write the version
+        /// that Smac makes (smac::set_sys::firmware_version) to the pointer
+        /// buffer.
+        #[test]
+        fn firmware_gets_the_firmware_version() {
+            let run = run_nro(&homebrew::nro("firmware")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let fields = "result 0x0, 20.0.0 rev 0.0, NX, hash \"\", 20.0.0, \
+                          NintendoSDK Firmware for NX 20.0.0-0.0";
+            assert_eq!(
+                run.debug_output,
+                [
+                    format!("GetFirmwareVersion2: {fields}"),
+                    format!("GetFirmwareVersion: {fields}"),
+                ]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {

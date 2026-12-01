@@ -69,6 +69,9 @@ pub mod time;
 pub mod pl;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod set_sys;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
 
 pub mod version;
