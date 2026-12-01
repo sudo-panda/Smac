@@ -142,6 +142,13 @@ impl Keyboard {
         self.input.set(self.state());
     }
 
+    /// Releases all the keys, for example when the window loses the
+    /// focus and gets no more key events.
+    pub fn release_all(&mut self) {
+        self.pressed.clear();
+        self.input.set(self.state());
+    }
+
     /// The state of the controller for the pressed keys.
     pub fn state(&self) -> PadState {
         let mut buttons = BUTTONS
@@ -271,6 +278,16 @@ mod tests {
         assert_eq!(state.stick_r, (23168, -23169));
         // StickLUp, StickRRight and StickRDown.
         assert_eq!(state.buttons, 1 << 17 | 1 << 22 | 1 << 23);
+    }
+
+    #[test]
+    fn release_all_releases_the_buttons_and_sticks() {
+        let input = Input::default();
+        let mut keyboard = Keyboard::new(input.clone());
+        press(&mut keyboard, Key::Z);
+        press(&mut keyboard, Key::W);
+        keyboard.release_all();
+        assert_eq!(input.get(), PadState::default());
     }
 
     #[test]

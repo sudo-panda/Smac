@@ -85,7 +85,8 @@ mod needs_devkitpro {
         use smac::keyboard::{Key, KeyEvent};
 
         use super::super::common::{
-            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_keys, run_program,
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
+            run_nro_with_keys, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -448,6 +449,131 @@ mod needs_devkitpro {
                     "buttons 0x0, left 0 0, right 0 0",
                     "buttons 0x400, left 0 0, right 0 0",
                     "buttons 0x0, left 0 0, right 0 0",
+                ]
+            );
+        }
+
+        /// transfer_memory creates a transfer memory with no permission
+        /// (svcCreateTransferMemory, 0x15), as libnx nvInitialize does: its
+        /// pages have no permission and the Locked attribute (1). Then the
+        /// Result codes, as Eden gives them (svc/svc_transfer_memory.cpp):
+        ///
+        /// 1. an address that is not page aligned: InvalidAddress (0xcc01);
+        /// 2. no size: InvalidSize (0xca01);
+        /// 3. read, write and execute: InvalidNewMemoryPermission (0xd801);
+        /// 4. pages that are locked: InvalidCurrentMemory (0xd401);
+        /// 5. svcCloseHandle of the transfer memory: success.
+        ///
+        /// After the close, the pages are read and write (3) again, without
+        /// attributes, part of the heap block, and the program writes to
+        /// them.
+        #[test]
+        fn transfer_memory_locks_its_pages_until_the_close() {
+            let run = run_nro(&homebrew::nro("transfer_memory")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "locked: size 0x4000, permission 0, attribute 1",
+                    "results: 0xcc01 0xca01 0xd801 0xd401 0x0",
+                    "unlocked: permission 3, attribute 0",
+                ]
+            );
+        }
+
+        /// nvmap initializes nvdrv as libnx nvInitialize does (a transfer
+        /// memory, Initialize 3, a clone of the session), opens /dev/nvmap and
+        /// /dev/nvhost-ctrl (Open 0), and creates an nvmap object with libnx
+        /// nvMapCreate (Ioctl 1: Create, Alloc, GetId): handle 4, with the ID
+        /// of its handle, as in Ryujinx. nvMapLoadRemote opens it by its ID
+        /// (FromId) and reads its size and kind (Param): 0x10000 bytes, kind
+        /// Pitch (0). Then it closes the objects (Free), the devices (Close)
+        /// and nvdrv, which waits for its transfer memory to unlock.
+        #[test]
+        fn nvmap_creates_an_object_for_a_buffer() {
+            let run = run_nro(&homebrew::nro("nvmap")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "init: result 0x0",
+                    "create: result 0x0, handle 4, id 4",
+                    "remote: result 0x0, handle 4, size 0x10000, kind 0",
+                    "closed",
+                ]
+            );
+        }
+
+        /// The pixel of frame `frame` at (x, y) of the test homebrew display:
+        /// red is the low byte of x, green the low byte of y, and blue has the
+        /// high bits of x, y and the frame.
+        fn display_pattern(x: u32, y: u32, frame: u32) -> [u8; 4] {
+            let blue = x >> 8 | (y >> 8) << 3 | frame << 5;
+            [x as u8, y as u8, blue as u8, 0xff]
+        }
+
+        /// display opens the default display of vi:u (display 0), creates a
+        /// stray layer (layer 1, binder 1) and its window, and makes a libnx
+        /// framebuffer of two 1280 by 720 buffers with a linear buffer. It
+        /// draws a pattern into four frames; libnx converts each one to the
+        /// block-linear layout and queues it. The compositor shows them in
+        /// order, as RGBA rows. The dequeues of frames 3 and 4 wait until the
+        /// compositor releases frames 1 and 2, so it shows at least those
+        /// two before the program ends.
+        #[test]
+        fn display_shows_the_frames_of_a_framebuffer() {
+            let (run, frames) = run_nro_with_frames(&homebrew::nro("display")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "window: result 0x0, display 0, layer 1, binder 1",
+                    "framebuffer: result 0x0",
+                    "frame 0 queued",
+                    "frame 1 queued",
+                    "frame 2 queued",
+                    "frame 3 queued",
+                    "closed",
+                ]
+            );
+            assert!((2..=4).contains(&frames.len()), "{} frames", frames.len());
+            for (index, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.number, index as u64 + 1);
+                assert_eq!((frame.width, frame.height), (1280, 720));
+                let expected: Vec<u8> = (0..720)
+                    .flat_map(|y| (0..1280).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| display_pattern(x, y, index as u32))
+                    .collect();
+                assert!(frame.rgba() == expected, "frame {} differs", frame.number);
+            }
+        }
+
+        /// event gets a readable event from smac:t, and waits for it with
+        /// svcWaitSynchronization (0x18):
+        ///
+        /// 1. not signaled, with a timeout of 0: TimedOut (0xea01);
+        /// 2. after the service signals it: success, index 0;
+        /// 3. svcResetSignal (0x17): success;
+        /// 4. again, not signaled: InvalidState (0xfa01, Eden
+        ///    KReadableEvent::Reset);
+        /// 5. no handle: InvalidHandle (0xe401).
+        ///
+        /// Then a second thread waits for the event, and wakes when the main
+        /// thread has the service signal it.
+        #[test]
+        fn event_wakes_its_waiting_threads() {
+            let run = run_nro(&homebrew::nro("event")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "results: 0xea01 0x0 0x0 0xfa01 0xe401, index 0",
+                    "signal",
+                    "waiter: result 0x0, index 0",
                 ]
             );
         }

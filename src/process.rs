@@ -338,6 +338,19 @@ impl<'vm> ProcessMemory<'vm> {
         lock(&self.tables).root()
     }
 
+    /// Gives the pages of `size` bytes at `va` the access of `permission`
+    /// for EL0, and writes the tables. The memory map has the permission
+    /// already.
+    fn protect(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
+        let access = permission
+            .user_access()
+            .expect("the memory map accepts only permissions with an access");
+        let mut tables = lock(&self.tables);
+        tables.protect(va, size, access).map_err(Error::Map)?;
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
     /// Calls `copy` with the IPA, the block and the range in the buffer for
     /// each piece of `len` bytes at `va`, a piece for each page. Gives
     /// `invalid` if a page is not mapped, if `allowed` is false for its
@@ -589,6 +602,25 @@ impl UserMemory for ProcessMemory<'_> {
         let block = &mut blocks.shared[id.0];
         let ipa = block.ipa() + offset;
         block.update_words(ipa, words).map(|_| ())
+    }
+
+    fn lock_transfer_memory(
+        &self,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error> {
+        if let Err(result) = lock(&self.map).lock_for_transfer(va, size, permission) {
+            return Ok(result);
+        }
+        self.protect(va, size, permission)
+    }
+
+    fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        if let Err(result) = lock(&self.map).unlock_for_transfer(va, size) {
+            return Ok(result);
+        }
+        self.protect(va, size, Permission::READ_WRITE)
     }
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {

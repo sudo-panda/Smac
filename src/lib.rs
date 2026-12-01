@@ -34,6 +34,8 @@ pub mod program;
 
 pub mod nup;
 
+pub mod png;
+
 pub mod romfs;
 
 pub mod layout;
@@ -62,6 +64,26 @@ pub mod sessions;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod shared_memory;
 
+pub mod event;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod parcel;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod buffer_queue;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod vi;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod compositor;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod renderer;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod window;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod time;
 
@@ -76,6 +98,9 @@ pub mod hid;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod keyboard;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod nvdrv;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;

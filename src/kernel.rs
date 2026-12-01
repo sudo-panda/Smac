@@ -14,7 +14,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
+use crate::compositor::{self, Screen};
 use crate::context::ThreadContext;
+use crate::event::{EventId, Events};
 use crate::handle_table::{HandleTable, Object};
 use crate::hid;
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
@@ -78,6 +80,15 @@ pub const SVC_UNMAP_MEMORY: u16 = 0x05;
 /// Result code.
 pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
 pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
+
+/// svcResetSignal (`svc 0x17` in libnx svc.s): W0 is the handle of a
+/// readable event. W0 returns a Result code.
+pub const SVC_RESET_SIGNAL: u16 = 0x17;
+
+/// svcCreateTransferMemory (`svc 0x15` in libnx svc.s): X1 is the address,
+/// X2 the size and W3 the permission. W0 returns a Result code, and W1 the
+/// handle.
+pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
 
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
@@ -293,6 +304,19 @@ pub trait UserMemory {
         offset: u64,
         words: &[u64],
     ) -> Result<(), Error>;
+
+    /// The memory part of svcCreateTransferMemory: locks `size` bytes at
+    /// `va` with `permission` for the process, and gives the Result code.
+    fn lock_transfer_memory(
+        &self,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error>;
+
+    /// Unlocks the memory of a transfer memory that closed, and gives the
+    /// Result code.
+    fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -367,6 +391,19 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     ) -> Result<(), Error> {
         (**self).update_shared_memory(id, offset, words)
     }
+
+    fn lock_transfer_memory(
+        &self,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error> {
+        (**self).lock_transfer_memory(va, size, permission)
+    }
+
+    fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        (**self).unlock_transfer_memory(va, size)
+    }
 }
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
@@ -416,6 +453,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_MAP_SHARED_MEMORY => "MapSharedMemory",
         SVC_UNMAP_SHARED_MEMORY => "UnmapSharedMemory",
+        SVC_CREATE_TRANSFER_MEMORY => "CreateTransferMemory",
+        SVC_RESET_SIGNAL => "ResetSignal",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
@@ -439,15 +478,23 @@ const CPSR_EL1H: u64 = 0x3c5;
 /// The main thread, which the loader starts.
 pub const MAIN_THREAD: ThreadId = ThreadId(1);
 
+/// An object that a thread can wait for with svcWaitSynchronization: a
+/// thread, which signals when it exits, or an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waitable {
+    Thread(ThreadId),
+    Event(EventId),
+}
+
 /// The kernel data of a thread.
 struct Thread {
     /// The context of the thread while no core runs it.
     context: Option<ThreadContext>,
     /// When a waiting thread wakes, if no object signals first.
     deadline: Option<Instant>,
-    /// The threads that a thread in svcWaitSynchronization waits for, in
+    /// The objects that a thread in svcWaitSynchronization waits for, in
     /// the order of its handles.
-    waits_for: Option<Vec<ThreadId>>,
+    waits_for: Option<Vec<Waitable>>,
     /// When the thread began its wait, as an order among the waits.
     wait_order: u64,
     /// The address of the thread-local region.
@@ -511,16 +558,35 @@ pub struct Kernel<M> {
     entropy: Option<[u64; 4]>,
     tasks: Vec<PeriodicTask>,
     hid_input: hid::Input,
+    events: Events,
+    screen: Screen,
 }
 
-/// What a periodic task can use: the memory of the process and the
-/// shared memory of the services.
+/// What a periodic task can use: the memory of the process, the shared
+/// memory and the events of the services.
 pub struct TaskContext<'a> {
     memory: &'a dyn UserMemory,
     shared_memories: &'a SharedMemories,
+    events: &'a mut Events,
 }
 
 impl TaskContext<'_> {
+    /// Copies the bytes at the guest virtual address `address` into
+    /// `bytes`.
+    pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        self.memory.read(address, bytes)
+    }
+
+    /// Signals the event `id`: the threads that wait for it wake after the
+    /// tasks.
+    pub fn signal_event(&mut self, id: EventId) {
+        self.events.signal(id);
+    }
+
+    pub fn clear_event(&mut self, id: EventId) {
+        self.events.reset(id);
+    }
+
     /// Writes `words` at `offset` of the shared memory `name`, as
     /// `UserMemory::update_shared_memory` does. False if no service has
     /// created that shared memory yet.
@@ -541,7 +607,7 @@ impl TaskContext<'_> {
 /// A task that the timer of the run calls at a fixed period, for example
 /// the update of the controllers in the shared memory of hid. An error
 /// ends the run.
-pub type Task = Box<dyn FnMut(&TaskContext<'_>) -> Result<(), Error> + Send>;
+pub type Task = Box<dyn FnMut(&mut TaskContext<'_>) -> Result<(), Error> + Send>;
 
 struct PeriodicTask {
     period: Duration,
@@ -555,7 +621,7 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, and hid with its update task.
+    /// time:u, pl:u, set:sys, hid with its update task, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -563,6 +629,12 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
         let hid_task = hid::register(&mut registry, &hid_input);
+        let nvmap = crate::nvdrv::Nvmap::default();
+        crate::nvdrv::register(&mut registry, &nvmap);
+        let display = crate::vi::Display::default();
+        crate::vi::register(&mut registry, &display);
+        let screen = Screen::default();
+        let compositor = compositor::task(&display, &nvmap, &screen);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
@@ -601,9 +673,17 @@ impl<M: UserMemory> Kernel<M> {
             entropy: None,
             tasks: Vec::new(),
             hid_input,
+            events: Events::default(),
+            screen,
         };
         kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
+        kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel
+    }
+
+    /// The screen of the process, where the compositor sends its frames.
+    pub fn screen(&self) -> Screen {
+        self.screen.clone()
     }
 
     /// The controller input of hid, which a host input source sets.
@@ -624,18 +704,23 @@ impl<M: UserMemory> Kernel<M> {
     /// Runs the periodic tasks that are due at `now`. A task runs once
     /// even if it is late by more periods, and then runs again one period
     /// after the time it was due, or one period after `now` if that time
-    /// passed too.
+    /// passed too. Then the threads that wait for the events that the tasks
+    /// signaled wake.
     pub fn run_due_tasks(&mut self, now: Instant) -> Result<(), Error> {
-        let context = TaskContext {
+        let mut context = TaskContext {
             memory: &self.memory,
             shared_memories: &self.shared_memories,
+            events: &mut self.events,
         };
         for task in self.tasks.iter_mut().filter(|task| task.next <= now) {
-            (task.run)(&context)?;
+            (task.run)(&mut context)?;
             task.next += task.period;
             if task.next <= now {
                 task.next = now + task.period;
             }
+        }
+        for event in self.events.take_newly_signaled() {
+            self.wake_waiters(Waitable::Event(event));
         }
         Ok(())
     }
@@ -775,6 +860,52 @@ impl<M: UserMemory> Kernel<M> {
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
         vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// svcCreateTransferMemory, with the checks of Eden in their order
+    /// (svc/svc_transfer_memory.cpp, CreateTransferMemory; KTransferMemory):
+    /// address and size alignment, wrap, a permission of none, read or read
+    /// and write, then the lock of the memory, then the handle.
+    fn create_transfer_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?;
+        let permission = Permission(vcpu.reg(Reg::x(3))? as u32);
+        let (result, handle) = if !address.is_multiple_of(mmu::GRANULE) {
+            (RESULT_INVALID_ADDRESS, 0)
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            (RESULT_INVALID_SIZE, 0)
+        } else if address.checked_add(size).is_none() {
+            (RESULT_INVALID_CURRENT_MEMORY, 0)
+        } else if !matches!(
+            // IsValidTransferMemoryPermission.
+            permission,
+            Permission::NONE | Permission::READ | Permission::READ_WRITE
+        ) {
+            (RESULT_INVALID_NEW_MEMORY_PERMISSION, 0)
+        } else {
+            match self
+                .memory
+                .lock_transfer_memory(address, size, permission)?
+            {
+                RESULT_SUCCESS => {
+                    match self.handles.add(Object::TransferMemory { address, size }) {
+                        Some(handle) => (RESULT_SUCCESS, handle),
+                        None => {
+                            self.memory.unlock_transfer_memory(address, size)?;
+                            (RESULT_HANDLE_TABLE_FULL, 0)
+                        }
+                    }
+                }
+                result => (result, 0),
+            }
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        vcpu.set_reg(Reg::x(1), handle.into())?;
         Ok(Control::Continue)
     }
 
@@ -1001,15 +1132,20 @@ impl<M: UserMemory> Kernel<M> {
     }
 
     /// Wakes the threads that wait for thread `id`: an exited thread
-    /// signals (Ryujinx KThread.IsSignaled). Each one gets success and the
-    /// index of its first handle of `id`.
+    /// signals (Ryujinx KThread.IsSignaled).
     fn signal_exit(&mut self, id: ThreadId) {
+        self.wake_waiters(Waitable::Thread(id));
+    }
+
+    /// Wakes the threads that wait for `object`, which signaled. Each one
+    /// gets success and the index of its first handle of `object`.
+    fn wake_waiters(&mut self, object: Waitable) {
         let mut woken = Vec::new();
         for (&waiter, thread) in &mut self.threads {
             let Some(index) = thread
                 .waits_for
                 .as_ref()
-                .and_then(|threads| threads.iter().position(|&thread| thread == id))
+                .and_then(|objects| objects.iter().position(|&waits| waits == object))
             else {
                 continue;
             };
@@ -1026,8 +1162,8 @@ impl<M: UserMemory> Kernel<M> {
         }
     }
 
-    /// Waits until one of the threads of the handles exits, or until the
-    /// timeout. The checks, their order and the timeout rules are those of
+    /// Waits until one of the objects of the handles signals (a thread that
+    /// exits, or an event), or until the timeout. The checks, their order and the timeout rules are those of
     /// Ryujinx (Syscall.cs, WaitSynchronization, and KSynchronization.cs,
     /// WaitFor): a timeout of zero does not wait, and a negative one waits
     /// with no limit. A handle of an object that does not signal, such as a
@@ -1046,16 +1182,25 @@ impl<M: UserMemory> Kernel<M> {
             }
             Err(error) => return Err(error),
         };
-        let mut threads = Vec::new();
+        let mut objects = Vec::new();
         let (handles, _) = bytes.as_chunks::<4>();
         for &handle in handles {
-            match self.handles.thread(u32::from_le_bytes(handle)) {
-                Some(id) => threads.push(id),
-                None => return continue_with(vcpu, RESULT_INVALID_HANDLE),
-            }
+            let handle = u32::from_le_bytes(handle);
+            let object = match (
+                self.handles.thread(handle),
+                self.handles.readable_event(handle),
+            ) {
+                (Some(id), _) => Waitable::Thread(id),
+                (_, Some(id)) => Waitable::Event(id),
+                _ => return continue_with(vcpu, RESULT_INVALID_HANDLE),
+            };
+            objects.push(object);
         }
-        let exited = |&id: &ThreadId| self.scheduler.state(id) == Some(State::Exited);
-        if let Some(index) = threads.iter().position(exited) {
+        let signaled = |object: &Waitable| match *object {
+            Waitable::Thread(id) => self.scheduler.state(id) == Some(State::Exited),
+            Waitable::Event(id) => self.events.is_signaled(id),
+        };
+        if let Some(index) = objects.iter().position(signaled) {
             vcpu.set_reg(Reg::x(1), index as u64)?;
             return continue_with(vcpu, RESULT_SUCCESS);
         }
@@ -1066,11 +1211,25 @@ impl<M: UserMemory> Kernel<M> {
         }
         let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
         let id = self.switch_out(vcpu, core, State::Waiting)?;
-        self.begin_wait(id, Some(threads), deadline);
+        self.begin_wait(id, Some(objects), deadline);
         Ok(Next::Switch)
     }
 
-    /// Starts the wait of thread `id`, after `switch_out`: for the threads
+    /// svcResetSignal: clears the readable event of the handle in W0. As in
+    /// Eden (KReadableEvent::Reset), an event that is not signaled gives
+    /// InvalidState; another handle gives InvalidHandle.
+    fn reset_signal(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let result = match self.handles.readable_event(handle) {
+            None => RESULT_INVALID_HANDLE,
+            Some(id) if self.events.reset(id) => RESULT_SUCCESS,
+            Some(_) => RESULT_INVALID_STATE,
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// Starts the wait of thread `id`, after `switch_out`: for the objects
     /// `waits_for` of svcWaitSynchronization, and until `deadline`. Threads
     /// that wake together wake in the order in which they began to wait,
     /// as in yuzu (KSynchronizationObject::NotifyAvailable goes through
@@ -1078,7 +1237,7 @@ impl<M: UserMemory> Kernel<M> {
     fn begin_wait(
         &mut self,
         id: ThreadId,
-        waits_for: Option<Vec<ThreadId>>,
+        waits_for: Option<Vec<Waitable>>,
         deadline: Option<Instant>,
     ) {
         let thread = self.threads.get_mut(&id).unwrap();
@@ -1257,6 +1416,8 @@ impl<M: UserMemory> Kernel<M> {
             SVC_UNMAP_SHARED_MEMORY => {
                 self.map_or_unmap_shared_memory(vcpu, /* map= */ false)?
             }
+            SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(vcpu)?,
+            SVC_RESET_SIGNAL => self.reset_signal(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
@@ -1303,6 +1464,22 @@ impl<M: UserMemory> Kernel<M> {
             // for the life of the process, also where the process mapped
             // it.
             Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
+            // The services keep their events.
+            Some(Object::ReadableEvent(_)) => RESULT_SUCCESS,
+            // The services do not keep transfer memory, so the handle is
+            // its last reference, and its memory unlocks (Eden
+            // KTransferMemory::Finalize).
+            Some(Object::TransferMemory { address, size }) => {
+                let result = self.memory.unlock_transfer_memory(address, size)?;
+                if result != RESULT_SUCCESS {
+                    return Err(Error::Unsupported(format!(
+                        "the unlock of the transfer memory at {address:#x} gives {result:#x}"
+                    )));
+                }
+                // The page tables changed: return through the TLB flush stub.
+                vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+                RESULT_SUCCESS
+            }
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -1361,10 +1538,14 @@ impl<M: UserMemory> Kernel<M> {
             registry: &self.registry,
             shared_memories: &mut self.shared_memories,
             clock: self.clock,
+            events: &mut self.events,
         };
         let outcome = self
             .sessions
             .request(id, &message, PROCESS_ID, server, trace)?;
+        for event in self.events.take_newly_signaled() {
+            self.wake_waiters(Waitable::Event(event));
+        }
         let result = match outcome {
             Outcome::Reply(reply) => {
                 self.memory.write(tls, reply.as_ref())?;
@@ -1664,6 +1845,14 @@ mod tests {
         ) -> Result<(), Error> {
             self.updates.borrow_mut().push((id, offset, words.to_vec()));
             Ok(())
+        }
+
+        fn lock_transfer_memory(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
         }
     }
 

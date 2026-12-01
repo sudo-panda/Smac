@@ -42,6 +42,9 @@ const ATTRIBUTE_ALL: u32 = 0x7f;
 const FLAG_CAN_REPROTECT: u32 = 1 << 8;
 /// MemoryState bit 15: svcMapMemory can map the memory to another place.
 const FLAG_CAN_ALIAS: u32 = 1 << 15;
+/// MemoryState bit 17: svcCreateTransferMemory can lock the memory (Eden
+/// k_memory_block.h, FlagCanTransfer).
+const FLAG_CAN_TRANSFER: u32 = 1 << 17;
 /// MemoryState bit 24: svcSetMemoryAttribute can change Uncached.
 const FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
 /// MemoryState bit 27 ([17.0.0+]): svcSetMemoryAttribute can set
@@ -645,6 +648,66 @@ impl MemoryMap {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
         self.unmap(address, end);
+        Ok(())
+    }
+
+    /// The memory part of svcCreateTransferMemory: locks the `size` bytes at
+    /// `address` for a transfer memory, with `permission` for the process,
+    /// or gives the Result code of the error. As in Eden
+    /// (k_page_table_base.cpp, LockForTransferMemory and
+    /// LockMemoryAndOpen): the range must be in the address space, with a
+    /// state that can transfer, read and write permission and no
+    /// attributes; then it gets `permission` and the Locked attribute.
+    pub fn lock_for_transfer(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<(), u32> {
+        let end = address
+            .checked_add(size)
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let transferable = RangeCheck {
+            state_mask: FLAG_CAN_TRANSFER,
+            state: FLAG_CAN_TRANSFER,
+            permission_mask: PERMISSION_ALL,
+            permission: Permission::READ_WRITE.0,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: 0,
+            attribute_ignored: 0,
+        };
+        if !self.contains(address, end) || !self.check_range(address, end, transferable) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.change(address, end, |block| {
+            block.permission = permission;
+            block.attribute |= ATTRIBUTE_LOCKED;
+        });
+        Ok(())
+    }
+
+    /// Unlocks the `size` bytes at `address` of a transfer memory that
+    /// closed: they get read and write permission again, without the
+    /// Locked attribute (Eden, UnlockForTransferMemory). The range must have
+    /// a state that can transfer and only the Locked attribute.
+    pub fn unlock_for_transfer(&mut self, address: u64, size: u64) -> Result<(), u32> {
+        let end = address
+            .checked_add(size)
+            .ok_or(RESULT_INVALID_CURRENT_MEMORY)?;
+        let locked = RangeCheck {
+            state_mask: FLAG_CAN_TRANSFER,
+            state: FLAG_CAN_TRANSFER,
+            attribute_mask: ATTRIBUTE_ALL,
+            attribute: ATTRIBUTE_LOCKED,
+            ..RangeCheck::ANY
+        };
+        if !self.contains(address, end) || !self.check_range(address, end, locked) {
+            return Err(RESULT_INVALID_CURRENT_MEMORY);
+        }
+        self.change(address, end, |block| {
+            block.permission = Permission::READ_WRITE;
+            block.attribute &= !ATTRIBUTE_LOCKED;
+        });
         Ok(())
     }
 
@@ -1348,6 +1411,38 @@ mod tests {
         });
         assert_eq!(map.unmap_shared_memory(address, 0x2000, unexpected), error);
         assert_eq!(map.query(address).state, MemoryState::SHARED);
+    }
+
+    /// Transfer memory locks heap pages with the new permission, and the
+    /// unlock gives read and write back.
+    #[test]
+    fn transfer_memory_locks_and_unlocks_heap_pages() {
+        let mut map = heap_map();
+        let heap = REGIONS.heap.start;
+        map.lock_for_transfer(heap, 0x2000, Permission::NONE)
+            .unwrap();
+        let info = map.query(heap);
+        assert_eq!((info.address, info.size), (heap, 0x2000));
+        assert_eq!(
+            (info.permission, info.attribute),
+            (Permission::NONE, ATTRIBUTE_LOCKED)
+        );
+        assert_eq!(info.state, MemoryState::NORMAL);
+        // Locked pages, code pages and free pages cannot be locked again.
+        let error = Err(0xd401);
+        assert_eq!(map.lock_for_transfer(heap, 0x1000, Permission::READ), error);
+        assert_eq!(
+            map.lock_for_transfer(0x1000_0000, 0x1000, Permission::READ),
+            error
+        );
+        assert_eq!(
+            map.lock_for_transfer(heap + 0x4000, 0x1000, Permission::READ),
+            error
+        );
+        map.unlock_for_transfer(heap, 0x2000).unwrap();
+        assert_eq!(range(&map, heap), (heap, 0x4000));
+        assert_eq!(map.query(heap).permission, Permission::READ_WRITE);
+        assert_eq!(map.unlock_for_transfer(heap, 0x2000), error);
     }
 
     #[test]

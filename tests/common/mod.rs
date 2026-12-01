@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use smac::compositor::Frame;
 use smac::context::ThreadContext;
 use smac::cores;
+use smac::event::EventId;
 use smac::fsp;
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
@@ -379,14 +381,36 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// takes a u32 and gives it plus one. Command 2 (SharedMemory) gives a
 /// copy handle to its shared memory: `TEST_SHARED_MEMORY_SIZE` bytes that
 /// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
-/// It has no other command.
+/// Command 3 (Event) gives a copy handle to the event of the session, and
+/// command 4 (Signal) signals it. It has no other command.
 #[derive(Default)]
-pub struct AddOne;
+pub struct AddOne {
+    event: Option<EventId>,
+}
 
 pub const TEST_SHARED_MEMORY_SIZE: u64 = 0x8000;
 pub const TEST_SHARED_MEMORY_TEXT: &str = "Hello from the shared memory of smac:t.";
 
 impl AddOne {
+    /// The event of the session, which the first use creates.
+    fn event_of(&mut self, context: &mut dyn Context) -> EventId {
+        *self.event.get_or_insert_with(|| context.create_event())
+    }
+
+    fn event(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    fn signal(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        context.signal_event(event);
+        Ok(Reply::default())
+    }
+
     fn shared_memory(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         let contents = || format!("{TEST_SHARED_MEMORY_TEXT}\0").into_bytes();
         let handle = context.shared_memory(
@@ -423,6 +447,16 @@ impl Service for AddOne {
             name: "SharedMemory",
             handler: AddOne::shared_memory,
         },
+        Command {
+            id: 3,
+            name: "Event",
+            handler: AddOne::event,
+        },
+        Command {
+            id: 4,
+            name: "Signal",
+            handler: AddOne::signal,
+        },
     ];
 }
 
@@ -442,6 +476,20 @@ pub fn run_nro_with(
 ) -> Result<(Run, Vec<String>), Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
     run_image(&image, trace, limit)
+}
+
+/// Like `run_nro`, and gives the frames that the compositor shows.
+pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let (run, _) = run_image_with(&image, Trace::default(), DEADLINE, move |kernel| {
+        kernel
+            .screen()
+            .set_sink(move |frame| sink.lock().unwrap().push(frame));
+    })?;
+    let frames = std::mem::take(&mut *frames.lock().unwrap());
+    Ok((run, frames))
 }
 
 /// Like `run_nro`, with key events of the host keyboard (smac::keyboard).

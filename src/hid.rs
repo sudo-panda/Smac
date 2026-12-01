@@ -144,7 +144,7 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
     });
     let mut npad = Npad::default();
     let input = input.clone();
-    Box::new(move |context: &TaskContext<'_>| {
+    Box::new(move |context: &mut TaskContext<'_>| {
         let shared = input.lock();
         if !shared.active {
             return Ok(());
@@ -560,6 +560,22 @@ mod tests {
 
         fn uptime(&self) -> Duration {
             unreachable!()
+        }
+
+        fn create_event(&mut self) -> crate::event::EventId {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn clear_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
         }
 
         fn shared_memory(
