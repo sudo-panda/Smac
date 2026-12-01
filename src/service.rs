@@ -84,6 +84,10 @@ pub trait Context {
     /// handle, or `None` if no service has the name. An error stops the
     /// run.
     fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error>;
+
+    /// Gives `object` to the client as the next output object of the
+    /// reply: a new session, or a new object of the domain.
+    fn output_object(&mut self, object: Box<dyn Session>);
 }
 
 /// The services that sessions can open, by name.
@@ -141,6 +145,8 @@ mod tests {
         fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
             Ok(None)
         }
+
+        fn output_object(&mut self, _: Box<dyn Session>) {}
     }
 
     fn request(command: u32) -> Request {

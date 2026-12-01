@@ -50,6 +50,9 @@ pub mod sm;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod handle_table;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod sessions;
+
 pub mod version;
 
 pub mod clock;

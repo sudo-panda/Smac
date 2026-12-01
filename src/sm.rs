@@ -101,6 +101,8 @@ mod tests {
                 0xff + self.opened
             }))
         }
+
+        fn output_object(&mut self, _: Box<dyn Session>) {}
     }
 
     fn request(command: u32, data: &[u8]) -> Request {

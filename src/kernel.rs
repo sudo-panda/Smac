@@ -15,12 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
 use crate::context::ThreadContext;
-use crate::handle_table::{self, HandleTable, Object};
+use crate::handle_table::{HandleTable, Object};
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
-use crate::ipc::{
-    MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL, TYPE_CONTROL_WITH_CONTEXT,
-    parse_request, reply_message,
-};
+use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
@@ -28,7 +25,8 @@ use crate::loader::{
 use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE, RESULT_OUT_OF_MEMORY};
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
-use crate::service::{Context, Registry, Service, Session};
+use crate::service::{Registry, Service};
+use crate::sessions::{Outcome, Sessions};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
@@ -343,22 +341,6 @@ fn svc_name(number: u16) -> Option<&'static str> {
     })
 }
 
-/// The trace line for an IPC message to `service`: the message type, and
-/// for a request the command name and ID.
-fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
-    let name = service.service_name();
-    match request.message_type {
-        TYPE_CLOSE => format!("ipc {name} close"),
-        TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
-            format!("ipc {name} control command {}", request.command)
-        }
-        _ => {
-            let command = service.command_name(request.command).unwrap_or("?");
-            format!("ipc {name} {command} ({})", request.command)
-        }
-    }
-}
-
 /// EL1h with D, A, I and F masked: the state of a vCPU at the EL1 code that
 /// enters a thread.
 const CPSR_EL1H: u64 = 0x3c5;
@@ -419,6 +401,7 @@ pub struct Kernel<M> {
     /// thread became runnable, or a thread got a deadline.
     wakeup: bool,
     handles: HandleTable,
+    sessions: Sessions,
     registry: Registry,
     debug_output: VecDeque<String>,
     exited: bool,
@@ -460,6 +443,7 @@ impl<M: UserMemory> Kernel<M> {
             settings,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
+            sessions: Sessions::default(),
             registry: Registry::default(),
             debug_output: VecDeque::new(),
             exited: false,
@@ -1053,7 +1037,10 @@ impl<M: UserMemory> Kernel<M> {
                 }
                 RESULT_SUCCESS
             }
-            Some(Object::Session(_)) => RESULT_SUCCESS,
+            Some(Object::Session(id)) => {
+                self.sessions.close_handle(id);
+                RESULT_SUCCESS
+            }
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -1080,10 +1067,9 @@ impl<M: UserMemory> Kernel<M> {
         if name != Sm::NAME {
             return Err(Error::Unimplemented(format!("named port {name}")));
         }
-        let Some(handle) = self
-            .handles
-            .add(Object::Session(Some(Box::new(Sm::default()))))
-        else {
+        let id = self.sessions.open(Box::new(Sm::default()));
+        let Some(handle) = self.handles.add(Object::Session(id)) else {
+            self.sessions.close_handle(id);
             // As Ryujinx (Syscall.cs, ConnectToNamedPort) does.
             vcpu.set_reg(Reg::x(0), RESULT_HANDLE_TABLE_FULL.into())?;
             return Ok(Control::Continue);
@@ -1095,63 +1081,37 @@ impl<M: UserMemory> Kernel<M> {
 
     fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
-        let session = match self.handles.get_mut(handle) {
-            Some(Object::Session(session)) => session,
-            _ => {
-                vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
-                return Ok(Control::Continue);
-            }
-        };
-        let Some(mut service) = session.take() else {
-            // The server closed the session.
-            vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
+        let Some(&mut Object::Session(id)) = self.handles.get_mut(handle) else {
+            vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
             return Ok(Control::Continue);
         };
         let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
         let mut message = [0; MESSAGE_SIZE];
-        let reply = self.memory.read(tls, &mut message).and_then(|()| {
-            let request =
-                parse_request(&message, PROCESS_ID, /* domain= */ false).map_err(|error| {
-                    Error::Unsupported(format!("{error} to {}", service.service_name()))
-                })?;
-            if self.trace.ipc {
-                (self.trace_sink)(&ipc_trace_line(service.as_ref(), &request));
-            }
-            match request.message_type {
-                TYPE_CLOSE => Ok(None),
-                TYPE_CONTROL | TYPE_CONTROL_WITH_CONTEXT => {
-                    control(service.as_ref(), request.command)
-                }
-                _ => {
-                    let mut context = ServiceContext {
-                        handles: &mut self.handles,
-                        registry: &self.registry,
-                    };
-                    service.invoke(&mut context, &request).map(Some)
-                }
-            }
-        });
-        let reply = match reply {
-            Ok(None) => {
-                // Close: the server closes the session and does not reply.
-                // The client gets PortRemoteClosed, as in Ryujinx
-                // (ServerBase.cs and KServerSession.cs).
-                vcpu.set_reg(Reg::x(0), RESULT_PORT_REMOTE_CLOSED.into())?;
-                return Ok(Control::Continue);
-            }
-            Ok(Some(reply)) => reply,
-            Err(error) => return Err(error),
+        self.memory.read(tls, &mut message)?;
+        let trace: Option<&mut dyn FnMut(&str)> = if self.trace.ipc {
+            Some(&mut *self.trace_sink)
+        } else {
+            None
         };
-        if let Some(Object::Session(session)) = self.handles.get_mut(handle) {
-            *session = Some(service);
-        }
-        let message = reply_message(&reply, /* domain_objects= */ None).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "a reply that does not fit in an IPC message: {reply:?}"
-            ))
-        })?;
-        self.memory.write(tls, &message)?;
-        vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
+        let outcome = self.sessions.request(
+            id,
+            &message,
+            PROCESS_ID,
+            &mut self.handles,
+            &self.registry,
+            trace,
+        )?;
+        let result = match outcome {
+            Outcome::Reply(reply) => {
+                self.memory.write(tls, reply.as_ref())?;
+                RESULT_SUCCESS
+            }
+            // The server closed the session and does not reply. The client
+            // gets PortRemoteClosed, as in Ryujinx (ServerBase.cs and
+            // KServerSession.cs).
+            Outcome::Closed => RESULT_PORT_REMOTE_CLOSED,
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
     }
 
@@ -1194,22 +1154,6 @@ impl<M: UserMemory> Kernel<M> {
     }
 }
 
-/// The CMIF control commands (InvokeManagerMethod on the Switchbrew HIPC
-/// page) that the kernel implements for each session: 3,
-/// QueryPointerBufferSize, which gives a u16.
-fn control(service: &dyn Session, command: u32) -> Result<Option<Reply>, Error> {
-    match command {
-        3 => Ok(Some(Reply {
-            data: service.pointer_buffer_size().to_le_bytes().to_vec(),
-            ..Reply::default()
-        })),
-        _ => Err(Error::Unimplemented(format!(
-            "{} control command {command}",
-            service.service_name()
-        ))),
-    }
-}
-
 /// Four random u64 values from the host's /dev/urandom.
 fn host_random() -> Result<[u64; 4], Error> {
     let mut bytes = [0; 32];
@@ -1219,32 +1163,6 @@ fn host_random() -> Result<[u64; 4], Error> {
     Ok(std::array::from_fn(|i| {
         u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
     }))
-}
-
-/// The kernel as services see it.
-struct ServiceContext<'a> {
-    handles: &'a mut HandleTable,
-    registry: &'a Registry,
-}
-
-impl Context for ServiceContext<'_> {
-    fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
-        let Some(session) = self.registry.open(name) else {
-            return Ok(None);
-        };
-        // Ryujinx (Sm/IUserInterface.cs) throws here. The Switchbrew page
-        // does not say what sm: gives.
-        let handle = self
-            .handles
-            .add(Object::Session(Some(session)))
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "GetServiceHandle({name}) with a full handle table ({} handles)",
-                    handle_table::SIZE
-                ))
-            })?;
-        Ok(Some(handle))
-    }
 }
 
 /// The svcGetInfo info of the current process for `info_type`, or `None`
@@ -1623,28 +1541,6 @@ mod tests {
             svc_trace_line(&unknown),
             "svc 0x55 ? x0=0x0 x1=0x0 x2=0x0 x3=0x0"
         );
-    }
-
-    #[test]
-    fn ipc_trace_line_names_the_command() {
-        let request = |message_type, command| Request {
-            message_type,
-            pid: None,
-            command,
-            data: vec![],
-            ..Request::default()
-        };
-        let sm = Sm::default();
-        assert_eq!(
-            ipc_trace_line(&sm, &request(4, 1)),
-            "ipc sm: GetServiceHandle (1)"
-        );
-        assert_eq!(ipc_trace_line(&sm, &request(4, 9)), "ipc sm: ? (9)");
-        assert_eq!(
-            ipc_trace_line(&sm, &request(5, 3)),
-            "ipc sm: control command 3"
-        );
-        assert_eq!(ipc_trace_line(&sm, &request(2, 0)), "ipc sm: close");
     }
 
     #[test]

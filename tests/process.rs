@@ -455,7 +455,8 @@ guest_program!(
     "    movz w10, #0x4653",
     "    movk w10, #0x4943, lsl #16",
     "    str  w10, [x9, #16]",
-    "    str  wzr, [x9, #24]      // ConvertCurrentObjectToDomain",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #24]      // CopyFromCurrentDomain",
     "    mov  x0, x1",
     "    svc  #0x21",
     "1:  .asciz \"sm:\"",
@@ -1533,7 +1534,7 @@ mod needs_vm {
         let run = run_nro(&nro(super::unimplemented_control_command())).unwrap();
         assert_eq!(
             run.result.unwrap_err().to_string(),
-            "unimplemented sm: control command 0"
+            "unimplemented sm: control command 1"
         );
     }
 
