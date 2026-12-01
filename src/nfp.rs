@@ -15,8 +15,10 @@
 //! The states, commands and results are those of libnx (nfc.h, nfc.c) and
 //! yuzu (nfc/common/device.cpp, nfp_result.h).
 //!
-//! A periodic task of the kernel gives the device the amiibo that the host
-//! puts on the reader or takes away, while a program runs.
+//! When the host puts another amiibo on the reader or takes it away, a
+//! found or mounted tag goes at once; a periodic task of the kernel then
+//! signals the deactivate event, and finds a new amiibo while the device
+//! searches.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -103,8 +105,8 @@ struct Shared {
     program_id: Option<u64>,
     /// The mount target of a mounted tag.
     mount_target: u32,
-    /// True after OpenApplicationArea.
-    area_open: bool,
+    /// The access ID of the open application area.
+    area_open: Option<u32>,
     /// True if the host changed the amiibo since the task ran.
     changed: bool,
     /// True between Initialize and Finalize.
@@ -113,6 +115,50 @@ struct Shared {
     /// The activate and the deactivate event, once the program asks.
     activate: Option<EventId>,
     deactivate: Option<EventId>,
+    /// True if a tag went since the task ran, which signals it.
+    lost: bool,
+}
+
+/// What a change of a tag does to an event: signal it, or clear it.
+type EventChange<'a> = &'a mut dyn FnMut(EventId, bool);
+
+impl Shared {
+    /// A found or mounted tag goes at once, without its mount and its open
+    /// area, as yuzu CloseNfcTag does: the next look at the reader (`look`)
+    /// signals the deactivate event.
+    fn lose_tag(&mut self) {
+        if matches!(self.state, DeviceState::TagFound | DeviceState::TagMounted) {
+            self.state = DeviceState::TagRemoved;
+            self.mount_target = 0;
+            self.area_open = None;
+            self.lost = true;
+        }
+    }
+
+    /// Signals the deactivate event of a tag that went, and clears the
+    /// activate event; then, while the device searches, finds the amiibo on
+    /// the reader, signals the activate event, and clears the deactivate
+    /// event, as yuzu CloseNfcTag and LoadNfcTag do (device.cpp).
+    fn look(&mut self, change: EventChange<'_>) {
+        if std::mem::take(&mut self.lost) {
+            self.deactivate.inspect(|&event| change(event, true));
+            self.activate.inspect(|&event| change(event, false));
+        }
+        self.changed = false;
+        if self.state == DeviceState::SearchingForTag && self.amiibo.is_some() {
+            self.state = DeviceState::TagFound;
+            self.activate.inspect(|&event| change(event, true));
+            self.deactivate.inspect(|&event| change(event, false));
+        }
+    }
+}
+
+/// The change of `event` through `context`.
+fn change_event(context: &mut dyn Context) -> impl FnMut(EventId, bool) + '_ {
+    move |event, signal| match signal {
+        true => context.signal_event(event),
+        false => context.clear_event(event),
+    }
 }
 
 impl Default for Shared {
@@ -122,12 +168,13 @@ impl Default for Shared {
             file: None,
             program_id: None,
             mount_target: 0,
-            area_open: false,
+            area_open: None,
             changed: false,
             initialized: false,
             state: DeviceState::Initialized,
             activate: None,
             deactivate: None,
+            lost: false,
         }
     }
 }
@@ -143,6 +190,7 @@ impl Reader {
     /// file, or none to keep its writes in memory.
     pub fn place(&self, amiibo: Amiibo, file: Option<AmiiboFile>) {
         let mut shared = self.lock();
+        shared.lose_tag();
         shared.amiibo = Some(amiibo);
         shared.file = file;
         shared.changed = true;
@@ -151,6 +199,7 @@ impl Reader {
     /// Takes the amiibo away.
     pub fn remove(&self) {
         let mut shared = self.lock();
+        shared.lose_tag();
         shared.amiibo = None;
         shared.file = None;
         shared.changed = true;
@@ -237,24 +286,11 @@ pub fn register(registry: &mut Registry, reader: &Reader, input: &hid::Input) ->
     let reader = reader.clone();
     Box::new(move |context: &mut TaskContext<'_>| {
         let mut shared = reader.lock();
-        if !std::mem::take(&mut shared.changed) {
-            return Ok(());
-        }
-        // A changed amiibo is a new tag: the old one goes first.
-        if matches!(
-            shared.state,
-            DeviceState::TagFound | DeviceState::TagMounted
-        ) {
-            shared.state = DeviceState::TagRemoved;
-            if let Some(event) = shared.deactivate {
-                context.signal_event(event);
-            }
-        }
-        if shared.state == DeviceState::SearchingForTag && shared.amiibo.is_some() {
-            shared.state = DeviceState::TagFound;
-            if let Some(event) = shared.activate {
-                context.signal_event(event);
-            }
+        if shared.changed || shared.lost {
+            shared.look(&mut |event, signal| match signal {
+                true => context.signal_event(event),
+                false => context.clear_event(event),
+            });
         }
         Ok(())
     })
@@ -397,13 +433,7 @@ impl User {
             return result(RESULT_WRONG_DEVICE_STATE);
         }
         shared.state = DeviceState::SearchingForTag;
-        if shared.amiibo.is_some() {
-            shared.state = DeviceState::TagFound;
-            shared.changed = false;
-            if let Some(event) = shared.activate {
-                context.signal_event(event);
-            }
-        }
+        shared.look(&mut change_event(context));
         result(RESULT_SUCCESS)
     }
 
@@ -418,13 +448,8 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
-        if matches!(
-            shared.state,
-            DeviceState::TagFound | DeviceState::TagMounted
-        ) && let Some(event) = shared.deactivate
-        {
-            context.signal_event(event);
-        }
+        shared.lose_tag();
+        shared.look(&mut change_event(context));
         shared.state = DeviceState::Initialized;
         result(RESULT_SUCCESS)
     }
@@ -452,7 +477,7 @@ impl User {
             DeviceState::TagFound => {
                 shared.state = DeviceState::TagMounted;
                 shared.mount_target = u32::from_le_bytes(target);
-                shared.area_open = false;
+                shared.area_open = None;
                 result(RESULT_SUCCESS)
             }
             state => result(wrong_state(state)),
@@ -591,7 +616,8 @@ impl User {
         if let Err(code) = self.checked("GetNpadId", request)? {
             return result(code);
         }
-        let npad = self.device().expect("checked gives a device") as u32;
+        // The handle is the device, whose npad ID is in its low bytes.
+        let npad = u32::from_le_bytes(request.bytes::<4>(0).expect("checked reads the handle"));
         Ok(Reply {
             data: npad.to_le_bytes().to_vec(),
             ..Reply::default()
@@ -662,7 +688,7 @@ impl User {
             None => result(RESULT_APPLICATION_AREA_IS_NOT_INITIALIZED),
             Some(id) if Some(id) != access_id => result(RESULT_WRONG_APPLICATION_AREA_ID),
             Some(_) => {
-                shared.area_open = true;
+                shared.area_open = access_id;
                 result(RESULT_SUCCESS)
             }
         }
@@ -675,7 +701,7 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
-        if !shared.area_open {
+        if shared.area_open.is_none() {
             return result(RESULT_WRONG_DEVICE_STATE);
         }
         let buffer = request.receives.first().ok_or_else(|| {
@@ -713,7 +739,7 @@ impl User {
             Ok(shared) => shared,
             Err(code) => return result(code),
         };
-        if !shared.area_open {
+        if shared.area_open.is_none() {
             return result(RESULT_WRONG_DEVICE_STATE);
         }
         if bytes.len() > amiibo::APPLICATION_AREA_SIZE {
@@ -760,7 +786,7 @@ impl User {
         if amiibo.application_area_id().is_some() {
             return result(RESULT_APPLICATION_AREA_EXIST);
         }
-        if shared.area_open {
+        if shared.area_open.is_some() {
             return result(RESULT_WRONG_DEVICE_STATE);
         }
         if bytes.len() > amiibo::APPLICATION_AREA_SIZE {
@@ -960,4 +986,164 @@ impl Service for User {
             handler: User::application_area_size,
         },
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::ipc::Buffer;
+    use crate::memory_map::Permission;
+    use crate::service::Session;
+
+    /// A client: its memory from address 0x1000, and whether each event is
+    /// signalled.
+    #[derive(Default)]
+    struct Client {
+        memory: Vec<u8>,
+        events: HashMap<u32, bool>,
+    }
+
+    impl Context for Client {
+        fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
+            unreachable!("nfp opens no services")
+        }
+
+        fn output_object(&mut self, _: Box<dyn Session>) {}
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            let at = (address - 0x1000) as usize;
+            self.memory
+                .resize(self.memory.len().max(at + bytes.len()), 0);
+            self.memory[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            let at = (address - 0x1000) as usize;
+            bytes.copy_from_slice(&self.memory[at..at + bytes.len()]);
+            Ok(())
+        }
+
+        fn uptime(&self) -> Duration {
+            unreachable!("nfp needs no time")
+        }
+
+        fn create_event(&mut self) -> EventId {
+            let id = self.events.len() as u32 + 1;
+            self.events.insert(id, false);
+            EventId(id)
+        }
+
+        fn event_handle(&mut self, id: EventId) -> Result<u32, Error> {
+            Ok(id.0)
+        }
+
+        fn signal_event(&mut self, id: EventId) {
+            self.events.insert(id.0, true);
+        }
+
+        fn clear_event(&mut self, id: EventId) {
+            self.events.insert(id.0, false);
+        }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("nfp has no shared memory")
+        }
+    }
+
+    /// A plain amiibo made in code, with an application area if `area`.
+    fn amiibo(area: bool) -> Amiibo {
+        let mut dump = vec![0_u8; 540];
+        dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+        let mut amiibo = Amiibo::load(&dump, None).unwrap();
+        if area {
+            amiibo.create_application_area(0xabc, b"A", 0x0100_0000_0000_1000);
+        }
+        amiibo
+    }
+
+    /// Invokes `command` of `user` with the device handle of player 1 and
+    /// `rest` as input, and gives the result.
+    fn invoke(
+        user: &mut User,
+        client: &mut Client,
+        command: u32,
+        rest: &[u8],
+        sends: Vec<Buffer>,
+    ) -> u32 {
+        let mut data = 0_u64.to_le_bytes().to_vec();
+        data.extend_from_slice(rest);
+        let request = Request {
+            command,
+            data,
+            sends,
+            ..Request::default()
+        };
+        user.invoke(client, &request).unwrap().result
+    }
+
+    /// The host puts another amiibo on the reader while the program has the
+    /// application area of the first open: the tag goes at once, so a
+    /// write gives TagRemoved and the new amiibo stays as it was. The
+    /// events follow the tags: activate when the tag is found, deactivate
+    /// when it goes, each clearing the other.
+    #[test]
+    fn a_new_amiibo_takes_the_old_tag_away_at_once() {
+        let reader = Reader::default();
+        let mut user = User {
+            reader: reader.clone(),
+            input: hid::Input::default(),
+        };
+        let mut client = Client::default();
+        assert_eq!(
+            invoke(&mut user, &mut client, 0, &[], Vec::new()),
+            RESULT_SUCCESS
+        );
+        // Events 1 (activate) and 2 (deactivate).
+        invoke(&mut user, &mut client, 17, &[], Vec::new());
+        invoke(&mut user, &mut client, 18, &[], Vec::new());
+        reader.place(amiibo(true), None);
+        assert_eq!(
+            invoke(&mut user, &mut client, 3, &[], Vec::new()),
+            RESULT_SUCCESS
+        );
+        assert_eq!(client.events, HashMap::from([(1, true), (2, false)]));
+        let all = [0_u32.to_le_bytes(), 3_u32.to_le_bytes()].concat();
+        assert_eq!(
+            invoke(&mut user, &mut client, 5, &all, Vec::new()),
+            RESULT_SUCCESS
+        );
+        let access_id = 0xabc_u32.to_le_bytes();
+        assert_eq!(
+            invoke(&mut user, &mut client, 7, &access_id, Vec::new()),
+            RESULT_SUCCESS
+        );
+        let other = amiibo(false);
+        reader.place(other.clone(), None);
+        assert_eq!(reader.state(), DeviceState::TagRemoved);
+        client.memory = b"A's data".to_vec();
+        let sends = vec![Buffer {
+            address: 0x1000,
+            size: 8,
+        }];
+        assert_eq!(
+            invoke(&mut user, &mut client, 9, &[], sends),
+            RESULT_TAG_REMOVED
+        );
+        assert_eq!(reader.amiibo(), Some(other));
+        // The device looks at the reader again when it stops.
+        assert_eq!(
+            invoke(&mut user, &mut client, 4, &[], Vec::new()),
+            RESULT_SUCCESS
+        );
+        assert_eq!(client.events, HashMap::from([(1, false), (2, true)]));
+    }
 }
