@@ -451,7 +451,7 @@ pub fn run_program(
     let romfs = program
         .romfs
         .as_ref()
-        .map(|folder| RomFs::build(folder).unwrap());
+        .map(|tree| RomFs::from_tree(tree).unwrap());
     run_image_with(&program.image, trace, limit, |registry| {
         fsp::register(registry, romfs)
     })

@@ -29,6 +29,7 @@ use crate::loader::{self, Image};
 use crate::npdm::{Npdm, NpdmError};
 use crate::nro::{Nro, NroError};
 use crate::nso::{Nso, NsoError};
+use crate::romfs::Tree;
 
 /// The modules of an ExeFS, in their load order.
 pub const MODULES: [&str; 13] = [
@@ -40,8 +41,8 @@ pub const MODULES: [&str; 13] = [
 #[derive(Clone, Debug)]
 pub struct Program {
     pub image: Image,
-    /// The folder of the RomFS, if the program has one.
-    pub romfs: Option<PathBuf>,
+    /// The files of the RomFS, if the program has one.
+    pub romfs: Option<Tree>,
 }
 
 /// Why a program cannot be loaded.
@@ -76,6 +77,10 @@ pub enum LoadError {
         path: PathBuf,
         error: NpdmError,
     },
+    /// The RomFS folder cannot be read.
+    RomFs {
+        error: String,
+    },
 }
 
 impl fmt::Display for LoadError {
@@ -102,6 +107,7 @@ impl fmt::Display for LoadError {
             LoadError::Nro { path, error } => write!(f, "{}: {error}", path.display()),
             LoadError::Nso { path, error } => write!(f, "{}: {error}", path.display()),
             LoadError::Npdm { path, error } => write!(f, "{}: {error}", path.display()),
+            LoadError::RomFs { error } => write!(f, "{error}"),
         }
     }
 }
@@ -208,9 +214,17 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
     if let Some(parent) = exefs.parent() {
         romfs_folders.push(parent.join("romfs"));
     }
+    let romfs = match romfs_folders.into_iter().find(|folder| folder.is_dir()) {
+        Some(folder) => Some(
+            Tree::from_folder(&folder).map_err(|error| LoadError::RomFs {
+                error: error.to_string(),
+            })?,
+        ),
+        None => None,
+    };
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
-        romfs: romfs_folders.into_iter().find(|folder| folder.is_dir()),
+        romfs,
     })
 }
 
@@ -239,10 +253,12 @@ fn io_error(path: &Path, error: std::io::Error) -> LoadError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
     use crate::layout::CODE_START;
+    use crate::romfs::tests::files as romfs_files;
     use crate::{npdm, nro, nso};
 
     /// A new empty folder for a test, in the temporary folder of the host.
@@ -326,7 +342,7 @@ mod tests {
         folder.write("exefs/main", &module(b'm'));
         let program = load(&folder.0).unwrap();
         assert_eq!(text_bytes(&program.image), b"rm");
-        assert_eq!(program.romfs, None);
+        assert!(program.romfs.is_none());
     }
 
     #[test]
@@ -334,13 +350,14 @@ mod tests {
         let folder = Folder::new();
         folder.write("exefs/main.npdm", &npdm());
         folder.write("exefs/main", &module(b'm'));
-        folder.write("romfs/file", b"");
-        let romfs = Some(folder.0.join("romfs"));
-        assert_eq!(load(&folder.0).unwrap().romfs, romfs);
-        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, romfs);
-        folder.write("exefs/romfs/file", b"");
-        let inner = Some(folder.0.join("exefs/romfs"));
-        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, inner);
+        folder.write("romfs/file", b"next to the ExeFS");
+        let files = |path: &Path| romfs_files(&load(path).unwrap().romfs.unwrap());
+        let next_to = BTreeMap::from([("file".to_string(), b"next to the ExeFS".to_vec())]);
+        assert_eq!(files(&folder.0), next_to);
+        assert_eq!(files(&folder.0.join("exefs")), next_to);
+        folder.write("exefs/romfs/file", b"in the ExeFS");
+        let inner = BTreeMap::from([("file".to_string(), b"in the ExeFS".to_vec())]);
+        assert_eq!(files(&folder.0.join("exefs")), inner);
     }
 
     #[test]
