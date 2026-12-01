@@ -12,8 +12,9 @@ needs no firmware.
 You must supply your own games. Dump them from your own console, then decrypt
 and extract them with your own tools. Smac loads only a decrypted, extracted
 dump: a loose ExeFS folder (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk*`)
-with a `romfs/` folder next to it. Smac does not decrypt anything and does
-not use keys or firmware. It rejects encrypted containers (NCA, NSP, XCI).
+with a `romfs/` folder next to it, or a NUP file that packs such folders.
+Smac does not decrypt anything and does not use keys or firmware. It rejects
+encrypted containers (NCA, NSP, XCI).
 
 For example:
 
@@ -28,6 +29,13 @@ game/
   romfs/
 ```
 
+A NUP file is a package of the
+[Eglantine](https://github.com/Eglantine-Community/Eglantine) emulator. It
+is not encrypted. It holds the loose folders of a game, and can hold its
+updates. Smac runs the ExeFS of the update with the highest version, or of
+the game if that update has none. It lays the RomFS of the update over the
+RomFS of the game.
+
 Smac also loads homebrew NRO files.
 
 ## Run
@@ -37,8 +45,8 @@ cargo run -- path/to/game
 cargo run -- --seconds 10 path/to/program.nro
 ```
 
-The path is a loose ExeFS folder, the folder that holds it as `exefs/`, or an
-NRO file. The texts that the program outputs with `svcOutputDebugString` go
+The path is a loose ExeFS folder, the folder that holds it as `exefs/`, a
+NUP file, or an NRO file. The texts that the program outputs with `svcOutputDebugString` go
 to standard output. `--seconds` stops the run after that time, with an
 error. Smac stops at the first SVC or service command that it does not
 implement, and gives an error that names it. The exit status is 0 if the
