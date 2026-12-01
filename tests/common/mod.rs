@@ -478,6 +478,16 @@ pub fn run_nro_with(
     run_image(&image, trace, limit)
 }
 
+/// Like `run_nro`, with `setup`, which can change the kernel before the
+/// run.
+pub fn run_nro_with_setup(
+    bytes: &[u8],
+    setup: impl FnOnce(&mut Kernel<&ProcessMemory<'_>>),
+) -> Result<Run, Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    run_image_with(&image, Trace::default(), DEADLINE, setup).map(|(run, _)| run)
+}
+
 /// Like `run_nro`, and gives the frames that the compositor shows.
 pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());

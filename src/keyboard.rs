@@ -88,6 +88,9 @@ mod button {
     pub const STICK_L_DOWN: u64 = 1 << 19;
 }
 
+/// The player of the keyboard: player 1.
+const PLAYER_1: usize = 0;
+
 /// The key of each button.
 const BUTTONS: [(Key, u64); 16] = [
     (Key::Z, button::A),
@@ -139,14 +142,14 @@ impl Keyboard {
         } else {
             self.pressed.remove(&event.key);
         }
-        self.input.set(self.state());
+        self.input.set(PLAYER_1, self.state());
     }
 
     /// Releases all the keys, for example when the window loses the
     /// focus and gets no more key events.
     pub fn release_all(&mut self) {
         self.pressed.clear();
-        self.input.set(self.state());
+        self.input.set(PLAYER_1, self.state());
     }
 
     /// The state of the controller for the pressed keys.
@@ -287,7 +290,7 @@ mod tests {
         press(&mut keyboard, Key::Z);
         press(&mut keyboard, Key::W);
         keyboard.release_all();
-        assert_eq!(input.get(), PadState::default());
+        assert_eq!(input.get(PLAYER_1), PadState::default());
     }
 
     #[test]
@@ -295,6 +298,6 @@ mod tests {
         let input = Input::default();
         let mut keyboard = Keyboard::new(input.clone());
         press(&mut keyboard, Key::Equal);
-        assert_eq!(input.get().buttons, button::PLUS);
+        assert_eq!(input.get(PLAYER_1).buttons, button::PLUS);
     }
 }

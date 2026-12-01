@@ -86,7 +86,7 @@ mod needs_devkitpro {
 
         use super::super::common::{
             DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
-            run_nro_with_keys, run_program,
+            run_nro_with_keys, run_nro_with_setup, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -413,6 +413,53 @@ mod needs_devkitpro {
             assert_eq!(
                 run.debug_output,
                 ["connected: style 0x1, device type 0x1, buttons 0x0, left stick 0 0"]
+            );
+        }
+
+        /// players finds the controllers of five players in handheld mode, as
+        /// Ryujinx connects them (NpadDevices.cs, SetupNpad): player 1 has a
+        /// handheld controller, which is the Handheld npad, so player 1 has
+        /// none; players 2 to 5 have a Joy-Con pair (style JoyDual 0x4, both
+        /// Joy-Con 0x30), a left Joy-Con (JoyLeft 0x8, 0x10), a right Joy-Con
+        /// (JoyRight 0x10, 0x20) and a Pro Controller (FullKey 0x1, 0x1).
+        /// The footers are those of handheld mode (libnx
+        /// HidAppletFooterUiType). The buttons of player n are bit n - 1, and
+        /// each reaches its npad.
+        #[test]
+        fn players_have_their_controller_types() {
+            use smac::hid::{ControllerType, PadState};
+            let run = run_nro_with_setup(&homebrew::nro("players"), |kernel| {
+                let input = kernel.hid_input();
+                input.set_docked(false);
+                let types = [
+                    ControllerType::Handheld,
+                    ControllerType::JoyConPair,
+                    ControllerType::JoyConLeft,
+                    ControllerType::JoyConRight,
+                    ControllerType::ProController,
+                ];
+                for (player, controller) in types.into_iter().enumerate() {
+                    input.connect(player, Some(controller)).unwrap();
+                    let state = PadState {
+                        buttons: 1 << player,
+                        ..PadState::default()
+                    };
+                    input.set(player, state);
+                }
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "player 1: style 0x0, device type 0x0, footer 0, buttons 0x0",
+                    "player 2: style 0x4, device type 0x30, footer 4, buttons 0x2",
+                    "player 3: style 0x8, device type 0x10, footer 2, buttons 0x4",
+                    "player 4: style 0x10, device type 0x20, footer 3, buttons 0x8",
+                    "player 5: style 0x1, device type 0x1, footer 12, buttons 0x10",
+                    "handheld: style 0x2, device type 0xc, footer 4, buttons 0x1",
+                ]
             );
         }
 

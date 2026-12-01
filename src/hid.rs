@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! hid, the input service: one Pro Controller as player 1.
+//! hid, the input service: the controllers of players 1 to 8.
 //!
 //! A program gets the shared memory of hid (libnx hid.c, hidInitialize:
 //! CreateAppletResource, then GetSharedMemoryHandle of IAppletResource),
@@ -13,16 +13,24 @@
 //! (Eden resource_manager.cpp, npad_update_ns: "Correct npad_update_ns is
 //! 4ms").
 //!
-//! The controller is connected while the npads are active. Smac emulates
-//! only a Pro Controller as player 1, so a program that supports styles
-//! without FullKey, or players without player 1, stops with an error that
-//! says so. The state of the controller comes from `Input`.
+//! `Input` has the controller of each player and its state; at the start,
+//! player 1 has a Pro Controller. The controllers are connected while the
+//! npads are active, as Ryujinx connects them (HidDevices/NpadDevices.cs,
+//! Configure and Remap): a handheld controller of player 1 is the Handheld
+//! npad, and only in handheld mode; a Joy-Con pair becomes a Pro
+//! Controller, or the reverse, if the program supports only the other; a
+//! controller whose style or player the program does not support is not
+//! connected.
+//!
+//! Joy-Con 2 controllers have the styles of Joy-Con: the npads of libnx
+//! have no styles of their own for them.
 //!
 //! The offsets in the shared memory are those of libnx hid.h
 //! (HidSharedMemory, HidNpadInternalState, HidNpadCommonLifo), as the
 //! devkitA64 compiler gives them with offsetof. The values of a connected
-//! Pro Controller are those of Ryujinx (HidDevices/NpadDevices.cs,
-//! InitController and UpdateInput).
+//! controller are those of Ryujinx (NpadDevices.cs, SetupNpad and
+//! UpdateInput). Npads without a controller keep empty LIFOs, where
+//! Ryujinx writes empty entries at each update.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -41,10 +49,17 @@ const SHARED_MEMORY_NAME: &str = "hid";
 /// The update period of the npads.
 pub const UPDATE_PERIOD: Duration = Duration::from_millis(4);
 
-/// The npads in the shared memory: ten entries of 0x5000 bytes, the
-/// first for player 1 (HidNpadIdType_No1 = 0).
+/// The npads in the shared memory: ten entries of 0x5000 bytes, for
+/// players 1 to 8 (HidNpadIdType_No1 to No8, 0 to 7), then Handheld and
+/// Other (libnx hid.c, _hidGetNpadInternalState).
 const NPAD_OFFSET: u64 = 0x9a00;
 const NPAD_ENTRY_SIZE: usize = 0x5000;
+const NPAD_COUNT: usize = 10;
+const HANDHELD_ENTRY: usize = 8;
+const NPAD_ID_HANDHELD: u32 = 0x20;
+
+/// The players: 1 to 8.
+pub const PLAYERS: usize = 8;
 
 /// Offsets in HidNpadInternalState.
 const STYLE_SET: usize = 0x0;
@@ -56,7 +71,6 @@ const JOY_COLOR: usize = 0x14;
 const LIFOS: usize = 0x28;
 const LIFO_SIZE: usize = 0x350;
 const LIFO_COUNT: usize = 7;
-const FULL_KEY_LIFO: usize = 0;
 const SYSTEM_EXT_LIFO: usize = 6;
 const DEVICE_TYPE: usize = 0x4188;
 const SYSTEM_PROPERTIES: usize = 0x4190;
@@ -74,18 +88,41 @@ const LIFO_STORAGE: usize = 0x20;
 const LIFO_ENTRY_SIZE: usize = 0x30;
 const ENTRIES: u64 = 17;
 
-/// Values of libnx hid.h.
+/// HidNpadStyleTag values of libnx hid.h; the five standard styles are
+/// the styles that Ryujinx supports until the program sets them.
 const STYLE_FULL_KEY: u32 = 1 << 0;
-const DEVICE_TYPE_FULL_KEY: u32 = 1 << 0;
+const STYLE_HANDHELD: u32 = 1 << 1;
+const STYLE_JOY_DUAL: u32 = 1 << 2;
+const STYLE_JOY_LEFT: u32 = 1 << 3;
+const STYLE_JOY_RIGHT: u32 = 1 << 4;
+const STYLES_STANDARD: u32 = 0x1f;
+/// HidDeviceTypeBits values of libnx hid.h.
+const DEVICE_FULL_KEY: u32 = 1 << 0;
+const DEVICE_HANDHELD_LEFT: u32 = 1 << 2;
+const DEVICE_HANDHELD_RIGHT: u32 = 1 << 3;
+const DEVICE_JOY_LEFT: u32 = 1 << 4;
+const DEVICE_JOY_RIGHT: u32 = 1 << 5;
+/// HidNpadAttribute values of libnx hid.h.
 const ATTRIBUTE_IS_CONNECTED: u32 = 1 << 0;
 const ATTRIBUTE_IS_WIRED: u32 = 1 << 1;
-const APPLET_FOOTER_SWITCH_PRO_CONTROLLER: u8 = 12;
-const NPAD_ID_NO1: u32 = 0;
-/// The system properties of Ryujinx: IsPoweredJoyDual, IsPoweredJoyLeft
-/// and IsPoweredJoyRight (bits 3 to 5) for each controller, and for a Pro
-/// Controller IsAbxyButtonOriented (11), IsPlusAvailable (13) and
-/// IsMinusAvailable (14).
-const SYSTEM_PROPERTIES_PRO: u64 = 1 << 3 | 1 << 4 | 1 << 5 | 1 << 11 | 1 << 13 | 1 << 14;
+const ATTRIBUTE_IS_LEFT_CONNECTED: u32 = 1 << 2;
+const ATTRIBUTE_IS_RIGHT_CONNECTED: u32 = 1 << 4;
+/// HidAppletFooterUiType values of libnx hid.h.
+const FOOTER_HANDHELD_JOY_CON_LEFT_ONLY: u8 = 2;
+const FOOTER_HANDHELD_JOY_CON_RIGHT_ONLY: u8 = 3;
+const FOOTER_HANDHELD_JOY_CON_LEFT_JOY_CON_RIGHT: u8 = 4;
+const FOOTER_JOY_DUAL: u8 = 5;
+const FOOTER_JOY_DUAL_LEFT_ONLY: u8 = 6;
+const FOOTER_JOY_DUAL_RIGHT_ONLY: u8 = 7;
+const FOOTER_SWITCH_PRO_CONTROLLER: u8 = 12;
+/// NpadSystemProperties values of Ryujinx (NpadSystemProperties.cs):
+/// IsPoweredJoyDual, IsPoweredJoyLeft and IsPoweredJoyRight for each
+/// controller, and the buttons of each type.
+const PROPERTIES_POWERED: u64 = 1 << 3 | 1 << 4 | 1 << 5;
+const PROPERTY_ABXY_ORIENTED: u64 = 1 << 11;
+const PROPERTY_SL_SR_ORIENTED: u64 = 1 << 12;
+const PROPERTY_PLUS: u64 = 1 << 13;
+const PROPERTY_MINUS: u64 = 1 << 14;
 /// NpadBatteryLevel.Percent100 of Ryujinx.
 const BATTERY_FULL: u32 = 4;
 /// The colors of Ryujinx (NpadColor.cs): BodyGray and ButtonGray for the
@@ -94,6 +131,104 @@ const BODY_GRAY: u32 = 0x82_8282;
 const BUTTON_GRAY: u32 = 0x0f_0f0f;
 const BODY_NEON_BLUE: u32 = 0x0a_b9e6;
 const BODY_NEON_RED: u32 = 0xff_3c28;
+
+/// A type of controller (Ryujinx ControllerType).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControllerType {
+    ProController,
+    /// Two Joy-Con on the console. Only player 1 can have it.
+    Handheld,
+    JoyConPair,
+    JoyConLeft,
+    JoyConRight,
+}
+
+/// The values of a connected controller of one type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TypeValues {
+    style: u32,
+    device_type: u32,
+    properties: u64,
+    footer: u8,
+    /// The LIFO of the style.
+    lifo: usize,
+    attributes: u32,
+    /// The Joy-Con assignment mode (Ryujinx NpadJoyAssignmentMode): Dual
+    /// (0), or Single (1) for one Joy-Con.
+    assignment: u32,
+}
+
+impl ControllerType {
+    /// The values of the type (Ryujinx NpadDevices.cs, SetupNpad and
+    /// UpdateInput), in docked mode if `docked`.
+    fn values(self, docked: bool) -> TypeValues {
+        let full = PROPERTY_ABXY_ORIENTED | PROPERTY_PLUS | PROPERTY_MINUS;
+        let (style, device_type, properties, footer, lifo, attributes) = match self {
+            ControllerType::ProController => (
+                STYLE_FULL_KEY,
+                DEVICE_FULL_KEY,
+                full,
+                FOOTER_SWITCH_PRO_CONTROLLER,
+                0,
+                ATTRIBUTE_IS_WIRED,
+            ),
+            ControllerType::Handheld => (
+                STYLE_HANDHELD,
+                DEVICE_HANDHELD_LEFT | DEVICE_HANDHELD_RIGHT,
+                full,
+                FOOTER_HANDHELD_JOY_CON_LEFT_JOY_CON_RIGHT,
+                1,
+                ATTRIBUTE_IS_WIRED,
+            ),
+            ControllerType::JoyConPair => (
+                STYLE_JOY_DUAL,
+                DEVICE_JOY_LEFT | DEVICE_JOY_RIGHT,
+                full,
+                match docked {
+                    true => FOOTER_JOY_DUAL,
+                    false => FOOTER_HANDHELD_JOY_CON_LEFT_JOY_CON_RIGHT,
+                },
+                2,
+                ATTRIBUTE_IS_LEFT_CONNECTED | ATTRIBUTE_IS_RIGHT_CONNECTED,
+            ),
+            ControllerType::JoyConLeft => (
+                STYLE_JOY_LEFT,
+                DEVICE_JOY_LEFT,
+                PROPERTY_SL_SR_ORIENTED | PROPERTY_MINUS,
+                match docked {
+                    true => FOOTER_JOY_DUAL_LEFT_ONLY,
+                    false => FOOTER_HANDHELD_JOY_CON_LEFT_ONLY,
+                },
+                3,
+                ATTRIBUTE_IS_LEFT_CONNECTED,
+            ),
+            ControllerType::JoyConRight => (
+                STYLE_JOY_RIGHT,
+                DEVICE_JOY_RIGHT,
+                PROPERTY_SL_SR_ORIENTED | PROPERTY_PLUS,
+                match docked {
+                    true => FOOTER_JOY_DUAL_RIGHT_ONLY,
+                    false => FOOTER_HANDHELD_JOY_CON_RIGHT_ONLY,
+                },
+                4,
+                ATTRIBUTE_IS_RIGHT_CONNECTED,
+            ),
+        };
+        let single = matches!(
+            self,
+            ControllerType::JoyConLeft | ControllerType::JoyConRight
+        );
+        TypeValues {
+            style,
+            device_type,
+            properties: PROPERTIES_POWERED | properties,
+            footer,
+            lifo,
+            attributes: ATTRIBUTE_IS_CONNECTED | attributes,
+            assignment: u32::from(single),
+        }
+    }
+}
 
 /// The state of the controller: the HidNpadButton bits, and the sticks
 /// from -32767 to 32767 (libnx hid.h, JOYSTICK_MIN and JOYSTICK_MAX).
@@ -105,29 +240,119 @@ pub struct PadState {
 }
 
 /// The state that the service and the update task share.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
-    /// True after ActivateNpadWithRevision: the controller is connected.
+    /// True after ActivateNpadWithRevision: the controllers are connected.
     active: bool,
-    input: PadState,
+    /// The styles that the program supports.
+    supported_styles: u32,
+    /// The npad IDs (HidNpadIdType) that the program supports, or all
+    /// before it sets them.
+    supported_players: Option<Vec<u32>>,
+    /// True in docked mode, false in handheld mode.
+    docked: bool,
+    /// The controller of each player, and its state.
+    players: [(Option<ControllerType>, PadState); PLAYERS],
 }
 
-/// The controller input of hid: the state of the Pro Controller of player
-/// 1. Clones share the state.
+impl Default for Shared {
+    /// Player 1 has a Pro Controller, in docked mode. The program supports
+    /// all standard styles and all players until it says (Ryujinx
+    /// NpadDevices: SupportedStyleSets and _supportedPlayers).
+    fn default() -> Shared {
+        let mut players = [(None, PadState::default()); PLAYERS];
+        players[0].0 = Some(ControllerType::ProController);
+        Shared {
+            active: false,
+            supported_styles: STYLES_STANDARD,
+            supported_players: None,
+            docked: true,
+            players,
+        }
+    }
+}
+
+impl Shared {
+    /// The npad entry and the type of the controller of `player` while the
+    /// npads are active, as Ryujinx connects it (Configure and Remap).
+    fn npad(&self, player: usize) -> Option<(usize, ControllerType)> {
+        let mut controller = self.players[player].0?;
+        let supports = |style: u32| self.supported_styles & style != 0;
+        match controller {
+            ControllerType::Handheld if self.docked => return None,
+            ControllerType::JoyConPair if !supports(STYLE_JOY_DUAL) && supports(STYLE_FULL_KEY) => {
+                controller = ControllerType::ProController;
+            }
+            ControllerType::ProController
+                if !supports(STYLE_FULL_KEY) && supports(STYLE_JOY_DUAL) =>
+            {
+                controller = ControllerType::JoyConPair;
+            }
+            _ => {}
+        }
+        let (entry, id) = match controller {
+            ControllerType::Handheld => (HANDHELD_ENTRY, NPAD_ID_HANDHELD),
+            _ => (player, player as u32),
+        };
+        let player_supported = self
+            .supported_players
+            .as_ref()
+            .is_none_or(|players| players.contains(&id));
+        (self.active && supports(controller.values(self.docked).style) && player_supported)
+            .then_some((entry, controller))
+    }
+
+    /// The connected controller of each npad entry, and its state.
+    fn npads(&self) -> [Option<(ControllerType, PadState)>; NPAD_COUNT] {
+        let mut npads = [None; NPAD_COUNT];
+        for player in 0..PLAYERS {
+            if let Some((entry, controller)) = self.npad(player) {
+                npads[entry] = Some((controller, self.players[player].1));
+            }
+        }
+        npads
+    }
+}
+
+/// The controller input of hid: the controller of each player and its
+/// state. Clones share them.
 #[derive(Clone, Debug, Default)]
 pub struct Input {
     shared: Arc<Mutex<Shared>>,
 }
 
 impl Input {
-    /// Sets the state of the controller, which the next update writes.
-    pub fn set(&self, state: PadState) {
-        self.lock().input = state;
+    /// Sets the state of the controller of `player` (0 for player 1),
+    /// which the next update writes.
+    pub fn set(&self, player: usize, state: PadState) {
+        self.lock().players[player].1 = state;
     }
 
-    /// The state of the controller.
-    pub fn get(&self) -> PadState {
-        self.lock().input
+    /// The state of the controller of `player`.
+    pub fn get(&self, player: usize) -> PadState {
+        self.lock().players[player].1
+    }
+
+    /// Gives `player` (0 for player 1) the controller `controller`, or no
+    /// controller. Only player 1 can have a handheld controller.
+    pub fn connect(&self, player: usize, controller: Option<ControllerType>) -> Result<(), String> {
+        if player >= PLAYERS {
+            return Err(format!("there is no player {}", player + 1));
+        }
+        if controller == Some(ControllerType::Handheld) && player != 0 {
+            return Err(format!(
+                "player {} cannot have a handheld controller",
+                player + 1
+            ));
+        }
+        self.lock().players[player].0 = controller;
+        Ok(())
+    }
+
+    /// Sets docked mode (true) or handheld mode (false). A handheld
+    /// controller connects only in handheld mode.
+    pub fn set_docked(&self, docked: bool) {
+        self.lock().docked = docked;
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -142,27 +367,43 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
     registry.register_with(move || Hid {
         input: service.clone(),
     });
-    let mut npad = Npad::default();
+    // The image of each npad entry, and its controller.
+    let mut npads: Vec<(Option<ControllerType>, Npad)> =
+        (0..NPAD_COUNT).map(|_| (None, Npad::empty())).collect();
     let input = input.clone();
     Box::new(move |context: &mut TaskContext<'_>| {
         let shared = input.lock();
-        if !shared.active {
-            return Ok(());
-        }
-        let state = shared.input;
+        let (connected, docked) = (shared.npads(), shared.docked);
         drop(shared);
-        npad.update(state);
-        for words in npad.steps() {
-            if !context.update_shared_memory(SHARED_MEMORY_NAME, NPAD_OFFSET, &words)? {
-                return Ok(());
+        for (entry, ((controller, npad), now)) in npads.iter_mut().zip(connected).enumerate() {
+            let type_now = now.map(|(controller, _)| controller);
+            if *controller != type_now {
+                // As Ryujinx SetupNpad, a new controller starts from a new
+                // npad, and a disconnected one leaves an empty npad.
+                *controller = type_now;
+                npad.words = match type_now {
+                    Some(controller) => Npad::new(controller, docked).words,
+                    None => Npad::empty().words,
+                };
+            } else if type_now.is_none() {
+                continue;
             }
+            if let Some((controller, state)) = now {
+                npad.update(state, controller.values(docked));
+            }
+            let offset = NPAD_OFFSET + (entry * NPAD_ENTRY_SIZE) as u64;
+            for words in npad.steps() {
+                if !context.update_shared_memory(SHARED_MEMORY_NAME, offset, &words)? {
+                    return Ok(());
+                }
+            }
+            npad.published = npad.words.clone();
         }
-        npad.published = npad.words.clone();
         Ok(())
     })
 }
 
-/// The image of the npad of player 1, as 64-bit words.
+/// The image of an npad entry, as 64-bit words.
 struct Npad {
     words: Vec<u64>,
     /// The words in the shared memory: the image of the last update that
@@ -170,16 +411,21 @@ struct Npad {
     published: Vec<u64>,
 }
 
-impl Default for Npad {
-    /// A connected Pro Controller with empty LIFOs.
-    fn default() -> Npad {
-        let mut npad = Npad {
+impl Npad {
+    /// An npad without a controller: all zeros.
+    fn empty() -> Npad {
+        Npad {
             words: vec![0; NPAD_ENTRY_SIZE / 8],
             published: vec![0; NPAD_ENTRY_SIZE / 8],
-        };
-        npad.put32(STYLE_SET, STYLE_FULL_KEY);
-        // HidNpadJoyAssignmentMode_Dual.
-        npad.put32(JOY_ASSIGNMENT_MODE, 0);
+        }
+    }
+
+    /// A connected `controller` with empty LIFOs (Ryujinx SetupNpad).
+    fn new(controller: ControllerType, docked: bool) -> Npad {
+        let values = controller.values(docked);
+        let mut npad = Npad::empty();
+        npad.put32(STYLE_SET, values.style);
+        npad.put32(JOY_ASSIGNMENT_MODE, values.assignment);
         // HidColorAttribute_Ok (0), then the main and the sub color.
         npad.put32(FULL_KEY_COLOR + 4, BODY_GRAY);
         npad.put32(FULL_KEY_COLOR + 8, BUTTON_GRAY);
@@ -187,20 +433,18 @@ impl Default for Npad {
         npad.put32(JOY_COLOR + 8, BUTTON_GRAY);
         npad.put32(JOY_COLOR + 0xc, BODY_NEON_RED);
         npad.put32(JOY_COLOR + 0x10, BUTTON_GRAY);
-        npad.put32(DEVICE_TYPE, DEVICE_TYPE_FULL_KEY);
-        npad.put64(SYSTEM_PROPERTIES, SYSTEM_PROPERTIES_PRO);
+        npad.put32(DEVICE_TYPE, values.device_type);
+        npad.put64(SYSTEM_PROPERTIES, values.properties);
         for i in 0..3 {
             npad.put32(BATTERY_LEVEL + 4 * i, BATTERY_FULL);
         }
-        npad.put8(APPLET_FOOTER_UI_TYPE, APPLET_FOOTER_SWITCH_PRO_CONTROLLER);
+        npad.put8(APPLET_FOOTER_UI_TYPE, values.footer);
         for lifo in 0..LIFO_COUNT {
             npad.put64(LIFOS + LIFO_SIZE * lifo + LIFO_BUFFER_COUNT, ENTRIES);
         }
         npad
     }
-}
 
-impl Npad {
     fn get64(&self, offset: usize) -> u64 {
         self.words[offset / 8]
     }
@@ -257,18 +501,13 @@ impl Npad {
     }
 
     /// Writes a new entry to each LIFO, as Ryujinx does at each update:
-    /// `state` to the FullKey LIFO and to the SystemExt LIFO, and an empty
-    /// state to the others. The FullKey and SystemExt entries have the
-    /// attributes IsConnected and IsWired.
-    fn update(&mut self, state: PadState) {
+    /// `state` with the attributes of the controller to the LIFO of its
+    /// style and to the SystemExt LIFO, and an empty state to the others.
+    fn update(&mut self, state: PadState, values: TypeValues) {
         for lifo in 0..LIFO_COUNT {
-            let used = lifo == FULL_KEY_LIFO || lifo == SYSTEM_EXT_LIFO;
+            let used = lifo == values.lifo || lifo == SYSTEM_EXT_LIFO;
             let state = if used { state } else { PadState::default() };
-            let attributes = if used {
-                ATTRIBUTE_IS_CONNECTED | ATTRIBUTE_IS_WIRED
-            } else {
-                0
-            };
+            let attributes = if used { values.attributes } else { 0 };
             self.write_entry(LIFOS + LIFO_SIZE * lifo, state, attributes);
         }
     }
@@ -326,12 +565,7 @@ impl Hid {
         request: &Request,
     ) -> Result<Reply, Error> {
         let styles = input_u32("SetSupportedNpadStyleSet", request)?;
-        if styles & STYLE_FULL_KEY == 0 {
-            return Err(Error::Unsupported(format!(
-                "hid SetSupportedNpadStyleSet {styles:#x}, without the FullKey style: Smac \
-                 emulates only a Pro Controller"
-            )));
-        }
+        self.input.lock().supported_styles = styles;
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
@@ -353,12 +587,7 @@ impl Hid {
             .iter()
             .map(|id| u32::from_le_bytes(*id))
             .collect();
-        if !players.contains(&NPAD_ID_NO1) {
-            return Err(Error::Unsupported(format!(
-                "hid SetSupportedNpadIdType {players:#x?}, without player 1 (No1): Smac \
-                 emulates only player 1"
-            )));
-        }
+        self.input.lock().supported_players = Some(players);
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
@@ -450,7 +679,7 @@ mod tests {
 
     #[test]
     fn a_connected_npad_is_a_pro_controller() {
-        let npad = Npad::default();
+        let npad = Npad::new(ControllerType::ProController, true);
         assert_eq!(u32_at(&npad, 0), 1);
         assert_eq!(u32_at(&npad, 4), 0);
         assert_eq!(
@@ -476,14 +705,15 @@ mod tests {
     /// 16, and the index wraps after the 17 entries.
     #[test]
     fn updates_write_the_lifos() {
-        let mut npad = Npad::default();
+        let pro = ControllerType::ProController;
+        let mut npad = Npad::new(pro, true);
         let state = PadState {
             buttons: 1 << 10,
             stick_l: (-32768, 32767),
             stick_r: (0, -1),
         };
         for _ in 0..20 {
-            npad.update(state);
+            npad.update(state, pro.values(true));
         }
         let full_key = 0x28;
         assert_eq!(npad.get64(full_key + 0x10), 20 % 17);
@@ -516,13 +746,15 @@ mod tests {
     /// the second everything but the counts, the third the counts.
     #[test]
     fn steps_write_sampling_numbers_then_states_then_counts() {
-        let mut npad = Npad::default();
-        npad.update(PadState::default());
+        let values = ControllerType::ProController.values(true);
+        let mut npad = Npad::new(ControllerType::ProController, true);
+        npad.update(PadState::default(), values);
         npad.published = npad.words.clone();
-        npad.update(PadState {
+        let state = PadState {
             buttons: 1,
             ..PadState::default()
-        });
+        };
+        npad.update(state, values);
         let [first, second, third] = npad.steps();
         let changed = |a: &[u64], b: &[u64]| -> Vec<usize> {
             (0..a.len())
@@ -605,11 +837,89 @@ mod tests {
         }
     }
 
-    /// The standard styles and players of libnx padConfigureInput are
-    /// supported; styles without FullKey and players without player 1 stop
-    /// the run with an error.
+    /// The values of each type, as Ryujinx SetupNpad gives them: style,
+    /// device type, system properties, footer (docked and handheld mode),
+    /// LIFO and attributes.
     #[test]
-    fn only_a_pro_controller_as_player_1_is_supported() {
+    fn each_type_has_its_values() {
+        use ControllerType::*;
+        let table = [
+            (ProController, 0x1, 0x1, 0x6838, (12, 12), 0, 0x3, 0),
+            (Handheld, 0x2, 0xc, 0x6838, (4, 4), 1, 0x3, 0),
+            (JoyConPair, 0x4, 0x30, 0x6838, (5, 4), 2, 0x15, 0),
+            (JoyConLeft, 0x8, 0x10, 0x5038, (6, 2), 3, 0x5, 1),
+            (JoyConRight, 0x10, 0x20, 0x3038, (7, 3), 4, 0x11, 1),
+        ];
+        for (controller, style, device, properties, footers, lifo, attributes, assignment) in table
+        {
+            let docked = controller.values(true);
+            assert_eq!(
+                (docked.style, docked.device_type, docked.properties),
+                (style, device, properties),
+                "{controller:?}"
+            );
+            assert_eq!((docked.lifo, docked.attributes), (lifo, attributes));
+            assert_eq!((docked.footer, controller.values(false).footer), footers);
+            assert_eq!(docked.assignment, assignment);
+            let npad = Npad::new(controller, true);
+            assert_eq!(u32_at(&npad, JOY_ASSIGNMENT_MODE), assignment);
+        }
+    }
+
+    /// Controllers connect as Ryujinx Remap connects them.
+    #[test]
+    fn controllers_connect_as_ryujinx_connects_them() {
+        let mut shared = Shared::default();
+        let pro = ControllerType::ProController;
+        // Not before the npads are active.
+        assert_eq!(shared.npad(0), None);
+        shared.active = true;
+        assert_eq!(shared.npad(0), Some((0, pro)));
+        // A Pro Controller becomes a Joy-Con pair if the program supports
+        // only the pair, and the reverse.
+        shared.supported_styles = STYLE_JOY_DUAL;
+        assert_eq!(shared.npad(0), Some((0, ControllerType::JoyConPair)));
+        shared.supported_styles = STYLE_FULL_KEY;
+        shared.players[2].0 = Some(ControllerType::JoyConPair);
+        assert_eq!(shared.npad(2), Some((2, pro)));
+        // A style that the program does not support.
+        shared.players[3].0 = Some(ControllerType::JoyConLeft);
+        assert_eq!(shared.npad(3), None);
+        // A player that the program does not support.
+        shared.supported_styles = STYLES_STANDARD;
+        shared.supported_players = Some(vec![0, 1, NPAD_ID_HANDHELD]);
+        assert_eq!(shared.npad(2), None);
+        // A handheld controller is the Handheld npad, in handheld mode.
+        shared.players[0].0 = Some(ControllerType::Handheld);
+        assert_eq!(shared.npad(0), None);
+        shared.docked = false;
+        assert_eq!(
+            shared.npad(0),
+            Some((HANDHELD_ENTRY, ControllerType::Handheld))
+        );
+        let npads = shared.npads();
+        assert_eq!(npads.iter().filter(|npad| npad.is_some()).count(), 1);
+        assert_eq!(
+            npads[HANDHELD_ENTRY],
+            Some((ControllerType::Handheld, PadState::default()))
+        );
+    }
+
+    #[test]
+    fn only_player_1_can_have_a_handheld_controller() {
+        let input = Input::default();
+        assert!(input.connect(0, Some(ControllerType::Handheld)).is_ok());
+        let error = input
+            .connect(1, Some(ControllerType::Handheld))
+            .unwrap_err();
+        assert_eq!(error, "player 2 cannot have a handheld controller");
+        assert_eq!(input.connect(8, None).unwrap_err(), "there is no player 9");
+    }
+
+    /// The program sets the styles and players that it supports, and then
+    /// activates the npads.
+    #[test]
+    fn the_program_sets_what_it_supports() {
         let input = Input::default();
         let mut hid = Hid {
             input: input.clone(),
@@ -620,15 +930,10 @@ mod tests {
             hid.invoke(&mut Client(bytes), &request(command, data, pointer))
         };
         // HidNpadStyleSet_NpadStandard, then players No1 and Handheld.
-        assert!(invoke(100, &[0x1f, 0, 0, 0], &[]).is_ok());
+        assert!(invoke(100, &[0x2, 0, 0, 0], &[]).is_ok());
         assert!(invoke(102, &[0; 8], &[0, 0x20]).is_ok());
-        let error = invoke(100, &[0x2, 0, 0, 0], &[]).unwrap_err();
-        assert!(
-            error.to_string().contains("SetSupportedNpadStyleSet 0x2"),
-            "{error}"
-        );
-        let error = invoke(102, &[0; 8], &[1, 0x20]).unwrap_err();
-        assert!(error.to_string().contains("without player 1"), "{error}");
+        assert_eq!(input.lock().supported_styles, 0x2);
+        assert_eq!(input.lock().supported_players, Some(vec![0, 0x20]));
         assert!(!input.lock().active);
         assert!(invoke(109, &[5, 0, 0, 0], &[]).is_ok());
         assert!(input.lock().active);
