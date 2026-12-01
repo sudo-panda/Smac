@@ -65,6 +65,9 @@ pub mod shared_memory;
 pub mod event;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod parcel;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod time;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
