@@ -38,7 +38,13 @@
 //! angle and direction that it integrates from the angular velocity
 //! (`Orientation`). The program finds the LIFO from the handle that libnx
 //! hidGetSixAxisSensorHandles makes, without IPC.
+//!
+//! Each controller also has two vibration devices, left and right. The
+//! program sends vibration values for them (SendVibrationValue and
+//! SendVibrationValues), which `Input` keeps for the host
+//! (smac::gamepads), and a `RumbleWaker` tells the host of each change.
 
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -118,6 +124,15 @@ const SIX_AXIS_IS_CONNECTED: u32 = 1 << 0;
 /// The six-axis sensors of a controller: the sensor of the controller, or
 /// the left and the right Joy-Con of a pair.
 pub const SENSORS: usize = 2;
+
+/// The vibration devices of a controller: left (0) and right (1), the
+/// device index of libnx HidVibrationDeviceHandle.
+pub const VIBRATION_DEVICES: usize = 2;
+
+// libnx HidVibrationDeviceType and HidVibrationDevicePosition.
+const VIBRATION_LINEAR_RESONANT_ACTUATOR: u32 = 1;
+const VIBRATION_POSITION_LEFT: u32 = 1;
+const VIBRATION_POSITION_RIGHT: u32 = 2;
 
 /// HidNpadStyleTag values of libnx hid.h; the five standard styles are
 /// the styles that Ryujinx supports until the program sets them.
@@ -300,6 +315,53 @@ impl Default for Motion {
     }
 }
 
+/// A vibration value (libnx HidVibrationValue): the amplitude, from 0 to
+/// 1, and the frequency in Hz of the low and the high band.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vibration {
+    pub amp_low: f32,
+    pub freq_low: f32,
+    pub amp_high: f32,
+    pub freq_high: f32,
+}
+
+impl Default for Vibration {
+    /// No vibration, at the frequencies of yuzu's default value
+    /// (hid_types.h, DEFAULT_VIBRATION_VALUE).
+    fn default() -> Vibration {
+        Vibration {
+            amp_low: 0.0,
+            freq_low: 160.0,
+            amp_high: 0.0,
+            freq_high: 320.0,
+        }
+    }
+}
+
+impl Vibration {
+    /// The value in the 16 bytes `bytes`: four little-endian f32.
+    fn from_bytes(bytes: &[u8; 16]) -> Vibration {
+        let at = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+        Vibration {
+            amp_low: at(0),
+            freq_low: at(1),
+            amp_high: at(2),
+            freq_high: at(3),
+        }
+    }
+}
+
+/// A function that runs after a vibration value of a player changes, for
+/// example to wake the thread of the host gamepads.
+#[derive(Clone)]
+pub struct RumbleWaker(pub Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for RumbleWaker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RumbleWaker")
+    }
+}
+
 /// The state that the service and the update task share.
 #[derive(Debug)]
 struct Shared {
@@ -316,6 +378,9 @@ struct Shared {
     players: [(Option<ControllerType>, PadState); PLAYERS],
     /// The motion of the sensors of each player.
     motion: [[Motion; SENSORS]; PLAYERS],
+    /// The vibration value of each vibration device of each player.
+    vibration: [[Vibration; VIBRATION_DEVICES]; PLAYERS],
+    rumble_waker: Option<RumbleWaker>,
 }
 
 impl Default for Shared {
@@ -332,6 +397,8 @@ impl Default for Shared {
             docked: true,
             players,
             motion: [[Motion::default(); SENSORS]; PLAYERS],
+            vibration: [[Vibration::default(); VIBRATION_DEVICES]; PLAYERS],
+            rumble_waker: None,
         }
     }
 }
@@ -407,6 +474,34 @@ impl Input {
     /// The motion of the sensor `sensor` of the controller of `player`.
     pub fn motion(&self, player: usize, sensor: usize) -> Motion {
         self.lock().motion[player][sensor]
+    }
+
+    /// The vibration values of the left and the right vibration device of
+    /// the controller of `player`.
+    pub fn vibration(&self, player: usize) -> [Vibration; VIBRATION_DEVICES] {
+        self.lock().vibration[player]
+    }
+
+    /// Sets the function that runs after each change of a vibration value,
+    /// or none.
+    pub fn set_rumble_waker(&self, waker: Option<RumbleWaker>) {
+        self.lock().rumble_waker = waker;
+    }
+
+    /// Sets the vibration value of the device `device` (below
+    /// `VIBRATION_DEVICES`) of the controller of `player`, as a program
+    /// does, and runs the rumble waker if the value changes.
+    pub fn set_vibration(&self, player: usize, device: usize, value: Vibration) {
+        let mut shared = self.lock();
+        if shared.vibration[player][device] == value {
+            return;
+        }
+        shared.vibration[player][device] = value;
+        let waker = shared.rumble_waker.clone();
+        drop(shared);
+        if let Some(RumbleWaker(wake)) = waker {
+            wake();
+        }
     }
 
     /// Gives `player` (0 for player 1) the controller `controller`, or no
@@ -844,6 +939,93 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// GetVibrationDeviceInfo: takes a vibration device handle, and gives
+    /// the type and the position of the device (libnx
+    /// hidGetVibrationDeviceInfo, HidVibrationDeviceInfo): a linear
+    /// resonant actuator, left or right by its device index, as Ryujinx
+    /// gives them (IHidServer.cs).
+    fn vibration_device_info(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let handle = input_u32("GetVibrationDeviceInfo", request)?;
+        let (_, device) = vibration_handle("GetVibrationDeviceInfo", handle)?;
+        let position = [VIBRATION_POSITION_LEFT, VIBRATION_POSITION_RIGHT][device];
+        let mut data = VIBRATION_LINEAR_RESONANT_ACTUATOR.to_le_bytes().to_vec();
+        data.extend_from_slice(&position.to_le_bytes());
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
+    /// SendVibrationValue: takes a vibration device handle, a vibration
+    /// value, padding and the applet resource user ID (libnx
+    /// hidSendVibrationValue).
+    fn send_vibration(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let command = "SendVibrationValue";
+        let handle = input_u32(command, request)?;
+        let (player, device) = vibration_handle(command, handle)?;
+        let value = request.bytes::<16>(4).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "hid {command} with {} bytes of input",
+                request.data.len()
+            ))
+        })?;
+        self.input
+            .set_vibration(player, device, Vibration::from_bytes(&value));
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// CreateActiveVibrationDeviceList: gives an IActiveVibrationDeviceList.
+    fn create_vibration_list(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        context.output_object(Box::new(ActiveVibrationDeviceList));
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SendVibrationValues: takes the applet resource user ID, and the
+    /// vibration device handles and their values in two pointer buffers
+    /// (libnx hidSendVibrationValues).
+    fn send_vibrations(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let command = "SendVibrationValues";
+        let [handles, values, ..] = request.pointers.as_slice() else {
+            return Err(Error::Unsupported(format!(
+                "hid {command} without two pointer buffers"
+            )));
+        };
+        let mut handle_bytes = vec![0; handles.size as usize];
+        context.read(handles.address, &mut handle_bytes)?;
+        let mut value_bytes = vec![0; values.size as usize];
+        context.read(values.address, &mut value_bytes)?;
+        let handles = handle_bytes.as_chunks::<4>();
+        let values = value_bytes.as_chunks::<16>();
+        // All handles are right before any value changes.
+        if !handles.1.is_empty() || !values.1.is_empty() || handles.0.len() != values.0.len() {
+            return Err(Error::Unsupported(format!(
+                "hid {command} with {} bytes of handles and {} bytes of values",
+                handle_bytes.len(),
+                value_bytes.len()
+            )));
+        }
+        let devices = (handles.0.iter())
+            .map(|handle| vibration_handle(command, u32::from_le_bytes(*handle)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for ((player, device), value) in devices.into_iter().zip(values.0) {
+            self.input
+                .set_vibration(player, device, Vibration::from_bytes(value));
+        }
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// ActivateNpadWithRevision: takes the revision and the applet resource
     /// user ID, and activates the npads.
     fn activate_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -886,7 +1068,73 @@ impl Service for Hid {
             name: "ActivateNpadWithRevision",
             handler: Hid::activate_npad,
         },
+        Command {
+            id: 200,
+            name: "GetVibrationDeviceInfo",
+            handler: Hid::vibration_device_info,
+        },
+        Command {
+            id: 201,
+            name: "SendVibrationValue",
+            handler: Hid::send_vibration,
+        },
+        Command {
+            id: 203,
+            name: "CreateActiveVibrationDeviceList",
+            handler: Hid::create_vibration_list,
+        },
+        Command {
+            id: 206,
+            name: "SendVibrationValues",
+            handler: Hid::send_vibrations,
+        },
     ];
+}
+
+/// The IActiveVibrationDeviceList of hid.
+pub struct ActiveVibrationDeviceList;
+
+impl ActiveVibrationDeviceList {
+    /// ActivateVibrationDevice: takes a vibration device handle (libnx
+    /// hidInitializeVibrationDevices). The devices of each controller take
+    /// values at all times, so it checks the handle, as Ryujinx gives
+    /// success without an effect (IActiveVibrationDeviceList.cs).
+    fn activate(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let handle = input_u32("ActivateVibrationDevice", request)?;
+        vibration_handle("ActivateVibrationDevice", handle)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for ActiveVibrationDeviceList {
+    const NAME: &'static str = "IActiveVibrationDeviceList";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 0,
+        name: "ActivateVibrationDevice",
+        handler: ActiveVibrationDeviceList::activate,
+    }];
+}
+
+/// The player (0 for player 1) and the device index of the vibration
+/// device handle `handle` of `command`, if libnx
+/// hidInitializeVibrationDevices makes it for a style that Smac has: a u8
+/// style index from 3 (FullKey) to 7 (JoyRight), a u8 npad ID of players 1
+/// to 8 or Handheld, which is player 1, and a u8 device index 0 (left) or
+/// 1 (right).
+fn vibration_handle(command: &str, handle: u32) -> Result<(usize, usize), Error> {
+    let [style, npad, device, _] = handle.to_le_bytes();
+    let player = match u32::from(npad) {
+        NPAD_ID_HANDHELD => Some(0),
+        npad => Some(npad as usize).filter(|&player| player < PLAYERS),
+    };
+    match player {
+        Some(player) if (3..=7).contains(&style) && usize::from(device) < VIBRATION_DEVICES => {
+            Ok((player, usize::from(device)))
+        }
+        _ => Err(Error::Unsupported(format!(
+            "hid {command} with the vibration device handle {handle:#x}"
+        ))),
+    }
 }
 
 /// The u32 at the start of the input of `command`.
@@ -1021,6 +1269,61 @@ mod tests {
         );
     }
 
+    /// Vibration device handles have a style index from 3 to 7, an npad
+    /// ID of players 1 to 8 or Handheld (player 1), and a device index 0
+    /// or 1.
+    #[test]
+    fn vibration_handles_name_a_player_and_a_device() {
+        let handle = |style: u8, npad: u8, device: u8| u32::from_le_bytes([style, npad, device, 0]);
+        assert_eq!(vibration_handle("x", handle(3, 0, 1)).unwrap(), (0, 1));
+        assert_eq!(vibration_handle("x", handle(7, 7, 0)).unwrap(), (7, 0));
+        assert_eq!(vibration_handle("x", handle(4, 0x20, 1)).unwrap(), (0, 1));
+        for bad in [handle(8, 0, 0), handle(3, 8, 0), handle(3, 0, 2)] {
+            let error = vibration_handle("SendVibrationValue", bad).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unsupported: hid SendVibrationValue with the vibration device handle {bad:#x}"
+                )
+            );
+        }
+    }
+
+    /// The rumble waker runs when a vibration value changes, not when it
+    /// stays the same.
+    #[test]
+    fn the_rumble_waker_runs_on_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let input = Input::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        input.set_rumble_waker(Some(RumbleWaker(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let value = Vibration {
+            amp_high: 0.5,
+            ..Vibration::default()
+        };
+        input.set_vibration(2, 1, value);
+        input.set_vibration(2, 1, value);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(input.vibration(2), [Vibration::default(), value]);
+        let bytes: Vec<u8> = [0.5_f32, 100.0, 0.25, 200.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let value = Vibration::from_bytes(bytes.as_slice().try_into().unwrap());
+        assert_eq!(
+            (
+                value.amp_low,
+                value.freq_low,
+                value.amp_high,
+                value.freq_high
+            ),
+            (0.5, 100.0, 0.25, 200.0)
+        );
+    }
+
     /// The motion of a controller at rest.
     const REST: [Motion; SENSORS] = [Motion {
         acceleration: [0.0, 0.0, -1.0],
@@ -1149,7 +1452,8 @@ mod tests {
         assert_eq!(third, npad.words);
     }
 
-    /// A client whose memory has the players of SetSupportedNpadIdType.
+    /// A client whose memory has the bytes of its pointer buffers from
+    /// address 0x1000.
     struct Client(Vec<u8>);
 
     impl Context for Client {
@@ -1163,8 +1467,9 @@ mod tests {
             unreachable!()
         }
 
-        fn read(&mut self, _: u64, bytes: &mut [u8]) -> Result<(), Error> {
-            bytes.copy_from_slice(&self.0);
+        fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            let at = (address - 0x1000) as usize;
+            bytes.copy_from_slice(&self.0[at..at + bytes.len()]);
             Ok(())
         }
 
@@ -1315,5 +1620,40 @@ mod tests {
         assert!(!input.lock().active);
         assert!(invoke(109, &[5, 0, 0, 0], &[]).is_ok());
         assert!(input.lock().active);
+    }
+
+    /// SendVibrationValues changes no value if one of its handles is
+    /// wrong.
+    #[test]
+    fn send_vibration_values_checks_all_handles_first() {
+        let input = Input::default();
+        let mut hid = Hid {
+            input: input.clone(),
+        };
+        let handles = [
+            u32::from_le_bytes([3, 0, 0, 0]),
+            u32::from_le_bytes([8, 0, 0, 0]),
+        ];
+        let mut memory: Vec<u8> = handles
+            .iter()
+            .flat_map(|handle| handle.to_le_bytes())
+            .collect();
+        let value: Vec<u8> = [1.0_f32, 160.0, 0.0, 320.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        memory.extend(value.repeat(2));
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let request = Request {
+            pointers: vec![buffer(0x1000, 8), buffer(0x1008, 32)],
+            ..request(206, &[0; 8], None)
+        };
+        let error = hid.invoke(&mut Client(memory), &request).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SendVibrationValues with the vibration device handle 0x8")
+        );
+        assert_eq!(input.vibration(0), [Vibration::default(); 2]);
     }
 }

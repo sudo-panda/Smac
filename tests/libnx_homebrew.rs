@@ -572,6 +572,59 @@ mod needs_devkitpro {
             );
         }
 
+        /// The rumble part of the milestone 14 test: rumble initializes the
+        /// two vibration devices of player 1's Pro Controller
+        /// (CreateActiveVibrationDeviceList 203 and its
+        /// ActivateVibrationDevice 0), which are linear resonant actuators
+        /// (1) on the left (1) and the right (2) (GetVibrationDeviceInfo
+        /// 200). It sends a value to the left device (SendVibrationValue
+        /// 201), then both values (SendVibrationValues 206), of which only
+        /// the right one changes, so the waker of the fake host gamepad runs
+        /// twice. The gamepad gets the motors of Ryujinx: the low-frequency
+        /// motor from the low band of the right device (0.85 * 0xffff), and
+        /// the high-frequency motor from the low band of the left device
+        /// (0.15 * 0xffff).
+        #[test]
+        fn vibration_values_make_the_gamepad_rumble() {
+            use smac::gamepads::{GamepadEvent, GamepadPlayer, Gamepads};
+            use smac::hid::RumbleWaker;
+            use smac::mapping::Mapping;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex};
+            let gamepads = Arc::new(Mutex::new(Gamepads::new(
+                smac::hid::Input::default(),
+                Vec::new(),
+            )));
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let (setup_gamepads, counter) = (Arc::clone(&gamepads), Arc::clone(&wakes));
+            let run = run_nro_with_setup(&homebrew::nro("rumble"), move |kernel| {
+                let mut gamepads = setup_gamepads.lock().unwrap();
+                let wake = move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                };
+                gamepads.set_rumble_waker(Some(RumbleWaker(Arc::new(wake))));
+                let player = GamepadPlayer::new(0, Mapping::default_gamepad());
+                gamepads.set_players(kernel.hid_input(), vec![player]);
+                gamepads.handle(GamepadEvent::Added {
+                    id: 1,
+                    name: "Fake Gamepad".into(),
+                });
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "device 0: type 1, position 1",
+                    "device 1: type 1, position 2",
+                    "sent"
+                ]
+            );
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+            assert_eq!(gamepads.lock().unwrap().rumble(), [(1, 55704, 9830)]);
+        }
+
         /// The milestone 12 test: a fake host gamepad drives player 1 with a
         /// mapping that swaps A and B of the default gamepad mapping. Its
         /// east button, A by default, reaches the

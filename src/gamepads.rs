@@ -14,6 +14,10 @@
 //! right sensor of a combined Joy-Con pair, else the one sensor of the
 //! gamepad.
 //!
+//! The vibration values of a player's controller make its gamepad rumble
+//! (`motors`). A change of a value wakes the SDL thread, which applies the
+//! changes that `Gamepads::rumble` gives.
+//!
 //! `spawn` reads the gamepads with SDL3 on a thread of its own: the sdl3
 //! crate treats the first thread that starts SDL as its main thread, and
 //! SDL handles gamepad events on the thread that pumps its events.
@@ -24,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::hid::{Input, Motion, SENSORS};
+use crate::hid::{Input, Motion, RumbleWaker, SENSORS, VIBRATION_DEVICES, Vibration};
 use crate::mapping::{GamepadAxis, GamepadButton, HostInput, Mapper, Mapping};
 
 /// An event of a host gamepad, by the ID of the gamepad.
@@ -67,6 +71,25 @@ pub enum SensorKind {
     Gyroscope,
 }
 
+/// How long a rumble lasts: until the next change, as Ryujinx asks SDL for
+/// SDL_HAPTIC_INFINITY (SDL3Gamepad.cs, Rumble), which SDL limits to
+/// SDL_MAX_RUMBLE_DURATION_MS, 0xffff (SDL_sysjoystick.h).
+pub const RUMBLE_DURATION_MS: u32 = 0xffff;
+
+/// The strengths of the low- and the high-frequency motor of a gamepad,
+/// from 0 to 0xffff, for the vibration values of the left and the right
+/// device, as Ryujinx computes them with rumble strengths of 1
+/// (NpadController.cs, ApplyRumble; SDL3Gamepad.cs, Rumble): the low motor
+/// from the right device, mostly its low band, and the high motor from the
+/// left device, mostly its high band.
+pub fn motors([left, right]: [Vibration; VIBRATION_DEVICES]) -> (u16, u16) {
+    let low = (right.amp_low * 0.85 + right.amp_high * 0.15).min(1.0);
+    let high = (left.amp_low * 0.15 + left.amp_high * 0.85).min(1.0);
+    // Truncated, as Ryujinx casts them to ushort.
+    let raw = |strength: f32| (strength * f32::from(u16::MAX)) as u16;
+    (raw(low), raw(high))
+}
+
 /// The standard gravity in m/s² (SDL_STANDARD_GRAVITY).
 const STANDARD_GRAVITY: f32 = 9.80665;
 
@@ -97,6 +120,8 @@ struct Player {
     motion: [Motion; SENSORS],
     /// True if the sensors of the gamepad give the motion.
     sensors: bool,
+    /// The strengths of the motors of its gamepad.
+    rumble: (u16, u16),
 }
 
 /// A player with a gamepad profile, for `Gamepads`.
@@ -132,6 +157,10 @@ pub struct Gamepads {
     players: Vec<Player>,
     /// The gamepads, by ID and name, in the order in which they came.
     gamepads: Vec<(u32, String)>,
+    /// The gamepads that must stop their rumble.
+    stops: Vec<u32>,
+    /// The rumble waker of the input of the players.
+    waker: Option<RumbleWaker>,
 }
 
 impl Gamepads {
@@ -141,6 +170,8 @@ impl Gamepads {
             input,
             players: Vec::new(),
             gamepads: Vec::new(),
+            stops: Vec::new(),
+            waker: None,
         };
         gamepads.set_players(gamepads.input.clone(), players);
         gamepads
@@ -150,6 +181,14 @@ impl Gamepads {
     /// `input`, for example for the next run of a program. The gamepads
     /// that are there go to them.
     pub fn set_players(&mut self, input: Input, players: Vec<GamepadPlayer>) {
+        // The gamepads of the old players stop their rumble.
+        for player in &self.players {
+            if let Some(id) = player.gamepad.filter(|_| player.rumble != (0, 0)) {
+                self.stops.push(id);
+            }
+        }
+        self.input.set_rumble_waker(None);
+        input.set_rumble_waker(self.waker.clone());
         self.input = input;
         self.players = players
             .into_iter()
@@ -160,6 +199,7 @@ impl Gamepads {
                 gamepad: None,
                 motion: [Motion::default(); SENSORS],
                 sensors: player.sensors,
+                rumble: (0, 0),
             })
             .collect();
         self.assign();
@@ -192,6 +232,30 @@ impl Gamepads {
                 self.players[index].gamepad = Some(*id);
             }
         }
+    }
+
+    /// Sets the function that runs after each change of a vibration value
+    /// of the players, or none.
+    pub fn set_rumble_waker(&mut self, waker: Option<RumbleWaker>) {
+        self.input.set_rumble_waker(waker.clone());
+        self.waker = waker;
+    }
+
+    /// The changes of rumble since the last call: each gamepad and the
+    /// strengths of its low- and high-frequency motors.
+    pub fn rumble(&mut self) -> Vec<(u32, u16, u16)> {
+        let mut changes: Vec<(u32, u16, u16)> = self.stops.drain(..).map(|id| (id, 0, 0)).collect();
+        for player in &mut self.players {
+            let Some(id) = player.gamepad else {
+                continue;
+            };
+            let motors = motors(self.input.vibration(player.player));
+            if motors != player.rumble {
+                player.rumble = motors;
+                changes.push((id, motors.0, motors.1));
+            }
+        }
+        changes
     }
 
     /// The player of the gamepad `id`.
@@ -265,6 +329,7 @@ impl Gamepads {
             None => {
                 player.gamepad = None;
                 player.mapper.release_all();
+                player.rumble = (0, 0);
                 player.motion = [Motion::default(); SENSORS];
                 for sensor in (0..SENSORS).filter(|_| player.sensors) {
                     self.input
@@ -401,7 +466,7 @@ pub fn spawn(
                 let pump = sdl.event_pump()?;
                 Ok((sdl, subsystem, pump))
             });
-            let (_sdl, subsystem, mut pump) = match sdl {
+            let (sdl, subsystem, mut pump) = match sdl {
                 Ok(sdl) => {
                     let _ = started.send(Ok(()));
                     sdl
@@ -411,11 +476,42 @@ pub fn spawn(
                     return;
                 }
             };
+            // A change of a vibration value wakes the thread with a user
+            // event, which an SDL event queue takes from any thread.
+            if let Ok(events) = sdl.event() {
+                let sender = events.event_sender();
+                let wake = move || {
+                    // The queue can be full; the next event applies the
+                    // change.
+                    let _ = sender.push_event(sdl3::event::Event::User {
+                        timestamp: 0,
+                        window_id: 0,
+                        type_: sdl3::sys::events::SDL_EVENT_USER.0,
+                        code: 0,
+                        data1: std::ptr::null_mut(),
+                        data2: std::ptr::null_mut(),
+                    });
+                };
+                let mut gamepads = gamepads.lock().unwrap_or_else(PoisonError::into_inner);
+                gamepads.set_rumble_waker(Some(RumbleWaker(Arc::new(wake))));
+            }
             // The open gamepads, which SDL reads while they are open, and
             // whether each has left and right sensors.
-            let mut open = HashMap::new();
+            let mut open: HashMap<u32, (sdl3::gamepad::Gamepad, bool)> = HashMap::new();
             while !stopping.load(Ordering::Relaxed) {
-                let Some(event) = pump.wait_event_timeout(WAIT) else {
+                let event = pump.wait_event_timeout(WAIT);
+                // After each event or wait: a gamepad without rumble, or that
+                // went away, gives an error, which changes nothing.
+                let changes = gamepads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .rumble();
+                for (id, low, high) in changes {
+                    if let Some((gamepad, _)) = open.get_mut(&id) {
+                        let _ = gamepad.set_rumble(low, high, RUMBLE_DURATION_MS);
+                    }
+                }
+                let Some(event) = event else {
                     continue;
                 };
                 use sdl3::event::Event;
@@ -703,6 +799,62 @@ mod tests {
             Some((1, SensorKind::Accelerometer))
         );
         assert_eq!(sensor(S::Unknown, false), None);
+    }
+
+    /// The motors follow Ryujinx: the low-frequency motor from the right
+    /// device, 0.85 of its low band and 0.15 of its high band, and the
+    /// high-frequency motor from the left device, 0.15 of its low band and
+    /// 0.85 of its high band, at most 1, truncated to 0 to 0xffff.
+    #[test]
+    fn vibration_values_give_motor_strengths() {
+        let value = |amp_low, amp_high| Vibration {
+            amp_low,
+            amp_high,
+            ..Vibration::default()
+        };
+        assert_eq!(motors([Vibration::default(); 2]), (0, 0));
+        assert_eq!(motors([value(0.0, 1.0), value(1.0, 0.0)]), (55704, 55704));
+        assert_eq!(motors([value(1.0, 0.0), value(0.0, 1.0)]), (9830, 9830));
+        assert_eq!(motors([value(1.0, 1.0), value(2.0, 2.0)]), (65535, 65535));
+    }
+
+    /// Rumble gives each change of the motors of a gamepad once; a gamepad
+    /// of the old players stops when new players come.
+    #[test]
+    fn rumble_gives_the_changes_of_the_motors() {
+        let input = Input::default();
+        let mut gamepads = Gamepads::new(
+            input.clone(),
+            vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+        );
+        gamepads.handle(GamepadEvent::Added {
+            id: 5,
+            name: "Pad".into(),
+        });
+        assert_eq!(gamepads.rumble(), []);
+        input.set_vibration(
+            0,
+            1,
+            Vibration {
+                amp_low: 1.0,
+                ..Vibration::default()
+            },
+        );
+        assert_eq!(gamepads.rumble(), [(5, 55704, 0)]);
+        assert_eq!(gamepads.rumble(), []);
+        // A gamepad that comes back rumbles again.
+        gamepads.handle(GamepadEvent::Removed { id: 5 });
+        gamepads.handle(GamepadEvent::Added {
+            id: 5,
+            name: "Pad".into(),
+        });
+        assert_eq!(gamepads.rumble(), [(5, 55704, 0)]);
+        gamepads.set_players(
+            Input::default(),
+            vec![GamepadPlayer::new(1, Mapping::default_gamepad())],
+        );
+        assert_eq!(gamepads.rumble(), [(5, 0, 0)]);
+        assert_eq!(gamepads.rumble(), []);
     }
 
     /// New players get the gamepads that are there.

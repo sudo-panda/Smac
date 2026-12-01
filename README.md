@@ -154,7 +154,8 @@ player 1 can have a handheld controller, and only in handheld mode
 A gamepad with a gyroscope and an accelerometer gives the motion of its
 player's controller: a Joy-Con pair gets the left and the right sensors
 of a combined pair. A controller without a source of motion is at rest,
-face up.
+face up. The vibration of a controller makes its gamepad rumble, with the
+low- and high-frequency motors that SDL3 gives.
 
 A DSU server (the cemuhook protocol, for example a phone app or a driver
 of a controller that SDL cannot read) can give the motion of a player's
