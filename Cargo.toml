@@ -15,7 +15,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false }
 objc2-quartz-core = { version = "0.3.2", default-features = false }
-sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source-static"] }
+sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source-static", "hidapi"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.3"
 toml = "1.2.3"

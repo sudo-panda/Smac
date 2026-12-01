@@ -151,6 +151,11 @@ profiles `keyboard` and `gamepad` need no file. Only
 player 1 can have a handheld controller, and only in handheld mode
 (`docked = false`). Joy-Con 2 controllers use the Joy-Con types.
 
+A gamepad with a gyroscope and an accelerometer gives the motion of its
+player's controller: a Joy-Con pair gets the left and the right sensors
+of a combined pair. A controller without a source of motion is at rest,
+face up.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode

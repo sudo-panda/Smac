@@ -521,6 +521,55 @@ mod needs_devkitpro {
             );
         }
 
+        /// The motion part of the milestone 14 test: a fake host gamepad
+        /// with SDL sensor data drives the Pro Controller of player 1
+        /// (smac::gamepads), and the program reads the converted motion:
+        /// SDL m/s² and rad/s with y up become g and rotations per second
+        /// with z down. Players 2 and 3 are at rest.
+        #[test]
+        fn gamepad_sensors_reach_the_six_axis_sensors() {
+            use smac::gamepads::{GamepadEvent, Gamepads, SensorKind};
+            use smac::hid::ControllerType;
+            use smac::mapping::Mapping;
+            use std::f32::consts::TAU;
+            let run = run_nro_with_setup(&homebrew::nro("motion"), |kernel| {
+                let input = kernel.hid_input();
+                input.connect(1, Some(ControllerType::JoyConPair)).unwrap();
+                input.connect(2, Some(ControllerType::JoyConRight)).unwrap();
+                let mut gamepads =
+                    Gamepads::new(input, vec![(0, Mapping::default_gamepad(), None)]);
+                gamepads.handle(GamepadEvent::Added {
+                    id: 1,
+                    name: "Fake Gamepad".into(),
+                });
+                let sensor = |kind, data| GamepadEvent::Sensor {
+                    id: 1,
+                    sensor: 0,
+                    kind,
+                    data,
+                };
+                let gravity = 9.80665;
+                gamepads.handle(sensor(
+                    SensorKind::Accelerometer,
+                    [-gravity / 2.0, gravity, 0.0],
+                ));
+                gamepads.handle(sensor(SensorKind::Gyroscope, [TAU / 4.0, 0.0, -TAU / 2.0]));
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output[0],
+                "player 1: 1 state, acceleration 0.50 0.00 -1.00, angular velocity 0.25 0.50 \
+                 0.00, delta 4000000 ns, attributes 0x1"
+            );
+            assert_eq!(
+                run.debug_output[4],
+                "player 3: 1 state, acceleration 0.00 0.00 -1.00, angular velocity 0.00 0.00 \
+                 0.00, delta 4000000 ns, attributes 0x1"
+            );
+        }
+
         /// The milestone 12 test: a fake host gamepad drives player 1 with a
         /// mapping that swaps A and B of the default gamepad mapping. Its
         /// east button, A by default, reaches the

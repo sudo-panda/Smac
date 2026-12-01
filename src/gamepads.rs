@@ -9,6 +9,11 @@
 //! a gamepad whose config names no gamepad. When a gamepad goes away, its
 //! player gets a gamepad that has no player, if there is one.
 //!
+//! The gyroscope and accelerometer of a gamepad give the motion of the
+//! sensors of its player's controller (hid::Motion): the left and the
+//! right sensor of a combined Joy-Con pair, else the one sensor of the
+//! gamepad.
+//!
 //! `spawn` reads the gamepads with SDL3 on a thread of its own: the sdl3
 //! crate treats the first thread that starts SDL as its main thread, and
 //! SDL handles gamepad events on the thread that pumps its events.
@@ -19,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::hid::Input;
+use crate::hid::{Input, Motion, SENSORS};
 use crate::mapping::{GamepadAxis, GamepadButton, HostInput, Mapper, Mapping};
 
 /// An event of a host gamepad, by the ID of the gamepad.
@@ -43,6 +48,40 @@ pub enum GamepadEvent {
         axis: GamepadAxis,
         value: i16,
     },
+    /// The data of a six-axis sensor (below hid::SENSORS) of the gamepad,
+    /// in the units and axes of SDL3 (SDL_sensor.h): m/s² for the
+    /// accelerometer and rad/s for the gyroscope, with x to the right, y up
+    /// and z toward the player.
+    Sensor {
+        id: u32,
+        sensor: usize,
+        kind: SensorKind,
+        data: [f32; 3],
+    },
+}
+
+/// A kind of six-axis sensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorKind {
+    Accelerometer,
+    Gyroscope,
+}
+
+/// The standard gravity in m/s² (SDL_STANDARD_GRAVITY).
+const STANDARD_GRAVITY: f32 = 9.80665;
+
+/// The acceleration of SDL `data` in the units and axes of hid, as Eden
+/// converts it (sdl_driver.cpp, UpdateMotion): g, with x and z negated
+/// and y and z swapped.
+fn acceleration([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-x, z, -y].map(|value| value / STANDARD_GRAVITY)
+}
+
+/// The angular velocity of SDL `data` in the units and axes of hid, as
+/// Eden converts it (sdl_driver.cpp, UpdateMotion): rotations per second,
+/// with y and z swapped and the new y negated.
+fn angular_velocity([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x, -z, y].map(|value| value / std::f32::consts::TAU)
 }
 
 /// A player with a gamepad profile.
@@ -54,6 +93,8 @@ struct Player {
     mapper: Mapper,
     /// The ID of its gamepad, if it has one.
     gamepad: Option<u32>,
+    /// The motion of the sensors of its controller.
+    motion: [Motion; SENSORS],
 }
 
 /// The players with gamepad profiles, and their gamepads.
@@ -91,6 +132,7 @@ impl Gamepads {
                 device,
                 mapper: Mapper::new(mapping),
                 gamepad: None,
+                motion: [Motion::default(); SENSORS],
             })
             .collect();
         self.assign();
@@ -125,6 +167,13 @@ impl Gamepads {
         }
     }
 
+    /// The player of the gamepad `id`.
+    fn player_of(&mut self, id: u32) -> Option<&mut Player> {
+        self.players
+            .iter_mut()
+            .find(|player| player.gamepad == Some(id))
+    }
+
     /// Takes an event of a gamepad.
     pub fn handle(&mut self, event: GamepadEvent) {
         let (id, value) = match event {
@@ -156,6 +205,24 @@ impl Gamepads {
                 ];
                 (id, Some(halves))
             }
+            GamepadEvent::Sensor {
+                id,
+                sensor,
+                kind,
+                data,
+            } => {
+                let Some(player) = self.player_of(id) else {
+                    return;
+                };
+                let motion = &mut player.motion[sensor];
+                match kind {
+                    SensorKind::Accelerometer => motion.acceleration = acceleration(data),
+                    SensorKind::Gyroscope => motion.angular_velocity = angular_velocity(data),
+                }
+                let (number, motion) = (player.player, *motion);
+                self.input.set_motion(number, sensor, motion);
+                return;
+            }
         };
         let Some(player) = self
             .players
@@ -166,10 +233,16 @@ impl Gamepads {
         };
         let removed = value.is_none();
         match value {
-            // The gamepad was removed.
+            // The gamepad was removed: the controller stops and is at
+            // rest.
             None => {
                 player.gamepad = None;
                 player.mapper.release_all();
+                player.motion = [Motion::default(); SENSORS];
+                for sensor in 0..SENSORS {
+                    self.input
+                        .set_motion(player.player, sensor, Motion::default());
+                }
             }
             Some(values) => {
                 for (input, value) in values {
@@ -244,12 +317,48 @@ fn axis(axis: sdl3::gamepad::Axis) -> GamepadAxis {
     }
 }
 
+/// The sensor (below hid::SENSORS) and the kind of the SDL sensor
+/// `sensor` of a gamepad with left and right sensors if `pair`, or none if
+/// the sensor is not one of its own. SDL gives a combined Joy-Con pair
+/// left and right sensors, and also the right ones as its gyroscope and
+/// accelerometer (SDL_hidapi_switch.c and SDL_hidapi_switch2.c, "Use the
+/// right sensor in the combined Joy-Con pair"). Another gamepad has its
+/// own gyroscope and accelerometer; a left one is that of an extension,
+/// such as the Nunchuk of a Wii remote (SDL_hidapi_wii.c).
+fn sensor(sensor: sdl3::sensor::SensorType, pair: bool) -> Option<(usize, SensorKind)> {
+    use SensorKind::{Accelerometer, Gyroscope};
+    use sdl3::sensor::SensorType as S;
+    Some(match (sensor, pair) {
+        (S::Accelerometer, false) => (0, Accelerometer),
+        (S::Gyroscope, false) => (0, Gyroscope),
+        (S::AccelerometerLeft, true) => (0, Accelerometer),
+        (S::GyroscopeLeft, true) => (0, Gyroscope),
+        (S::AccelerometerRight, true) => (1, Accelerometer),
+        (S::GyroscopeRight, true) => (1, Gyroscope),
+        _ => return None,
+    })
+}
+
+/// Turns on the sensors that `gamepad` has, and tells whether it has left
+/// and right ones, as a combined Joy-Con pair has.
+fn enable_sensors(gamepad: &sdl3::gamepad::Gamepad) -> bool {
+    use sdl3::sensor::SensorType as S;
+    // SDL gives an error for a sensor that the gamepad does not have.
+    let enable = |sensor| gamepad.sensor_set_enabled(sensor, true).is_ok();
+    enable(S::Accelerometer);
+    enable(S::Gyroscope);
+    let left = enable(S::AccelerometerLeft) | enable(S::GyroscopeLeft);
+    let right = enable(S::AccelerometerRight) | enable(S::GyroscopeRight);
+    left && right
+}
+
 /// Starts SDL on a new thread, which gives the events of the gamepads to
 /// `gamepads` until it drops, and also to `observer` if there is one, for
-/// example for "press a button to bind". An error of SDL at the start is an
-/// error. SDL can start on one thread for each process (the sdl3 crate), so
-/// a program that runs several programs keeps one thread and gives it new
-/// players (Gamepads::set_players).
+/// example for "press a button to bind": all events but those of the
+/// sensors, which come hundreds of times a second. An error of SDL at the
+/// start is an error. SDL can start on one thread for each process (the
+/// sdl3 crate), so a program that runs several programs keeps one thread
+/// and gives it new players (Gamepads::set_players).
 pub fn spawn(
     gamepads: Arc<Mutex<Gamepads>>,
     observer: Option<mpsc::Sender<GamepadEvent>>,
@@ -275,7 +384,8 @@ pub fn spawn(
                     return;
                 }
             };
-            // The open gamepads, which SDL reads while they are open.
+            // The open gamepads, which SDL reads while they are open, and
+            // whether each has left and right sensors.
             let mut open = HashMap::new();
             while !stopping.load(Ordering::Relaxed) {
                 let Some(event) = pump.wait_event_timeout(WAIT) else {
@@ -289,7 +399,8 @@ pub fn spawn(
                         };
                         let name = gamepad.name().unwrap_or_default();
                         let id = u32::from(which);
-                        open.insert(id, gamepad);
+                        let pair = enable_sensors(&gamepad);
+                        open.insert(id, (gamepad, pair));
                         GamepadEvent::Added { id, name }
                     }
                     Event::GamepadRemoved { which, .. } => {
@@ -316,15 +427,34 @@ pub fn spawn(
                         axis: self::axis(axis),
                         value,
                     },
+                    Event::GamepadSensorUpdated {
+                        which,
+                        sensor,
+                        data,
+                        ..
+                    } => {
+                        let id = u32::from(which);
+                        let pair = open.get(&id).is_some_and(|(_, pair)| *pair);
+                        let Some((sensor, kind)) = self::sensor(sensor, pair) else {
+                            continue;
+                        };
+                        GamepadEvent::Sensor {
+                            id,
+                            sensor,
+                            kind,
+                            data,
+                        }
+                    }
                     _ => continue,
                 };
+                let observed = !matches!(event, GamepadEvent::Sensor { .. });
                 // The observer gets the event after the gamepads, so it sees
                 // a new gamepad in their names.
                 gamepads
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .handle(event.clone());
-                if let Some(observer) = &observer {
+                if let Some(observer) = observer.as_ref().filter(|_| observed) {
                     // The observer can end before the thread.
                     let _ = observer.send(event);
                 }
@@ -450,6 +580,79 @@ mod tests {
         let (observer, _events) = mpsc::channel();
         let thread = spawn(Arc::new(Mutex::new(gamepads)), Some(observer)).unwrap();
         drop(thread);
+    }
+
+    /// The sensors of a gamepad give the motion of its player's
+    /// controller, in g and rotations per second in the axes of hid; when
+    /// the gamepad goes away, the controller is at rest.
+    #[test]
+    fn sensors_give_the_motion_of_the_controller() {
+        use std::f32::consts::TAU;
+        let input = Input::default();
+        let mut gamepads =
+            Gamepads::new(input.clone(), vec![(0, Mapping::default_gamepad(), None)]);
+        gamepads.handle(GamepadEvent::Added {
+            id: 3,
+            name: "Pad".into(),
+        });
+        let sensor = |sensor, kind, data| GamepadEvent::Sensor {
+            id: 3,
+            sensor,
+            kind,
+            data,
+        };
+        // At rest, SDL gives 1 g up along y.
+        gamepads.handle(sensor(
+            0,
+            SensorKind::Accelerometer,
+            [0.0, STANDARD_GRAVITY, 0.0],
+        ));
+        gamepads.handle(sensor(
+            0,
+            SensorKind::Gyroscope,
+            [TAU, TAU / 2.0, -TAU / 4.0],
+        ));
+        let motion = input.motion(0, 0);
+        assert_eq!(motion.acceleration, [0.0, 0.0, -1.0]);
+        assert_eq!(motion.angular_velocity, [1.0, 0.25, 0.5]);
+        gamepads.handle(sensor(
+            1,
+            SensorKind::Accelerometer,
+            [-STANDARD_GRAVITY, 0.0, 0.0],
+        ));
+        assert_eq!(input.motion(0, 1).acceleration, [1.0, 0.0, 0.0]);
+        assert_eq!(input.motion(0, 0), motion);
+        gamepads.handle(GamepadEvent::Removed { id: 3 });
+        assert_eq!(input.motion(0, 0), Motion::default());
+        assert_eq!(input.motion(0, 1), Motion::default());
+    }
+
+    /// A combined Joy-Con pair has left and right sensors: its own
+    /// gyroscope and accelerometer repeat the right ones, so they are not
+    /// used. Another gamepad has one sensor.
+    #[test]
+    fn sdl_sensors_map_to_the_sensors_of_the_controller() {
+        use sdl3::sensor::SensorType as S;
+        assert_eq!(
+            sensor(S::Gyroscope, false),
+            Some((0, SensorKind::Gyroscope))
+        );
+        assert_eq!(
+            sensor(S::Accelerometer, false),
+            Some((0, SensorKind::Accelerometer))
+        );
+        assert_eq!(sensor(S::Gyroscope, true), None);
+        // A Wii remote has the left accelerometer of its Nunchuk.
+        assert_eq!(sensor(S::AccelerometerLeft, false), None);
+        assert_eq!(
+            sensor(S::GyroscopeLeft, true),
+            Some((0, SensorKind::Gyroscope))
+        );
+        assert_eq!(
+            sensor(S::AccelerometerRight, true),
+            Some((1, SensorKind::Accelerometer))
+        );
+        assert_eq!(sensor(S::Unknown, false), None);
     }
 
     /// New players get the gamepads that are there.
