@@ -45,6 +45,7 @@
 //! (smac::gamepads), and a `RumbleWaker` tells the host of each change.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -556,8 +557,10 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
                     Some(controller) => Npad::new(controller, docked),
                     None => Npad::empty(),
                 };
-                npad.words = new.words;
-                npad.orientations = new.orientations;
+                // The shared memory keeps the words of the old npad.
+                let published = std::mem::take(&mut npad.published);
+                *npad = new;
+                npad.published = published;
             } else if type_now.is_none() {
                 continue;
             }
@@ -693,22 +696,42 @@ fn multiply(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// The image of an npad entry, as 64-bit words.
-struct Npad {
+/// The image of a region of the shared memory with LIFOs, as 64-bit
+/// words.
+struct Image {
     words: Vec<u64>,
     /// The words in the shared memory: the image of the last update that
     /// the task wrote.
     published: Vec<u64>,
+    lifos: Vec<Lifo>,
+}
+
+/// The image of an npad entry, and the orientations of its sensors.
+struct Npad {
+    image: Image,
     /// The orientation of each sensor.
     orientations: [Orientation; SENSORS],
+}
+
+impl Deref for Npad {
+    type Target = Image;
+
+    fn deref(&self) -> &Image {
+        &self.image
+    }
+}
+
+impl DerefMut for Npad {
+    fn deref_mut(&mut self) -> &mut Image {
+        &mut self.image
+    }
 }
 
 impl Npad {
     /// An npad without a controller: all zeros.
     fn empty() -> Npad {
         Npad {
-            words: vec![0; NPAD_ENTRY_SIZE / 8],
-            published: vec![0; NPAD_ENTRY_SIZE / 8],
+            image: Image::new(NPAD_ENTRY_SIZE, Lifo::all().collect()),
             orientations: [Orientation::default(); SENSORS],
         }
     }
@@ -732,72 +755,8 @@ impl Npad {
             npad.put32(BATTERY_LEVEL + 4 * i, BATTERY_FULL);
         }
         npad.put8(APPLET_FOOTER_UI_TYPE, values.footer);
-        for lifo in Lifo::all() {
-            npad.put64(lifo.offset + LIFO_BUFFER_COUNT, ENTRIES);
-        }
+        npad.set_buffer_counts();
         npad
-    }
-
-    fn get64(&self, offset: usize) -> u64 {
-        self.words[offset / 8]
-    }
-
-    fn put64(&mut self, offset: usize, value: u64) {
-        self.words[offset / 8] = value;
-    }
-
-    /// Writes the bytes of `value` at `offset`, little-endian, in the
-    /// words.
-    fn put_bytes(&mut self, offset: usize, value: &[u8]) {
-        for (i, &byte) in value.iter().enumerate() {
-            let at = offset + i;
-            let shift = 8 * (at % 8);
-            let word = &mut self.words[at / 8];
-            *word = *word & !(0xff << shift) | u64::from(byte) << shift;
-        }
-    }
-
-    fn put32(&mut self, offset: usize, value: u32) {
-        self.put_bytes(offset, &value.to_le_bytes());
-    }
-
-    fn put8(&mut self, offset: usize, value: u8) {
-        self.put_bytes(offset, &[value]);
-    }
-
-    fn put_floats(&mut self, offset: usize, values: &[f32]) {
-        for (i, value) in values.iter().enumerate() {
-            self.put_bytes(offset + 4 * i, &value.to_le_bytes());
-        }
-    }
-
-    /// The images to write, in order, to change the shared memory from the
-    /// published image to the new one. `update_shared_memory` writes the
-    /// words of each image from the highest address to the lowest, so the
-    /// steps give the order of Ryujinx:
-    ///
-    /// 1. the sampling number of each new entry, before its state
-    ///    (AtomicStorage.SetObject), so that a program that reads the entry
-    ///    while it changes sees a new sampling number and reads it again;
-    /// 2. the states, then the index of each LIFO;
-    /// 3. the count of each LIFO, after its index (RingLifo.Write).
-    fn steps(&self) -> [Vec<u64>; 3] {
-        let mut step = self.published.clone();
-        for lifo in Lifo::all() {
-            let tail = self.get64(lifo.offset + LIFO_TAIL);
-            let sampling = lifo.entry(tail) / 8;
-            step[sampling] = self.words[sampling];
-        }
-        let first = step.clone();
-        let counts: Vec<usize> = Lifo::all()
-            .map(|lifo| (lifo.offset + LIFO_ENTRY_COUNT) / 8)
-            .collect();
-        for (i, word) in self.words.iter().enumerate() {
-            if !counts.contains(&i) {
-                step[i] = *word;
-            }
-        }
-        [first, step, self.words.clone()]
     }
 
     /// Writes a new entry to each LIFO, as Ryujinx does at each update:
@@ -848,6 +807,88 @@ impl Npad {
             });
         }
     }
+}
+
+impl Image {
+    /// A region of `size` bytes of zeros, with `lifos`.
+    fn new(size: usize, lifos: Vec<Lifo>) -> Image {
+        Image {
+            words: vec![0; size / 8],
+            published: vec![0; size / 8],
+            lifos,
+        }
+    }
+
+    /// Sets the buffer count of each LIFO: 17 entries.
+    fn set_buffer_counts(&mut self) {
+        for lifo in self.lifos.clone() {
+            self.put64(lifo.offset + LIFO_BUFFER_COUNT, ENTRIES);
+        }
+    }
+
+    fn get64(&self, offset: usize) -> u64 {
+        self.words[offset / 8]
+    }
+
+    fn put64(&mut self, offset: usize, value: u64) {
+        self.words[offset / 8] = value;
+    }
+
+    /// Writes the bytes of `value` at `offset`, little-endian, in the
+    /// words.
+    fn put_bytes(&mut self, offset: usize, value: &[u8]) {
+        for (i, &byte) in value.iter().enumerate() {
+            let at = offset + i;
+            let shift = 8 * (at % 8);
+            let word = &mut self.words[at / 8];
+            *word = *word & !(0xff << shift) | u64::from(byte) << shift;
+        }
+    }
+
+    fn put32(&mut self, offset: usize, value: u32) {
+        self.put_bytes(offset, &value.to_le_bytes());
+    }
+
+    fn put8(&mut self, offset: usize, value: u8) {
+        self.put_bytes(offset, &[value]);
+    }
+
+    fn put_floats(&mut self, offset: usize, values: &[f32]) {
+        for (i, value) in values.iter().enumerate() {
+            self.put_bytes(offset + 4 * i, &value.to_le_bytes());
+        }
+    }
+
+    /// The images to write, in order, to change the shared memory from the
+    /// published image to the new one. `update_shared_memory` writes the
+    /// words of each image from the highest address to the lowest, so the
+    /// steps give the order of Ryujinx:
+    ///
+    /// 1. the sampling number of each new entry, before its state
+    ///    (AtomicStorage.SetObject), so that a program that reads the entry
+    ///    while it changes sees a new sampling number and reads it again;
+    /// 2. the states, then the index of each LIFO;
+    /// 3. the count of each LIFO, after its index (RingLifo.Write).
+    fn steps(&self) -> [Vec<u64>; 3] {
+        let mut step = self.published.clone();
+        for &lifo in &self.lifos {
+            let tail = self.get64(lifo.offset + LIFO_TAIL);
+            let sampling = lifo.entry(tail) / 8;
+            step[sampling] = self.words[sampling];
+        }
+        let first = step.clone();
+        let counts: Vec<usize> = self
+            .lifos
+            .iter()
+            .map(|lifo| (lifo.offset + LIFO_ENTRY_COUNT) / 8)
+            .collect();
+        for (i, word) in self.words.iter().enumerate() {
+            if !counts.contains(&i) {
+                step[i] = *word;
+            }
+        }
+        [first, step, self.words.clone()]
+    }
 
     /// Writes an entry to `lifo`, as Ryujinx RingLifo.Write does: at the
     /// index after the newest entry, an empty entry with the sampling
@@ -855,7 +896,7 @@ impl Npad {
     /// at the offset that it gets, with that sampling number; then the
     /// index of the new entry, and the count plus one if the count is
     /// below 16.
-    fn push(&mut self, lifo: Lifo, state: impl FnOnce(&mut Npad, usize, u64)) {
+    fn push(&mut self, lifo: Lifo, state: impl FnOnce(&mut Image, usize, u64)) {
         let tail = self.get64(lifo.offset + LIFO_TAIL);
         let sampling = self.get64(lifo.entry(tail)) + 1;
         let index = (tail + 1) % ENTRIES;
