@@ -9,9 +9,18 @@ publish = false
 
 [workspace.dependencies]
 cc = "1.12.0"
+sha2 = "0.11.3"
+
+[dependencies]
+sha2 = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
+
+# Debug builds check the SHA-256 of the files of NUP packages, which can be
+# hundreds of MiB: an unoptimized SHA-256 takes minutes for them.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

@@ -32,6 +32,8 @@ pub mod console;
 
 pub mod program;
 
+pub mod nup;
+
 pub mod romfs;
 
 pub mod layout;
