@@ -60,11 +60,29 @@ pub mod handle_table;
 pub mod sessions;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod shared_memory;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod time;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod pl;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod set_sys;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
 
 pub mod version;
 
 pub mod clock;
+
+pub mod tzdata;
+
+pub mod tz;
+
+pub mod shared_font;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod context;

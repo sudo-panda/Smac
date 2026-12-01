@@ -24,3 +24,27 @@ commit = "11b08f2712264bbed731545085cbd9702096ceb7"
 "zstd.c" = "6f8e89a93f760ab2e9e48f8bbac766e254aa748a343e495eaa896ac441772e1f"
 "zstd.h" = "787f615a8d12e62811dc198c3003bccf035756da1a953ee5d182ca92849b276a"
 "zstd_errors.h" = "8336c9edf7c11fa7e3730efb05895d4619148f215849a820705e2e3819238cb2"
+
+# The IANA time zone database (public domain), which build.rs downloads
+# from data.iana.org and compiles with the zic of macOS.
+[tzdata]
+version = "2026f"
+sha256 = "01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d"
+
+# The open fonts of the shared fonts of pl:u, from the Google Fonts
+# repository at this commit (SIL Open Font License 1.1): each path with
+# the SHA-256 of its file. build.rs downloads them and makes the shared
+# fonts with scripts/shared_fonts.py.
+[fonts]
+commit = "3be84ecb1cb6f259e6766badc72d86fcb28f5232"
+"ofl/bizudgothic/BIZUDGothic-Regular.ttf" = "709fcd41e3209fb765da750472f55ccdf925653e9fa7e1eb007cb65c8f749c75"
+"ofl/notosanssc/NotoSansSC[wght].ttf" = "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
+"ofl/notosanstc/NotoSansTC[wght].ttf" = "864727d210d54f2537bbe23b3a839436c3992af72de9322af5270897246bd44f"
+"ofl/notosanskr/NotoSansKR[wght].ttf" = "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252"
+
+# fonttools (MIT), for scripts/shared_fonts.py: its pure-Python wheel from
+# PyPI, which the Python of the Xcode command line tools runs. This is the
+# last release that supports that Python (3.9).
+[fonttools]
+url = "https://files.pythonhosted.org/packages/79/6c/10280af05b44fafd1dff69422805061fa1af29270bc52dce031ac69540bf/fonttools-4.60.2-py3-none-any.whl"
+sha256 = "73cf92eeda67cf6ff10c8af56fc8f4f07c1647d989a979be9e388a49be26552a"

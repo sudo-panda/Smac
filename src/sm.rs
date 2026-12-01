@@ -107,6 +107,24 @@ mod tests {
         fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
             Ok(())
         }
+
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!("sm: reads no memory")
+        }
+
+        fn uptime(&self) -> std::time::Duration {
+            unreachable!("sm: reads no clock")
+        }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: crate::memory_map::Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("sm: has no shared memory")
+        }
     }
 
     fn request(command: u32, data: &[u8]) -> Request {

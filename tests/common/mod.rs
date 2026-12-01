@@ -25,7 +25,7 @@ use smac::ipc::{Reply, Request};
 use smac::kernel::{Kernel, SvcCall, Trace};
 use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
-use smac::memory_map::{MemoryMap, Regions};
+use smac::memory_map::{MemoryMap, Permission, Regions};
 use smac::mmu::{self, Access, PageTables};
 use smac::npdm::Npdm;
 use smac::nro::Nro;
@@ -375,11 +375,31 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 }
 
 /// The test service "smac:t" that `run_nro` registers: command 0 (AddOne)
-/// takes a u32 and gives it plus one. It has no other command.
+/// takes a u32 and gives it plus one. Command 2 (SharedMemory) gives a
+/// copy handle to its shared memory: `TEST_SHARED_MEMORY_SIZE` bytes that
+/// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
+/// It has no other command.
 #[derive(Default)]
 pub struct AddOne;
 
+pub const TEST_SHARED_MEMORY_SIZE: u64 = 0x8000;
+pub const TEST_SHARED_MEMORY_TEXT: &str = "Hello from the shared memory of smac:t.";
+
 impl AddOne {
+    fn shared_memory(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let contents = || format!("{TEST_SHARED_MEMORY_TEXT}\0").into_bytes();
+        let handle = context.shared_memory(
+            "smac:t",
+            TEST_SHARED_MEMORY_SIZE,
+            Permission::READ,
+            &contents,
+        )?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -391,11 +411,18 @@ impl AddOne {
 
 impl Service for AddOne {
     const NAME: &'static str = "smac:t";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 0,
-        name: "AddOne",
-        handler: AddOne::add_one,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "AddOne",
+            handler: AddOne::add_one,
+        },
+        Command {
+            id: 2,
+            name: "SharedMemory",
+            handler: AddOne::shared_memory,
+        },
+    ];
 }
 
 /// Like `run_nro`, with the kernel trace `trace`. Gives the trace lines.

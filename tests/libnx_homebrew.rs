@@ -82,7 +82,9 @@ mod needs_devkitpro {
         use super::super::common::nup::{
             BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
         };
-        use super::super::common::{DEADLINE, homebrew, run_nro, run_program};
+        use super::super::common::{
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_program,
+        };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
         /// does not implement. The SVC numbers are from libnx svc.s, and
@@ -252,6 +254,145 @@ mod needs_devkitpro {
                 1
             );
             assert!(count("ipc IStorage Read (0)") >= 2, "{lines:#?}");
+        }
+
+        /// shared_memory gets a copy handle to the shared memory of smac:t
+        /// (command 2), maps it with shmemMap (svcMapSharedMemory, 0x13, at
+        /// an address from virtmemFindAslr) and prints its text. Then the
+        /// Result codes, as Eden gives them (svc/svc_shared_memory.cpp,
+        /// k_shared_memory.cpp and k_page_table_base.cpp):
+        ///
+        /// 1. the pages are mapped: InvalidCurrentMemory (0xd401);
+        /// 2. half the size: InvalidSize (0xca01);
+        /// 3. read and write: InvalidNewMemoryPermission (0xd801);
+        /// 4. in the heap region: InvalidMemoryRegion (0xdc01);
+        /// 5. at the kernel code page, below the ASLR region:
+        ///    InvalidMemoryRegion;
+        /// 6. no handle: InvalidHandle (0xe401);
+        /// 7. shmemUnmap (svcUnmapSharedMemory, 0x14): success;
+        /// 8. again, where no pages are mapped: InvalidCurrentMemory;
+        /// 9. svcCloseHandle: success.
+        #[test]
+        fn shared_memory_maps_the_shared_memory_of_a_service() {
+            let run = run_nro(&homebrew::nro("shared_memory")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    TEST_SHARED_MEMORY_TEXT,
+                    "results: 0xd401 0xca01 0xd801 0xdc01 0xdc01 0xe401 0x0 0xd401 0x0"
+                ]
+            );
+        }
+
+        /// The milestone 9 time test. timeInitialize (libnx time.c) gets
+        /// the clocks and ITimeZoneService from time:u (commands 0 to 4)
+        /// and maps the shared memory of the clocks (command 20). Then:
+        ///
+        /// 1. timeGetCurrentTime reads the user clock from the shared
+        ///    memory: the UTC time of the host.
+        /// 2. LoadTimeZoneRule (4) and ToCalendarTime (100) convert
+        ///    2024-07-01T12:00:00Z to America/New_York: 08:00 EDT, the
+        ///    answer of `TZ=America/New_York date -r 1719835200` on macOS.
+        /// 3. GetDeviceLocationName (0) gives "UTC", and
+        ///    ToCalendarTimeWithMyRule (101) converts to UTC.
+        /// 4. A location name with no zone gives TimeZoneNotFound
+        ///    (0x7ba74: module 116, description 989).
+        #[test]
+        fn time_converts_a_fixed_utc_time_to_a_time_zone() {
+            let before = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let run = run_nro(&homebrew::nro("time")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let lines = &run.debug_output;
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+            let now: u64 = lines[0]
+                .strip_prefix("now: result 0x0, ")
+                .unwrap_or_else(|| panic!("{}", lines[0]))
+                .parse()
+                .unwrap();
+            assert!(
+                now >= before.saturating_sub(1) && now <= before + 5,
+                "{now} {before}"
+            );
+            assert_eq!(
+                lines[1..],
+                [
+                    "2024-07-01 08:00:00 EDT -14400 wday=1 yday=182 dst=1",
+                    "device: result 0x0, UTC",
+                    "2024-07-01 12:00:00 UTC 0 wday=1 yday=182 dst=0",
+                    "Nowhere/Town: result 0x7ba74",
+                ]
+            );
+        }
+
+        /// The milestone 9 font test. plInitialize (libnx pl.c) maps the
+        /// shared memory of pl:u (command 4), and plGetSharedFontByType
+        /// asks for the load state, size and offset of each font (commands
+        /// 1 to 3, and 0 once if a font were not loaded). Each font follows
+        /// its header, which starts with 0x18029a7f in little-endian order.
+        /// Then stb_truetype draws HIRAGANA LETTER A of BIZ UDGothic.
+        #[test]
+        fn font_draws_a_glyph_of_the_shared_font() {
+            let run = run_nro(&homebrew::nro("font")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let lines = &run.debug_output;
+            for (font, region) in smac::shared_font::regions().iter().enumerate() {
+                let expected = format!(
+                    "font {font}: result 0x0, offset {:#x}, size {:#x}, header 7f9a0218",
+                    region.offset, region.size
+                );
+                assert_eq!(lines[font], expected);
+            }
+            let glyph: Vec<&str> = lines[6..].iter().map(String::as_str).collect();
+            assert_eq!(glyph, GLYPH);
+        }
+
+        /// HIRAGANA LETTER A of BIZ UDGothic at 16 pixels, from stb_truetype:
+        /// its size, then its rows.
+        const GLYPH: [&str; 16] = [
+            "glyph U+3042: 14x15",
+            "..............",
+            ".....#........",
+            ".....#........",
+            ".############.",
+            ".....#........",
+            ".....#........",
+            "....#######...",
+            "...###...###..",
+            "..#..#..#...#.",
+            ".#...#.##...#.",
+            ".#...###....##",
+            "##...##.....#.",
+            ".#.###.....##.",
+            ".###....####..",
+            "........#.....",
+        ];
+
+        /// firmware gets the firmware version from set:sys with
+        /// GetFirmwareVersion2 (4, which libnx setsysGetFirmwareVersion sends
+        /// on 3.0.0+) and GetFirmwareVersion (3). Both write the version
+        /// that Smac makes (smac::set_sys::firmware_version) to the pointer
+        /// buffer.
+        #[test]
+        fn firmware_gets_the_firmware_version() {
+            let run = run_nro(&homebrew::nro("firmware")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let fields = "result 0x0, 20.0.0 rev 0.0, NX, hash \"\", 20.0.0, \
+                          NintendoSDK Firmware for NX 20.0.0-0.0";
+            assert_eq!(
+                run.debug_output,
+                [
+                    format!("GetFirmwareVersion2: {fields}"),
+                    format!("GetFirmwareVersion: {fields}"),
+                ]
+            );
         }
 
         /// The files of the host folder `folder`, as files of a package, with
