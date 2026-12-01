@@ -45,8 +45,8 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
 	lower_path=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
 
 	case "$lower_path" in
-	*.keys | *.nca | *.nsp | *.nsz | *.xci | *.xcz | *.rdc)
-		reject "$path" "this file type is not allowed (keys, game containers, GPU captures)"
+	*.keys | *.nca | *.nsp | *.nsz | *.xci | *.xcz | *.nup | *.rdc)
+		reject "$path" "this file type is not allowed (keys, game containers, game packages, GPU captures)"
 		;;
 	esac
 

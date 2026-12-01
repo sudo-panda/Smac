@@ -120,10 +120,10 @@ This repository must stay clean. This rule has priority over all other rules.
 - Logs, traces and dumps from commercial games do not go into the repository,
   issues or pull requests.
 
-The pre-commit hook in `.githooks/` rejects key files, game containers, GPU
-captures, `exefs/` and `romfs/` folders outside `tests/homebrew/`, files
-larger than 5 MiB, and lines that look like key entries. It cannot see into
-compressed files. CI runs the same hook on the whole tree. The hook is a
+The pre-commit hook in `.githooks/` rejects key files, game containers, NUP
+packages, GPU captures, `exefs/` and `romfs/` folders outside
+`tests/homebrew/`, files larger than 5 MiB, and lines that look like key
+entries. It cannot see into compressed files. CI runs the same hook on the whole tree. The hook is a
 second check, not the only check.
 
 ## License
