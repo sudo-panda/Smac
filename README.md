@@ -66,7 +66,8 @@ cargo test
 ```
 
 The first build downloads the zstd source that Smac uses for ZBIC and NUP
-files (see `pins.toml`), so it needs the network once.
+files, and the IANA time zone database, which it compiles with the `zic` of
+macOS (see `pins.toml`). So it needs the network once.
 
 Hypervisor.framework requires the `com.apple.security.hypervisor`
 entitlement. `cargo run` and `cargo test` sign each binary with

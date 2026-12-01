@@ -24,3 +24,9 @@ commit = "11b08f2712264bbed731545085cbd9702096ceb7"
 "zstd.c" = "6f8e89a93f760ab2e9e48f8bbac766e254aa748a343e495eaa896ac441772e1f"
 "zstd.h" = "787f615a8d12e62811dc198c3003bccf035756da1a953ee5d182ca92849b276a"
 "zstd_errors.h" = "8336c9edf7c11fa7e3730efb05895d4619148f215849a820705e2e3819238cb2"
+
+# The IANA time zone database (public domain), which build.rs downloads
+# from data.iana.org and compiles with the zic of macOS.
+[tzdata]
+version = "2026f"
+sha256 = "01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d"
