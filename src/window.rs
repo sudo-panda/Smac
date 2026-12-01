@@ -164,7 +164,7 @@ impl App {
         };
         let buffer = self
             .renderer
-            .draw(&drawable.texture())
+            .draw(&drawable.texture(), None)
             .map_err(|error| error.to_string())?;
         window.pre_present_notify();
         buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
