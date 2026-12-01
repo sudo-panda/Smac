@@ -616,6 +616,18 @@ impl Input {
         Ok(())
     }
 
+    /// The npad ID (HidNpadIdType) of the controller of `player`, if it has
+    /// one that connects: Handheld for a handheld controller in handheld
+    /// mode, else the number of the player, 0 for player 1.
+    pub fn npad_id(&self, player: usize) -> Option<u32> {
+        let shared = self.lock();
+        match shared.players[player].0? {
+            ControllerType::Handheld if shared.docked => None,
+            ControllerType::Handheld => Some(NPAD_ID_HANDHELD),
+            _ => Some(player as u32),
+        }
+    }
+
     /// Sets docked mode (true) or handheld mode (false). A handheld
     /// controller connects only in handheld mode.
     pub fn set_docked(&self, docked: bool) {

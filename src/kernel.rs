@@ -558,6 +558,7 @@ pub struct Kernel<M> {
     entropy: Option<[u64; 4]>,
     tasks: Vec<PeriodicTask>,
     hid_input: hid::Input,
+    nfc_reader: crate::nfp::Reader,
     events: Events,
     screen: Screen,
 }
@@ -621,7 +622,8 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, hid with its update task, and nvdrv.
+    /// time:u, pl:u, set:sys, hid with its update task, nfp:user with the
+    /// task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -629,6 +631,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
         let hid_task = hid::register(&mut registry, &hid_input);
+        let nfc_reader = crate::nfp::Reader::default();
+        let nfp_task = crate::nfp::register(&mut registry, &nfc_reader, &hid_input);
         let nvmap = crate::nvdrv::Nvmap::default();
         crate::nvdrv::register(&mut registry, &nvmap);
         let display = crate::vi::Display::default();
@@ -673,10 +677,12 @@ impl<M: UserMemory> Kernel<M> {
             entropy: None,
             tasks: Vec::new(),
             hid_input,
+            nfc_reader,
             events: Events::default(),
             screen,
         };
         kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
+        kernel.add_periodic_task(crate::nfp::READER_PERIOD, nfp_task);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel
     }
@@ -689,6 +695,11 @@ impl<M: UserMemory> Kernel<M> {
     /// The controller input of hid, which a host input source sets.
     pub fn hid_input(&self) -> hid::Input {
         self.hid_input.clone()
+    }
+
+    /// The NFC reader of nfp:user, on which the host puts an amiibo.
+    pub fn nfc_reader(&self) -> crate::nfp::Reader {
+        self.nfc_reader.clone()
     }
 
     /// Adds `task`, which the timer of the run calls each `period`, the

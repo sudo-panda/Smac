@@ -673,7 +673,8 @@ mod needs_devkitpro {
                 Event::Button(MouseButton::Left, false),
                 Event::Button(MouseButton::Right, true),
             ];
-            let run = run_nro_feeding(&homebrew::nro("mouse"), events, |input| {
+            let run = run_nro_feeding(&homebrew::nro("mouse"), events, |kernel| {
+                let input = kernel.hid_input();
                 input.connect_mouse(true);
                 let mut mouse = Mouse::new(input);
                 Box::new(move |event| match event {
@@ -695,6 +696,52 @@ mod needs_devkitpro {
                     "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x1",
                     "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x0",
                     "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x2",
+                ]
+            );
+        }
+
+        /// The amiibo part of the milestone 14 test: amiibo initializes
+        /// nfp:user (CreateUserInterface 0, Initialize 0), lists its device,
+        /// the reader of player 1's Pro Controller (ListDevices 2, GetNpadId
+        /// 21), attaches its events (17 and 18) and starts the detection
+        /// (3). The test puts an amiibo on the reader: the program gets the
+        /// activate event, the tag info (13: the UID, the protocol Type A
+        /// and the tag type 2) and, after a mount (5), the model info (16:
+        /// the character ID, variant, series, model number and figure
+        /// type). Then the test takes the amiibo away: the program gets the
+        /// deactivate event, GetModelInfo gives TagRemoved (0xc273), and
+        /// the device state is TagRemoved (3). A mount before a tag gives
+        /// WrongDeviceState (0x9273), and another device handle
+        /// DeviceNotFound (0x8073).
+        #[test]
+        fn an_amiibo_on_the_reader_reaches_the_program() {
+            use smac::amiibo::Amiibo;
+            // A plain dump, made here: the NTAG215 constants, a UID and an
+            // amiibo ID.
+            let mut dump = vec![0_u8; 540];
+            dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+            dump[0x1d4..0x1dc].copy_from_slice(&[0x04, 0x11, 0x22, 0xbb, 0x33, 0x44, 0x55, 0x66]);
+            dump[0x1dc..0x1e4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02]);
+            let amiibo = Amiibo::load(&dump, None).unwrap();
+            let events = vec![Some(amiibo), None];
+            let run = run_nro_feeding(&homebrew::nro("amiibo"), events, |kernel| {
+                let reader = kernel.nfc_reader();
+                Box::new(move |amiibo| match amiibo {
+                    Some(amiibo) => reader.place(amiibo),
+                    None => reader.remove(),
+                })
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "devices 1, npad 0, state 1; mount without a tag 0x9273, other device 0x8073",
+                    "ready",
+                    "found: uid 04112233445566, length 7, protocol 1, type 2; character 0102, \
+                     variant 3, series 7, number 1286, figure type 4",
+                    "removed: model info 0xc273, state 3",
                 ]
             );
         }

@@ -505,15 +505,15 @@ pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
 }
 
 /// Like `run_nro`, with events of a host input source, which the function
-/// that `make` gives for the controller input of hid hands to the
-/// controllers. The program prints "ready" when it reads the controller;
+/// that `make` gives for the kernel hands to its input, for example the
+/// controllers of hid. The program prints "ready" when it reads the input;
 /// then each event goes to the controllers after the program printed one
 /// more line, the line of the state of the event before it. So each state
 /// reaches the program before the next, at any speed of the host.
 pub fn run_nro_feeding<E: Send + 'static>(
     bytes: &[u8],
     events: Vec<E>,
-    make: impl FnOnce(smac::hid::Input) -> Box<dyn FnMut(E) + Send>,
+    make: impl FnOnce(&mut Kernel<&ProcessMemory<'_>>) -> Box<dyn FnMut(E) + Send>,
 ) -> Result<Run, Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
     run_image_with(&image, Trace::default(), DEADLINE, move |kernel| {
@@ -522,7 +522,7 @@ pub fn run_nro_feeding<E: Send + 'static>(
             // The run can end before the feeder.
             let _ = sender.send(text.to_string());
         });
-        let mut handle = make(kernel.hid_input());
+        let mut handle = make(kernel);
         thread::spawn(move || {
             if !lines.iter().any(|line| line == "ready") {
                 return;
@@ -541,8 +541,8 @@ pub fn run_nro_feeding<E: Send + 'static>(
 /// Like `run_nro_feeding`, with key events of the host keyboard
 /// (smac::keyboard) for player 1.
 pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error> {
-    run_nro_feeding(bytes, events.to_vec(), |input| {
-        let mut keyboard = Keyboard::new(input);
+    run_nro_feeding(bytes, events.to_vec(), |kernel| {
+        let mut keyboard = Keyboard::new(kernel.hid_input());
         Box::new(move |event: KeyEvent| keyboard.handle(&event))
     })
 }
@@ -558,8 +558,8 @@ pub fn run_nro_with_gamepad(
     mapping: Mapping,
     events: &[GamepadEvent],
 ) -> Result<Run, Error> {
-    run_nro_feeding(bytes, events.to_vec(), |input| {
-        let mut gamepads = Gamepads::new(input, vec![GamepadPlayer::new(0, mapping)]);
+    run_nro_feeding(bytes, events.to_vec(), |kernel| {
+        let mut gamepads = Gamepads::new(kernel.hid_input(), vec![GamepadPlayer::new(0, mapping)]);
         gamepads.handle(GamepadEvent::Added {
             id: 1,
             name: FAKE_GAMEPAD.into(),
