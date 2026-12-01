@@ -452,6 +452,35 @@ mod needs_devkitpro {
             );
         }
 
+        /// transfer_memory creates a transfer memory with no permission
+        /// (svcCreateTransferMemory, 0x15), as libnx nvInitialize does: its
+        /// pages have no permission and the Locked attribute (1). Then the
+        /// Result codes, as Eden gives them (svc/svc_transfer_memory.cpp):
+        ///
+        /// 1. an address that is not page aligned: InvalidAddress (0xcc01);
+        /// 2. no size: InvalidSize (0xca01);
+        /// 3. read, write and execute: InvalidNewMemoryPermission (0xd801);
+        /// 4. pages that are locked: InvalidCurrentMemory (0xd401);
+        /// 5. svcCloseHandle of the transfer memory: success.
+        ///
+        /// After the close, the pages are read and write (3) again, without
+        /// attributes, part of the heap block, and the program writes to
+        /// them.
+        #[test]
+        fn transfer_memory_locks_its_pages_until_the_close() {
+            let run = run_nro(&homebrew::nro("transfer_memory")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "locked: size 0x4000, permission 0, attribute 1",
+                    "results: 0xcc01 0xca01 0xd801 0xd401 0x0",
+                    "unlocked: permission 3, attribute 0",
+                ]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {

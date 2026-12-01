@@ -694,6 +694,14 @@ mod tests {
         fn update_shared_memory(&self, _: SharedMemoryId, _: u64, _: &[u64]) -> Result<(), Error> {
             unreachable!()
         }
+
+        fn lock_transfer_memory(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a

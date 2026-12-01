@@ -79,6 +79,11 @@ pub const SVC_UNMAP_MEMORY: u16 = 0x05;
 pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
 pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 
+/// svcCreateTransferMemory (`svc 0x15` in libnx svc.s): X1 is the address,
+/// X2 the size and W3 the permission. W0 returns a Result code, and W1 the
+/// handle.
+pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
+
 /// svcQueryMemory (`svc 0x6` in libnx svc.s). X0 is the address of a
 /// MemoryInfo struct for the output, and X2 the address to query. W0
 /// returns a Result code, and W1 the PageInfo.
@@ -293,6 +298,19 @@ pub trait UserMemory {
         offset: u64,
         words: &[u64],
     ) -> Result<(), Error>;
+
+    /// The memory part of svcCreateTransferMemory: locks `size` bytes at
+    /// `va` with `permission` for the process, and gives the Result code.
+    fn lock_transfer_memory(
+        &self,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error>;
+
+    /// Unlocks the memory of a transfer memory that closed, and gives the
+    /// Result code.
+    fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -367,6 +385,19 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     ) -> Result<(), Error> {
         (**self).update_shared_memory(id, offset, words)
     }
+
+    fn lock_transfer_memory(
+        &self,
+        va: u64,
+        size: u64,
+        permission: Permission,
+    ) -> Result<u32, Error> {
+        (**self).lock_transfer_memory(va, size, permission)
+    }
+
+    fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        (**self).unlock_transfer_memory(va, size)
+    }
 }
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
@@ -416,6 +447,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_QUERY_MEMORY => "QueryMemory",
         SVC_MAP_SHARED_MEMORY => "MapSharedMemory",
         SVC_UNMAP_SHARED_MEMORY => "UnmapSharedMemory",
+        SVC_CREATE_TRANSFER_MEMORY => "CreateTransferMemory",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
@@ -775,6 +807,52 @@ impl<M: UserMemory> Kernel<M> {
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
         vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// svcCreateTransferMemory, with the checks of Eden in their order
+    /// (svc/svc_transfer_memory.cpp, CreateTransferMemory; KTransferMemory):
+    /// address and size alignment, wrap, a permission of none, read or read
+    /// and write, then the lock of the memory, then the handle.
+    fn create_transfer_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?;
+        let permission = Permission(vcpu.reg(Reg::x(3))? as u32);
+        let (result, handle) = if !address.is_multiple_of(mmu::GRANULE) {
+            (RESULT_INVALID_ADDRESS, 0)
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            (RESULT_INVALID_SIZE, 0)
+        } else if address.checked_add(size).is_none() {
+            (RESULT_INVALID_CURRENT_MEMORY, 0)
+        } else if !matches!(
+            // IsValidTransferMemoryPermission.
+            permission,
+            Permission::NONE | Permission::READ | Permission::READ_WRITE
+        ) {
+            (RESULT_INVALID_NEW_MEMORY_PERMISSION, 0)
+        } else {
+            match self
+                .memory
+                .lock_transfer_memory(address, size, permission)?
+            {
+                RESULT_SUCCESS => {
+                    match self.handles.add(Object::TransferMemory { address, size }) {
+                        Some(handle) => (RESULT_SUCCESS, handle),
+                        None => {
+                            self.memory.unlock_transfer_memory(address, size)?;
+                            (RESULT_HANDLE_TABLE_FULL, 0)
+                        }
+                    }
+                }
+                result => (result, 0),
+            }
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        vcpu.set_reg(Reg::x(1), handle.into())?;
         Ok(Control::Continue)
     }
 
@@ -1257,6 +1335,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_UNMAP_SHARED_MEMORY => {
                 self.map_or_unmap_shared_memory(vcpu, /* map= */ false)?
             }
+            SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
@@ -1303,6 +1382,20 @@ impl<M: UserMemory> Kernel<M> {
             // for the life of the process, also where the process mapped
             // it.
             Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
+            // The services do not keep transfer memory, so the handle is
+            // its last reference, and its memory unlocks (Eden
+            // KTransferMemory::Finalize).
+            Some(Object::TransferMemory { address, size }) => {
+                let result = self.memory.unlock_transfer_memory(address, size)?;
+                if result != RESULT_SUCCESS {
+                    return Err(Error::Unsupported(format!(
+                        "the unlock of the transfer memory at {address:#x} gives {result:#x}"
+                    )));
+                }
+                // The page tables changed: return through the TLB flush stub.
+                vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+                RESULT_SUCCESS
+            }
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
@@ -1664,6 +1757,14 @@ mod tests {
         ) -> Result<(), Error> {
             self.updates.borrow_mut().push((id, offset, words.to_vec()));
             Ok(())
+        }
+
+        fn lock_transfer_memory(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
         }
     }
 

@@ -25,6 +25,12 @@ pub enum Object {
     /// A client handle of a session (`crate::sessions`).
     Session(SessionId),
     SharedMemory(SharedMemory),
+    /// A transfer memory: `size` bytes at `address` of the process, locked
+    /// while the handle is open.
+    TransferMemory {
+        address: u64,
+        size: u64,
+    },
 }
 
 /// The number of objects that a handle table holds: the size that Ryujinx
