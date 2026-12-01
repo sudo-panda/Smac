@@ -59,6 +59,11 @@ pub const DATA_SIZE: usize = 520;
 /// the data.
 pub const TAG_SIZE: usize = 540;
 
+/// The largest size of a dump: a whole tag and the 32 bytes of its
+/// signature, as yuzu takes it (virtual_amiibo.h,
+/// AmiiboSizeWithSignature).
+pub const DUMP_MAX_SIZE: usize = TAG_SIZE + 0x20;
+
 /// The size of the amiibo keys: a key for the data and a key for the tag
 /// (amiitool nfc3d_amiibo_keys).
 pub const KEYS_SIZE: usize = 160;
@@ -337,12 +342,12 @@ pub struct Amiibo {
 }
 
 impl Amiibo {
-    /// The amiibo of the dump `bytes`, of 520 to 540 bytes, with the
+    /// The amiibo of the dump `bytes`, of 520 to 572 bytes, with the
     /// user's amiibo `keys` if there are any.
     pub fn load(bytes: &[u8], keys: Option<&Keys>) -> Result<Amiibo, String> {
-        if !(DATA_SIZE..=TAG_SIZE).contains(&bytes.len()) {
+        if !(DATA_SIZE..=DUMP_MAX_SIZE).contains(&bytes.len()) {
             return Err(format!(
-                "an amiibo dump has {DATA_SIZE} to {TAG_SIZE} bytes, not {}",
+                "an amiibo dump has {DATA_SIZE} to {DUMP_MAX_SIZE} bytes, not {}",
                 bytes.len()
             ));
         }
@@ -619,11 +624,12 @@ mod tests {
         assert_eq!(amiibo.amiibo_id(), [1, 2, 3, 4, 5, 6, 7, 2]);
     }
 
-    /// A plain dump loads without keys and saves as it was.
+    /// A plain dump loads without keys and saves as it was, also with the
+    /// rest of the tag and its signature.
     #[test]
     fn plain_dumps_need_no_keys() {
         let mut bytes = test_plain().to_vec();
-        bytes.extend_from_slice(&[0x55; 12]);
+        bytes.extend_from_slice(&[0x55; 52]);
         let amiibo = Amiibo::load(&bytes, None).unwrap();
         assert_eq!((amiibo.format(), amiibo.readable()), (Format::Plain, true));
         assert_eq!(amiibo.save(None).unwrap(), bytes);
@@ -670,7 +676,7 @@ mod tests {
     fn bad_files_are_errors() {
         assert_eq!(
             Amiibo::load(&[0; 100], None).unwrap_err(),
-            "an amiibo dump has 520 to 540 bytes, not 100"
+            "an amiibo dump has 520 to 572 bytes, not 100"
         );
         assert_eq!(
             Amiibo::load(&[0; 540], None).unwrap_err(),

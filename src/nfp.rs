@@ -252,7 +252,7 @@ pub fn load(data_dir: &std::path::Path, name: &str) -> Result<(Amiibo, AmiiboFil
 }
 
 /// The file names of the amiibo dumps in the amiibo folder of the data
-/// folder `data_dir`, in order: the files of 520 to 540 bytes. A missing
+/// folder `data_dir`, in order: the files of 520 to 572 bytes. A missing
 /// folder has none.
 pub fn names(data_dir: &std::path::Path) -> Result<Vec<String>, String> {
     let folder = data_dir.join(AMIIBO_FOLDER);
@@ -265,7 +265,7 @@ pub fn names(data_dir: &std::path::Path) -> Result<Vec<String>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| format!("{}: {error}", folder.display()))?;
         let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-        let sized = (amiibo::DATA_SIZE as u64..=amiibo::TAG_SIZE as u64).contains(&size);
+        let sized = (amiibo::DATA_SIZE as u64..=amiibo::DUMP_MAX_SIZE as u64).contains(&size);
         // Hidden files, such as a new dump of Flush, are not amiibo.
         if let (true, Ok(name)) = (sized, entry.file_name().into_string())
             && !name.starts_with('.')
