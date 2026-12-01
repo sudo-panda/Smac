@@ -142,6 +142,31 @@ const CONTAINER_EXTENSIONS: [(&str, &str); 6] = [
     ("xcz", "XCZ"),
 ];
 
+/// A kind of program that Smac loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A loose ExeFS folder, or a folder with an exefs folder.
+    ExeFs,
+    Nup,
+    Nro,
+}
+
+/// The kind of the program at `path`, if `load` would load it as one: by
+/// the checks of `load`, which read only the start of a file. A program of
+/// a kind can still fail to load, for example with a damaged file.
+pub fn kind(path: &Path) -> Option<Kind> {
+    if fs::metadata(path).ok()?.is_dir() {
+        let has_main = |folder: PathBuf| folder.join("main").is_file();
+        return (has_main(path.join("exefs")) || has_main(path.to_path_buf()))
+            .then_some(Kind::ExeFs);
+    }
+    let start = read_start(path, 0x14).ok()?;
+    if nup::is_nup(&start) {
+        return Some(Kind::Nup);
+    }
+    (start.get(0x10..0x14) == Some(b"NRO0")).then_some(Kind::Nro)
+}
+
 /// Loads the program at `path`.
 pub fn load(path: &Path) -> Result<Program, LoadError> {
     let metadata = fs::metadata(path).map_err(|error| io_error(path, error))?;
@@ -617,6 +642,22 @@ mod tests {
                 error: NsoError::TooShort { len: 4 },
             }
         );
+    }
+
+    #[test]
+    fn kinds_follow_the_checks_of_load() {
+        let folder = Folder::new();
+        folder.write("game/exefs/main", &module(b'm'));
+        folder.write("loose/main", &module(b'm'));
+        folder.write("empty/readme", b"no program");
+        let nro = folder.write("a.nro", &nro::tests::nro(0x1000, 0x1000, 0x1000, 0));
+        let other = folder.write("a.nsp", &[0; 0x20]);
+        assert_eq!(kind(&folder.0.join("game")), Some(Kind::ExeFs));
+        assert_eq!(kind(&folder.0.join("loose")), Some(Kind::ExeFs));
+        assert_eq!(kind(&folder.0.join("empty")), None);
+        assert_eq!(kind(&nro), Some(Kind::Nro));
+        assert_eq!(kind(&other), None);
+        assert_eq!(kind(&folder.0.join("missing")), None);
     }
 
     #[test]

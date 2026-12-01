@@ -110,6 +110,8 @@ pub mod gamepads;
 
 pub mod data_dir;
 
+pub mod config;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nvdrv;
 
