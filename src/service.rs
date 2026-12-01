@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 
+use std::time::Duration;
+
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::memory_map::Permission;
@@ -96,6 +98,14 @@ pub trait Context {
     /// Copies `bytes` to the guest virtual address `address` of the
     /// client, for example into a receive buffer of the request.
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Copies the bytes at the guest virtual address `address` of the
+    /// client into `bytes`, for example from a send buffer of the request.
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
+
+    /// The time since the process started: the time of its system
+    /// counter (CNTPCT_EL0).
+    fn uptime(&self) -> Duration;
 
     /// Gives a new handle of the client to the shared memory `name` of the
     /// services, which the client maps with `permission`
@@ -182,6 +192,14 @@ mod tests {
 
         fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
             Ok(())
+        }
+
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!("the services of the tests read no memory")
+        }
+
+        fn uptime(&self) -> Duration {
+            unreachable!("the services of the tests read no clock")
         }
 
         fn shared_memory(

@@ -180,6 +180,14 @@ mod tests {
             Ok(())
         }
 
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!("fsp-srv reads no memory")
+        }
+
+        fn uptime(&self) -> std::time::Duration {
+            unreachable!("fsp-srv reads no clock")
+        }
+
         fn shared_memory(
             &mut self,
             _: &'static str,

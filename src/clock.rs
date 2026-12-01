@@ -30,6 +30,11 @@ impl Clock {
     pub fn ticks(&self) -> u64 {
         ticks(self.start.elapsed(), self.frequency)
     }
+
+    /// The time since the process started.
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
 }
 
 /// The ticks of `frequency` in `elapsed`, rounded down.

@@ -492,7 +492,12 @@ pub struct Kernel<M> {
 impl<M: UserMemory> Kernel<M> {
     /// The kernel of a process with `settings`, whose main thread runs on
     /// its core.
+    ///
+    /// The registry has the services that do not depend on the program:
+    /// time:u.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
+        let mut registry = Registry::default();
+        registry.register::<crate::time::StaticService>();
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
@@ -519,7 +524,7 @@ impl<M: UserMemory> Kernel<M> {
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
             sessions: Sessions::default(),
-            registry: Registry::default(),
+            registry,
             shared_memories: SharedMemories::default(),
             debug_output: VecDeque::new(),
             exited: false,
@@ -1247,6 +1252,7 @@ impl<M: UserMemory> Kernel<M> {
             handles: &mut self.handles,
             registry: &self.registry,
             shared_memories: &mut self.shared_memories,
+            clock: self.clock,
         };
         let outcome = self
             .sessions

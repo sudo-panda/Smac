@@ -286,6 +286,50 @@ mod needs_devkitpro {
             );
         }
 
+        /// The milestone 9 time test. timeInitialize (libnx time.c) gets
+        /// the clocks and ITimeZoneService from time:u (commands 0 to 4)
+        /// and maps the shared memory of the clocks (command 20). Then:
+        ///
+        /// 1. timeGetCurrentTime reads the user clock from the shared
+        ///    memory: the UTC time of the host.
+        /// 2. LoadTimeZoneRule (4) and ToCalendarTime (100) convert
+        ///    2024-07-01T12:00:00Z to America/New_York: 08:00 EDT, the
+        ///    answer of `TZ=America/New_York date -r 1719835200` on macOS.
+        /// 3. GetDeviceLocationName (0) gives "UTC", and
+        ///    ToCalendarTimeWithMyRule (101) converts to UTC.
+        /// 4. A location name with no zone gives TimeZoneNotFound
+        ///    (0x7ba74: module 116, description 989).
+        #[test]
+        fn time_converts_a_fixed_utc_time_to_a_time_zone() {
+            let before = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let run = run_nro(&homebrew::nro("time")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let lines = &run.debug_output;
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+            let now: u64 = lines[0]
+                .strip_prefix("now: result 0x0, ")
+                .unwrap_or_else(|| panic!("{}", lines[0]))
+                .parse()
+                .unwrap();
+            assert!(
+                now >= before.saturating_sub(1) && now <= before + 5,
+                "{now} {before}"
+            );
+            assert_eq!(
+                lines[1..],
+                [
+                    "2024-07-01 08:00:00 EDT -14400 wday=1 yday=182 dst=1",
+                    "device: result 0x0, UTC",
+                    "2024-07-01 12:00:00 UTC 0 wday=1 yday=182 dst=0",
+                    "Nowhere/Town: result 0x7ba74",
+                ]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {

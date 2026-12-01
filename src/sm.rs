@@ -108,6 +108,14 @@ mod tests {
             Ok(())
         }
 
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!("sm: reads no memory")
+        }
+
+        fn uptime(&self) -> std::time::Duration {
+            unreachable!("sm: reads no clock")
+        }
+
         fn shared_memory(
             &mut self,
             _: &'static str,

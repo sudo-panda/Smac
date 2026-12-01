@@ -15,7 +15,9 @@
 //! holds it.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use crate::clock::Clock;
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::Error;
 use crate::ipc::{
@@ -293,6 +295,7 @@ impl Sessions {
             handles,
             registry,
             shared_memories,
+            clock,
         } = server;
         let mut service = self
             .objects
@@ -315,6 +318,7 @@ impl Sessions {
                 handles: &mut *handles,
                 registry,
                 shared_memories,
+                clock,
                 objects: Vec::new(),
             };
             service
@@ -465,6 +469,8 @@ pub struct Server<'a> {
     pub handles: &'a mut HandleTable,
     pub registry: &'a Registry,
     pub shared_memories: &'a mut SharedMemories,
+    /// The system counter of the process.
+    pub clock: Clock,
 }
 
 /// The kernel as services see it.
@@ -474,6 +480,7 @@ struct ServiceContext<'a> {
     handles: &'a mut HandleTable,
     registry: &'a Registry,
     shared_memories: &'a mut SharedMemories,
+    clock: Clock,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -494,6 +501,14 @@ impl Context for ServiceContext<'_> {
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
         self.memory.write(address, bytes)
+    }
+
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        self.memory.read(address, bytes)
+    }
+
+    fn uptime(&self) -> Duration {
+        self.clock.elapsed()
     }
 
     fn shared_memory(
@@ -711,6 +726,7 @@ mod tests {
                 handles: &mut self.handles,
                 registry: &self.registry,
                 shared_memories: &mut self.shared_memories,
+                clock: Clock::new(19_200_000),
             };
             self.sessions.request(id, message, 0x51, server, None)
         }
