@@ -199,6 +199,10 @@ fn gitignore_excludes_keys_game_containers_and_game_folders() {
         "dumps/game.xcz",
         "dumps/game.nup",
         "captures/frame.rdc",
+        "key_retail.bin",
+        "data/key_retail.bin",
+        "data/unfixed-info.bin",
+        "locked-secret.bin",
         "exefs/main",
         "games/demo/exefs/main",
         "romfs/data.bin",
@@ -256,6 +260,22 @@ fn hook_rejects_keys_file() {
     repo.write("prod.keys", "keys\n");
     let output = repo.commit(&["prod.keys"]);
     assert_rejected(&output, &["prod.keys"]);
+}
+
+#[test]
+fn hook_rejects_amiibo_keys() {
+    let repo = ScratchRepo::with_hook("hook_amiibo_keys");
+    let paths = [
+        "key_retail.bin",
+        "data/Key_Retail.bin",
+        "unfixed-info.bin",
+        "data/locked-secret.bin",
+    ];
+    for path in paths {
+        repo.write(path, "keys\n");
+    }
+    let output = repo.commit(&paths);
+    assert_rejected(&output, &paths);
 }
 
 #[test]

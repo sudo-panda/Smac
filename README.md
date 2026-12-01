@@ -242,6 +242,11 @@ This repository must stay clean. This rule has priority over all other rules.
 - The repository contains no game files, no data extracted from games, no
   keys and no firmware. This includes tests, fixtures, docs, comments, commit
   messages and pull request text.
+- Smac needs no keys and no firmware of the Switch. The one exception is
+  amiibo: with the user's own amiibo keys (`key_retail.bin` in the data
+  folder), Smac reads and writes the dumps that the user made of their own
+  figures. The keys and the dumps never go into the repository; tests make
+  their keys and dumps in code.
 - The repository contains no Nintendo code and no code decompiled or
   disassembled from Nintendo software. Smac is implemented from public
   documentation (the [Switchbrew wiki](https://switchbrew.org), the
@@ -252,8 +257,8 @@ This repository must stay clean. This rule has priority over all other rules.
 - Logs, traces and dumps from commercial games do not go into the repository,
   issues or pull requests.
 
-The pre-commit hook in `.githooks/` rejects key files, game containers, NUP
-packages, GPU captures, `exefs/` and `romfs/` folders outside
+The pre-commit hook in `.githooks/` rejects key files, amiibo keys, game
+containers, NUP packages, GPU captures, `exefs/` and `romfs/` folders outside
 `tests/homebrew/`, files larger than 5 MiB, and lines that look like key
 entries. It cannot see into compressed files. CI runs the same hook on the whole tree. The hook is a
 second check, not the only check.
