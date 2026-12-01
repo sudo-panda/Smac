@@ -2,14 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The host keyboard as a controller. A host input source, such as a
-//! window, gives key events; `Keyboard` gives them to a mapper
-//! (smac::mapping) and sets the state of the controller of its player in
-//! `hid::Input`. At the start, the mapping is the default keyboard mapping
-//! of Ryujinx (`Mapping::default_keyboard`) for player 1.
+//! The host keyboard and mouse as a controller. A host input source, such
+//! as a window, gives key events and mouse buttons; `Keyboard` gives them to
+//! a mapper (smac::mapping) and sets the state of the controller of its
+//! player in `hid::Input`. At the start, the mapping is the default
+//! keyboard mapping of Ryujinx (`Mapping::default_keyboard`) for player 1.
 
 use crate::hid::{Input, PadState};
-use crate::mapping::{HostInput, Mapper, Mapping};
+use crate::mapping::{HostInput, Mapper, Mapping, MouseButton};
 
 /// A key that went down or up, by the W3C name of its place on a US
 /// layout, for example "KeyW" (UI Events KeyboardEvent code values), as
@@ -57,8 +57,17 @@ impl Keyboard {
 
     /// Takes a key event, and sets the new state of the controller.
     pub fn handle(&mut self, event: &KeyEvent) {
-        let value = if event.pressed { 1.0 } else { 0.0 };
-        self.mapper.set(HostInput::Key(event.code.clone()), value);
+        self.set(HostInput::Key(event.code.clone()), event.pressed);
+    }
+
+    /// Takes a mouse button that went down or up, and sets the new state of
+    /// the controller.
+    pub fn mouse(&mut self, button: MouseButton, pressed: bool) {
+        self.set(HostInput::Mouse(button), pressed);
+    }
+
+    fn set(&mut self, input: HostInput, pressed: bool) {
+        self.mapper.set(input, if pressed { 1.0 } else { 0.0 });
         self.input.set(self.player, self.state());
     }
 
@@ -87,6 +96,22 @@ mod tests {
         // Plus.
         assert_eq!(input.get(0).buttons, 1 << 10);
         keyboard.handle(&KeyEvent::new("Equal", false));
+        assert_eq!(input.get(0).buttons, 0);
+    }
+
+    #[test]
+    fn mouse_buttons_press_their_bindings() {
+        use crate::mapping::{Button, Target};
+        let input = Input::default();
+        let mut mapping = Mapping::default_keyboard();
+        let zr = Target::Button(Button::Zr);
+        mapping
+            .bindings
+            .insert(zr, HostInput::Mouse(MouseButton::Right));
+        let mut keyboard = Keyboard::with_mapping(input.clone(), 0, mapping);
+        keyboard.mouse(MouseButton::Right, true);
+        assert_eq!(input.get(0).buttons, 1 << 9);
+        keyboard.mouse(MouseButton::Right, false);
         assert_eq!(input.get(0).buttons, 0);
     }
 

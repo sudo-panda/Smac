@@ -4,8 +4,8 @@
 
 //! The window of the command-line binary. It shows the frames of the
 //! compositor with the Metal renderer in a CAMetalLayer, and gives the keys
-//! of the host keyboard to the controllers of the players with keyboard
-//! profiles (smac::keyboard).
+//! and the buttons of the mouse to the controllers of the players with
+//! keyboard profiles (smac::keyboard).
 //!
 //! The window runs on the main thread, as AppKit needs; the program runs on
 //! other threads. They share a mailbox with the last frame, and the
@@ -27,7 +27,7 @@ use objc2_metal::MTLCommandBuffer;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ButtonSource, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -36,7 +36,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::compositor::Frame;
 use crate::hid;
 use crate::keyboard::{KeyEvent, Keyboard};
-use crate::mapping::Mapping;
+use crate::mapping::{Mapping, MouseButton};
 use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
@@ -57,6 +57,19 @@ impl Mailbox {
     pub fn take(&self) -> Option<Frame> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+}
+
+/// The mouse button of the mappings for a button of winit, if it has one.
+fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
+    use winit::event::MouseButton as W;
+    Some(match button {
+        W::Left => MouseButton::Left,
+        W::Right => MouseButton::Right,
+        W::Middle => MouseButton::Middle,
+        W::Back => MouseButton::Back,
+        W::Forward => MouseButton::Forward,
+        _ => return None,
+    })
 }
 
 /// What the program's side gives the window.
@@ -227,6 +240,17 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => self.key_event(&event),
+            WindowEvent::PointerButton {
+                state,
+                button: ButtonSource::Mouse(button),
+                ..
+            } => {
+                if let Some(button) = mouse_button(button) {
+                    for keyboard in &mut self.keyboards {
+                        keyboard.mouse(button, state == ElementState::Pressed);
+                    }
+                }
+            }
             // Keys that go up while the window has no focus send no event.
             WindowEvent::Focused(false) => {
                 for keyboard in &mut self.keyboards {
@@ -281,6 +305,13 @@ mod tests {
             };
             assert_eq!(name.parse::<KeyCode>().unwrap().to_string(), *name);
         }
+    }
+
+    #[test]
+    fn mouse_buttons_have_their_names() {
+        use winit::event::MouseButton as W;
+        assert_eq!(mouse_button(W::Left), Some(MouseButton::Left));
+        assert_eq!(mouse_button(W::Forward), Some(MouseButton::Forward));
     }
 
     #[test]
