@@ -90,7 +90,8 @@ struct PadData {
 }
 
 /// The pad data of `packet`, if it is a pad data message of a server with
-/// the right version, length and CRC (yuzu udp_protocol.cpp, Validate).
+/// the right version, length and CRC (yuzu udp_protocol.cpp, Validate),
+/// and finite motion: one NaN would stay in the orientation of hid.
 fn pad_data(packet: &[u8]) -> Option<PadData> {
     let u16_at = |at: usize| u16::from_le_bytes([packet[at], packet[at + 1]]);
     let u32_at = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
@@ -108,13 +109,15 @@ fn pad_data(packet: &[u8]) -> Option<PadData> {
     if crc32(&[&zeroed]) != u32_at(8) {
         return None;
     }
-    Some(PadData {
+    let data = PadData {
         slot: packet[20],
         connected: packet[21] == CONNECTED,
         counter: u32_at(32),
         acceleration: [f32_at(76), f32_at(80), f32_at(84)],
         gyroscope: [f32_at(88), f32_at(92), f32_at(96)],
-    })
+    };
+    let mut values = data.acceleration.iter().chain(&data.gyroscope);
+    values.all(|value| value.is_finite()).then_some(data)
 }
 
 /// The motion of `data` in the units and axes of hid, as yuzu converts it
@@ -279,6 +282,10 @@ mod tests {
         let mut bad = packet.clone();
         bad[50] ^= 1;
         assert_eq!(pad_data(&bad), None);
+        let infinite = server_packet(1, 7, [0.0, f32::INFINITY, 0.0], [0.0; 3]);
+        assert_eq!(pad_data(&infinite), None);
+        let not_a_number = server_packet(1, 7, [0.0; 3], [f32::NAN, 0.0, 0.0]);
+        assert_eq!(pad_data(&not_a_number), None);
         let mut client = packet.clone();
         client[..4].copy_from_slice(b"DSUC");
         assert_eq!(pad_data(&client), None);

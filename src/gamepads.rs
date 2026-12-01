@@ -302,6 +302,10 @@ impl Gamepads {
                 kind,
                 data,
             } => {
+                // One NaN would stay in the orientation of hid.
+                if !data.iter().all(|value| value.is_finite()) {
+                    return;
+                }
                 let Some(player) = self.player_of(id).filter(|player| player.sensors) else {
                     return;
                 };
@@ -747,6 +751,9 @@ mod tests {
             [-STANDARD_GRAVITY, 0.0, 0.0],
         ));
         assert_eq!(input.motion(0, 1).acceleration, [1.0, 0.0, 0.0]);
+        assert_eq!(input.motion(0, 0), motion);
+        // Data that is not finite does not change the motion.
+        gamepads.handle(sensor(0, SensorKind::Gyroscope, [f32::NAN, 0.0, 0.0]));
         assert_eq!(input.motion(0, 0), motion);
         gamepads.handle(GamepadEvent::Removed { id: 3 });
         assert_eq!(input.motion(0, 0), Motion::default());
