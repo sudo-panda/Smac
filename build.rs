@@ -13,6 +13,11 @@
 //! - The time zone database (`smac::tzdata`): it downloads the IANA tzdata
 //!   release of the `[tzdata]` table, checks its SHA-256, compiles it with
 //!   the zic of macOS, and writes tzdata.rs, a table of the zone files.
+//! - The shared fonts (`smac::shared_font`): it downloads the fonts of the
+//!   `[fonts]` table and the fonttools wheel of the `[fonttools]` table,
+//!   checks their SHA-256, runs scripts/shared_fonts.py with the Python of
+//!   the Xcode command line tools, and writes shared_fonts.rs, a table of
+//!   the six fonts.
 
 use std::env;
 use std::fs;
@@ -40,9 +45,76 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=pins.toml");
     println!("cargo:rerun-if-changed=native/zstd.cpp");
+    println!("cargo:rerun-if-changed=scripts/shared_fonts.py");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     build_zstd(&out);
     build_tzdata(&out);
+    build_shared_fonts(&out);
+}
+
+/// The shared fonts that scripts/shared_fonts.py writes, in the order of
+/// their types.
+const SHARED_FONTS: [&str; 6] = [
+    "standard.ttf",
+    "chinese_simplified.ttf",
+    "extended_chinese_simplified.ttf",
+    "chinese_traditional.ttf",
+    "korean.ttf",
+    "nintendo_extended.ttf",
+];
+
+/// Makes the shared fonts in `out`/fonts, unless the stamp there names the
+/// same inputs, and writes `out`/shared_fonts.rs: `FONTS`, the bytes of
+/// each font in the order of its type.
+fn build_shared_fonts(out: &Path) {
+    let folder = out.join("fonts");
+    let downloads = folder.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let script = Path::new("scripts/shared_fonts.py");
+    let fonts = pins_table("fonts");
+    let commit = pin("fonts", "commit");
+    let stamp = folder.join("made");
+    // The stamp names each input of the fonts, so that a change of one
+    // makes them again.
+    let inputs = format!(
+        "{fonts:?} {} {} {}",
+        pin("fonttools", "sha256"),
+        sha256(script).unwrap(),
+        tool_version("/usr/bin/python3")
+    );
+    if fs::read_to_string(&stamp).ok().as_deref() != Some(inputs.as_str()) {
+        for (path, expected) in fonts.iter().filter(|(name, _)| name != "commit") {
+            // The script finds a variable font as <name>-VF.ttf.
+            let name = path.rsplit('/').next().unwrap().replace("[wght]", "-VF");
+            let url = format!(
+                "https://raw.githubusercontent.com/google/fonts/{commit}/{}",
+                path.replace('[', "%5B").replace(']', "%5D")
+            );
+            download_pinned(&url, &downloads.join(name), expected);
+        }
+        let wheel = folder.join("fonttools.whl");
+        download_pinned(
+            &pin("fonttools", "url"),
+            &wheel,
+            &pin("fonttools", "sha256"),
+        );
+        run(Command::new("/usr/bin/python3")
+            .arg("-I")
+            .arg(script)
+            .arg(&wheel)
+            .arg(&downloads)
+            .arg(&folder));
+        fs::write(&stamp, &inputs).unwrap();
+    }
+    let mut table = String::from(
+        "/// The bytes of each shared font, in the order of its type.\n\
+         pub static FONTS: [&[u8]; 6] = [\n",
+    );
+    for name in SHARED_FONTS {
+        table += &format!("    include_bytes!({:?}),\n", folder.join(name).display());
+    }
+    table += "];\n";
+    fs::write(out.join("shared_fonts.rs"), table).unwrap();
 }
 
 /// The value of `key` in the table `[table]` of pins.toml.

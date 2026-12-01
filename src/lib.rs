@@ -76,6 +76,8 @@ pub mod tzdata;
 
 pub mod tz;
 
+pub mod shared_font;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod context;
 
