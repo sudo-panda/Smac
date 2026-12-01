@@ -395,6 +395,24 @@ mod needs_devkitpro {
             );
         }
 
+        /// pad gets the shared memory of hid (hidInitialize: CreateAppletResource
+        /// and GetSharedMemoryHandle), activates the npads and sets the
+        /// supported styles and players (padConfigureInput:
+        /// ActivateNpadWithRevision 109, SetSupportedNpadIdType 102 and
+        /// SetSupportedNpadStyleSet 100). Within one second the update task
+        /// writes the Pro Controller of player 1: style FullKey (1), device
+        /// type FullKey (1), and no buttons.
+        #[test]
+        fn pad_finds_a_connected_pro_controller() {
+            let run = run_nro(&homebrew::nro("pad")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                ["connected: style 0x1, device type 0x1, buttons 0x0, left stick 0 0"]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {

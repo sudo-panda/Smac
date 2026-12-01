@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::clock::Clock;
 use crate::context::ThreadContext;
 use crate::handle_table::{HandleTable, Object};
+use crate::hid;
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
@@ -509,6 +510,7 @@ pub struct Kernel<M> {
     /// the first request.
     entropy: Option<[u64; 4]>,
     tasks: Vec<PeriodicTask>,
+    hid_input: hid::Input,
 }
 
 /// What a periodic task can use: the memory of the process and the
@@ -553,12 +555,14 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u and set:sys.
+    /// time:u, pl:u, set:sys, and hid with its update task.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
+        let hid_input = hid::Input::default();
+        let hid_task = hid::register(&mut registry, &hid_input);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
@@ -572,7 +576,7 @@ impl<M: UserMemory> Kernel<M> {
             tls: MAIN_THREAD_TLS,
             handles: 1,
         };
-        Kernel {
+        let mut kernel = Kernel {
             memory,
             scheduler,
             threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
@@ -596,7 +600,15 @@ impl<M: UserMemory> Kernel<M> {
             clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
             tasks: Vec::new(),
-        }
+            hid_input,
+        };
+        kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
+        kernel
+    }
+
+    /// The controller input of hid, which a host input source sets.
+    pub fn hid_input(&self) -> hid::Input {
+        self.hid_input.clone()
     }
 
     /// Adds `task`, which the timer of the run calls each `period`, the
@@ -1660,6 +1672,8 @@ mod tests {
     #[test]
     fn periodic_tasks_run_when_due_and_write_shared_memory() {
         let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        // Only the task of the test, without the hid task of the kernel.
+        kernel.tasks.clear();
         let period = Duration::from_millis(4);
         let mut count = 0;
         kernel.add_periodic_task(
