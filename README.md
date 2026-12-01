@@ -179,6 +179,22 @@ yuzu. The Joy-Con 2 mouse mode of Switch 2 games uses hid commands whose
 data no public documentation describes, so those commands give an error
 that names them.
 
+### Amiibo
+
+The NFC reader of player 1's controller can hold an amiibo: a dump that
+you made of your own figure, in the folder `amiibo` of the data folder.
+`amiibo = "<file name>"` at the top of `input.toml` puts it on the reader
+at the start, and the Games page of the settings window puts one on the
+reader, or takes it away, while a game runs.
+
+A dump from a figure is encrypted. To read and write its owner data (the
+application area of a game), Smac needs your own amiibo keys as
+`key_retail.bin` in the data folder; without them, a game gets only the
+character of the amiibo, and other uses stop with an error that names the
+file. A decrypted ("plain") dump, as `amiitool -d` writes it, needs no
+keys. Smac writes the changes of a game back to the dump, in its format.
+The register info (the owner's Mii and the nickname) is not available yet.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode

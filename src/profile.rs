@@ -347,6 +347,9 @@ pub struct InputConfig {
     /// True if the host mouse is the mouse of the programs. Off by default,
     /// as in Ryujinx (EnableMouse) and yuzu (mouse_enabled).
     pub mouse: bool,
+    /// The file name of the amiibo on the NFC reader at the start, in the
+    /// folder `amiibo` of the data folder.
+    pub amiibo: Option<String>,
     /// The settings of players 1 to 8; a player without settings has no
     /// controller.
     pub players: [Option<PlayerConfig>; PLAYERS],
@@ -364,6 +367,7 @@ impl Default for InputConfig {
         InputConfig {
             docked: true,
             mouse: false,
+            amiibo: None,
             players,
         }
     }
@@ -375,6 +379,17 @@ fn player_number(key: &str) -> Result<usize, String> {
     (1..=PLAYERS)
         .find(|number| number.to_string() == key)
         .ok_or_else(|| format!("there is no player \"{key}\": use 1 to {PLAYERS}"))
+}
+
+/// `name` if it is the name of a file, without a folder.
+fn check_amiibo_name(name: String) -> Result<String, String> {
+    let file = Path::new(&name).file_name().and_then(|file| file.to_str());
+    match file == Some(name.as_str()) && !name.starts_with('.') {
+        true => Ok(name),
+        false => Err(format!(
+            "the amiibo \"{name}\" is not the name of a file in the amiibo folder"
+        )),
+    }
 }
 
 fn docked_by_default() -> bool {
@@ -429,6 +444,8 @@ struct InputFile {
     docked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mouse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    amiibo: Option<String>,
     /// The players, by their numbers from 1 to 8.
     #[serde(default)]
     players: BTreeMap<String, PlayerFile>,
@@ -482,6 +499,7 @@ impl InputConfig {
             Ok(InputConfig {
                 docked: file.docked,
                 mouse: file.mouse,
+                amiibo: file.amiibo.map(check_amiibo_name).transpose()?,
                 players,
             })
         };
@@ -494,6 +512,7 @@ impl InputConfig {
         let file = InputFile {
             docked: self.docked,
             mouse: self.mouse,
+            amiibo: self.amiibo.clone(),
             players: self
                 .players
                 .iter()
@@ -699,6 +718,7 @@ mod tests {
         let mut config = InputConfig {
             docked: false,
             mouse: true,
+            amiibo: Some("Link.bin".into()),
             ..InputConfig::default()
         };
         config.players[3] = Some(PlayerConfig {
@@ -740,6 +760,14 @@ mod tests {
         assert_eq!(source.unwrap().server, "[::1]:26760".parse().unwrap());
         let error = dsu("localhost", 0).unwrap_err();
         assert!(error.contains("the DSU server \"localhost\" is not an IP address and a port, such as 127.0.0.1:26760"), "{error}");
+        fs::write(folder.join("input.toml"), "amiibo = \"../keys.bin\"\n").unwrap();
+        let error = InputConfig::load(&folder, None).unwrap_err();
+        assert!(
+            error.contains(
+                "the amiibo \"../keys.bin\" is not the name of a file in the amiibo folder"
+            ),
+            "{error}"
+        );
         let error = dsu("127.0.0.1:26760", 4).unwrap_err();
         assert!(
             error.contains("there is no DSU slot 4: use 0 to 3"),

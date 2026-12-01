@@ -11,7 +11,8 @@
 //! ```
 //!
 //! The settings have a page for each player and a page for the games
-//! folder, whose games run in the same window. While a game runs, F1 shows
+//! folder, whose games run in the same window, with the amiibo on the NFC
+//! reader. While a game runs, F1 shows
 //! or hides the settings; the keys go to the game while the settings are
 //! hidden. Closing the window ends Smac and its game. The mouse of the
 //! game, if the input config connects it, follows the pointer, the
@@ -94,6 +95,9 @@ mod app {
         gamepads: Vec<String>,
         /// A game that the user chose to run.
         run: Option<Game>,
+        /// The amiibo that the user put on the reader, or none, for the
+        /// reader of the game that runs.
+        amiibo: Option<Option<(smac::amiibo::Amiibo, smac::nfp::AmiiboFile)>>,
         /// The name of the game that runs.
         running: Option<String>,
     }
@@ -303,6 +307,28 @@ mod app {
         if panel.settings.games.is_empty() {
             ui.label("No games: set a folder with NRO files, NUP files or ExeFS folders.");
         }
+        let chosen = panel.settings.input.amiibo.clone();
+        let mut amiibo = chosen.clone();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Amiibo on the reader")
+                .selected_text(chosen.clone().unwrap_or("None".into()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut amiibo, None, "None");
+                    for name in &panel.settings.amiibo_names {
+                        ui.selectable_value(&mut amiibo, Some(name.clone()), name);
+                    }
+                });
+            if ui.button("Read the amiibo folder").clicked() {
+                let result = panel.settings.read_amiibo_names();
+                panel.report(result);
+            }
+        });
+        if amiibo != chosen {
+            match panel.settings.set_amiibo(amiibo.as_deref()) {
+                Ok(placed) => panel.amiibo = Some(placed),
+                Err(error) => panel.message = Some(error),
+            }
+        }
         let running = panel.running.is_some();
         egui::ScrollArea::vertical()
             .max_height(400.0)
@@ -326,6 +352,8 @@ mod app {
         keyboards: Vec<Keyboard>,
         mappings: Vec<(usize, smac::mapping::Mapping)>,
         mouse: Option<Mouse>,
+        /// The NFC reader of the game.
+        reader: Option<smac::nfp::Reader>,
     }
 
     impl RunningGame {
@@ -377,6 +405,27 @@ mod app {
             self.game.is_some() && !self.show_settings
         }
 
+        /// Puts the amiibo that the user chose on the reader of the game
+        /// that runs, or takes it away. A game that starts later gets the
+        /// amiibo of the input config; a game whose reader has not come
+        /// yet gets the choice when it comes.
+        fn place_amiibo(&mut self) {
+            let Some(game) = &self.game else {
+                self.panel.amiibo = None;
+                return;
+            };
+            let Some(reader) = &game.reader else {
+                return;
+            };
+            let Some(amiibo) = self.panel.amiibo.take() else {
+                return;
+            };
+            match amiibo {
+                Some((amiibo, file)) => reader.place(amiibo, Some(file)),
+                None => reader.remove(),
+            }
+        }
+
         /// Starts the game that the user chose, if any.
         fn start_game(&mut self) {
             let Some(game) = self.panel.run.take() else {
@@ -404,6 +453,7 @@ mod app {
                     run,
                     keyboards: Vec::new(),
                     mouse: None,
+                    reader: None,
                     mappings,
                 })
             })();
@@ -454,6 +504,9 @@ mod app {
                     })
                     .collect();
                 game.mouse = Some(Mouse::new(input));
+            }
+            if let Ok(reader) = game.run.readers.try_recv() {
+                game.reader = Some(reader);
             }
             if game.run.ended.load(Ordering::Acquire) {
                 let game = self.game.take().unwrap();
@@ -509,6 +562,7 @@ mod app {
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
                 .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
+            self.place_amiibo();
             self.start_game();
             Ok(())
         }
@@ -759,6 +813,7 @@ mod app {
             message: None,
             gamepads: Vec::new(),
             run: None,
+            amiibo: None,
             running: None,
         };
         panel.message = panel.settings.start_error.take();
@@ -806,6 +861,7 @@ mod app {
                 message: Some("a message".into()),
                 gamepads: vec!["Pad".into()],
                 run: None,
+                amiibo: None,
                 running: None,
             };
             panel.sync_save_name();

@@ -176,6 +176,55 @@ impl Reader {
     }
 }
 
+/// The name of the folder of amiibo dumps in the data folder.
+pub const AMIIBO_FOLDER: &str = "amiibo";
+
+/// The name of the file of the user's amiibo keys in the data folder.
+pub const KEYS_FILE: &str = "key_retail.bin";
+
+/// The amiibo with the file name `name` in the amiibo folder of the data
+/// folder `data_dir`, and its file, with the user's amiibo keys if the
+/// data folder has them. A dump or keys that do not load are errors that
+/// name the file.
+pub fn load(data_dir: &std::path::Path, name: &str) -> Result<(Amiibo, AmiiboFile), String> {
+    let keys_path = data_dir.join(KEYS_FILE);
+    let keys = match std::fs::read(&keys_path) {
+        Ok(bytes) => {
+            Some(Keys::parse(&bytes).map_err(|error| format!("{}: {error}", keys_path.display()))?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("{}: {error}", keys_path.display())),
+    };
+    let path = data_dir.join(AMIIBO_FOLDER).join(name);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let amiibo = Amiibo::load(&bytes, keys.as_ref())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((amiibo, AmiiboFile { path, keys }))
+}
+
+/// The file names of the amiibo dumps in the amiibo folder of the data
+/// folder `data_dir`, in order: the files of 520 to 540 bytes. A missing
+/// folder has none.
+pub fn names(data_dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let folder = data_dir.join(AMIIBO_FOLDER);
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", folder.display())),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", folder.display()))?;
+        let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let sized = (amiibo::DATA_SIZE as u64..=amiibo::TAG_SIZE as u64).contains(&size);
+        if let (true, Ok(name)) = (sized, entry.file_name().into_string()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Adds nfp:user to `registry`, with the NFC reader `reader` and the
 /// controllers of `input`, and gives the task that gives the device the
 /// changes of the reader, which the kernel runs each `READER_PERIOD`.

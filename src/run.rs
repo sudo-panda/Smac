@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::amiibo::Amiibo;
 use crate::gamepads::GamepadPlayer;
 use crate::hid::{self, ControllerType, PLAYERS};
 use crate::hv::Vm;
@@ -24,7 +25,7 @@ use crate::profile::{InputConfig, Profile, Profiles};
 use crate::program::Program;
 use crate::romfs::RomFs;
 use crate::window::Mailbox;
-use crate::{cores, dsu, fsp};
+use crate::{cores, dsu, fsp, nfp};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -39,6 +40,8 @@ pub struct Controllers {
     players: Vec<(usize, Profile, Option<String>)>,
     /// The players with DSU slots, and their slots.
     dsu: Vec<(usize, dsu::Source)>,
+    /// The amiibo on the NFC reader at the start, and its file.
+    amiibo: Option<(Amiibo, nfp::AmiiboFile)>,
 }
 
 impl Controllers {
@@ -85,12 +88,23 @@ impl Controllers {
             players.push((player, profile, settings.device.clone()));
             dsu.extend(settings.dsu.map(|source| (player, source)));
         }
+        let amiibo = (config.amiibo.as_deref())
+            .map(|name| nfp::load(data_dir, name))
+            .transpose()?;
         Ok(Controllers {
             docked: config.docked,
             mouse: config.mouse,
             players,
             dsu,
+            amiibo,
         })
+    }
+
+    /// Puts the amiibo of the input config on `reader`, if it has one.
+    pub fn place_amiibo(&self, reader: &nfp::Reader) {
+        if let Some((amiibo, file)) = &self.amiibo {
+            reader.place(amiibo.clone(), Some(file.clone()));
+        }
     }
 
     /// Gives the players their controllers in `input`.
@@ -167,6 +181,8 @@ pub struct BackgroundRun {
     pub mailbox: Mailbox,
     /// The input of the controllers, once the kernel exists.
     pub inputs: mpsc::Receiver<hid::Input>,
+    /// The NFC reader, once the kernel exists.
+    pub readers: mpsc::Receiver<nfp::Reader>,
     /// True when the run ended.
     pub ended: Arc<AtomicBool>,
     pub thread: JoinHandle<Result<(), BoxError>>,
@@ -188,6 +204,7 @@ pub fn start(
     let mailbox = Mailbox::default();
     let ended = Arc::new(AtomicBool::new(false));
     let (inputs_sender, inputs) = mpsc::channel();
+    let (readers_sender, readers) = mpsc::channel();
     let (frames, ending) = (mailbox.clone(), Arc::clone(&ended));
     let thread = thread::spawn(move || {
         let mut kept = None;
@@ -195,10 +212,12 @@ pub fn start(
         let result = emulate(program, limit, |kernel| {
             let input = kernel.hid_input();
             controllers.connect(&input);
+            controllers.place_amiibo(&kernel.nfc_reader());
             let client = dsu::spawn(&input, controllers.dsu())?;
             kept = Some((client, setup(&input)?));
             // The window can end before the program.
             let _ = inputs_sender.send(input);
+            let _ = readers_sender.send(kernel.nfc_reader());
             wake();
             kernel.screen().set_sink(move |frame| {
                 frames.put(frame);
@@ -214,6 +233,7 @@ pub fn start(
     BackgroundRun {
         mailbox,
         inputs,
+        readers,
         ended,
         thread,
     }
@@ -222,6 +242,34 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The amiibo of the input config loads from the amiibo folder, with
+    /// the keys of the data folder if it has them; a missing dump or bad
+    /// keys are errors that name the file.
+    #[test]
+    fn the_input_config_puts_an_amiibo_on_the_reader() {
+        let folder = std::env::temp_dir().join(format!("smac-run-amiibo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("amiibo")).unwrap();
+        std::fs::write(folder.join("input.toml"), "amiibo = \"figure.bin\"\n").unwrap();
+        let error = Controllers::load(&folder, None).err().unwrap().to_string();
+        assert!(error.contains("figure.bin"), "{error}");
+        let mut dump = vec![0_u8; 540];
+        dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+        std::fs::write(folder.join("amiibo/figure.bin"), &dump).unwrap();
+        std::fs::write(folder.join("amiibo/notes.txt"), "no").unwrap();
+        assert_eq!(nfp::names(&folder).unwrap(), ["figure.bin"]);
+        let controllers = Controllers::load(&folder, None).unwrap();
+        let reader = nfp::Reader::default();
+        controllers.place_amiibo(&reader);
+        assert_eq!(reader.amiibo().unwrap(), Amiibo::load(&dump, None).unwrap());
+        std::fs::write(folder.join("key_retail.bin"), [0; 10]).unwrap();
+        let error = Controllers::load(&folder, None).err().unwrap().to_string();
+        assert!(
+            error.contains("key_retail.bin: amiibo keys have 160 bytes, not 10"),
+            "{error}"
+        );
+    }
 
     /// A player with a DSU slot gets the slot, and the sensors of its
     /// gamepad do not give its motion.
