@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::event::EventId;
 use crate::loader::MAIN_THREAD_HANDLE;
 use crate::scheduler::ThreadId;
 use crate::sessions::SessionId;
@@ -31,6 +32,8 @@ pub enum Object {
         address: u64,
         size: u64,
     },
+    /// The readable side of an event of the services.
+    ReadableEvent(EventId),
 }
 
 /// The number of objects that a handle table holds: the size that Ryujinx
@@ -72,6 +75,14 @@ impl HandleTable {
     pub fn thread(&self, handle: u32) -> Option<ThreadId> {
         match self.objects.get(&handle) {
             Some(&Object::Thread(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The event of `handle`, if `handle` names a readable event.
+    pub fn readable_event(&self, handle: u32) -> Option<EventId> {
+        match self.objects.get(&handle) {
+            Some(&Object::ReadableEvent(id)) => Some(id),
             _ => None,
         }
     }

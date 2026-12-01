@@ -505,6 +505,33 @@ mod needs_devkitpro {
             );
         }
 
+        /// event gets a readable event from smac:t, and waits for it with
+        /// svcWaitSynchronization (0x18):
+        ///
+        /// 1. not signaled, with a timeout of 0: TimedOut (0xea01);
+        /// 2. after the service signals it: success, index 0;
+        /// 3. svcResetSignal (0x17): success;
+        /// 4. again, not signaled: InvalidState (0xfa01, Eden
+        ///    KReadableEvent::Reset);
+        /// 5. no handle: InvalidHandle (0xe401).
+        ///
+        /// Then a second thread waits for the event, and wakes when the main
+        /// thread has the service signal it.
+        #[test]
+        fn event_wakes_its_waiting_threads() {
+            let run = run_nro(&homebrew::nro("event")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "results: 0xea01 0x0 0x0 0xfa01 0xe401, index 0",
+                    "signal",
+                    "waiter: result 0x0, index 0",
+                ]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {

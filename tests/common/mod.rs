@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use smac::context::ThreadContext;
 use smac::cores;
+use smac::event::EventId;
 use smac::fsp;
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
@@ -379,14 +380,36 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// takes a u32 and gives it plus one. Command 2 (SharedMemory) gives a
 /// copy handle to its shared memory: `TEST_SHARED_MEMORY_SIZE` bytes that
 /// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
-/// It has no other command.
+/// Command 3 (Event) gives a copy handle to the event of the session, and
+/// command 4 (Signal) signals it. It has no other command.
 #[derive(Default)]
-pub struct AddOne;
+pub struct AddOne {
+    event: Option<EventId>,
+}
 
 pub const TEST_SHARED_MEMORY_SIZE: u64 = 0x8000;
 pub const TEST_SHARED_MEMORY_TEXT: &str = "Hello from the shared memory of smac:t.";
 
 impl AddOne {
+    /// The event of the session, which the first use creates.
+    fn event_of(&mut self, context: &mut dyn Context) -> EventId {
+        *self.event.get_or_insert_with(|| context.create_event())
+    }
+
+    fn event(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    fn signal(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        context.signal_event(event);
+        Ok(Reply::default())
+    }
+
     fn shared_memory(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         let contents = || format!("{TEST_SHARED_MEMORY_TEXT}\0").into_bytes();
         let handle = context.shared_memory(
@@ -422,6 +445,16 @@ impl Service for AddOne {
             id: 2,
             name: "SharedMemory",
             handler: AddOne::shared_memory,
+        },
+        Command {
+            id: 3,
+            name: "Event",
+            handler: AddOne::event,
+        },
+        Command {
+            id: 4,
+            name: "Signal",
+            handler: AddOne::signal,
         },
     ];
 }

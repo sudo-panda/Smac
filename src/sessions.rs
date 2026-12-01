@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::clock::Clock;
+use crate::event::{EventId, Events};
 use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::Error;
 use crate::ipc::{
@@ -296,6 +297,7 @@ impl Sessions {
             registry,
             shared_memories,
             clock,
+            events,
         } = server;
         let mut service = self
             .objects
@@ -319,6 +321,7 @@ impl Sessions {
                 registry,
                 shared_memories,
                 clock,
+                events,
                 objects: Vec::new(),
             };
             service
@@ -471,6 +474,7 @@ pub struct Server<'a> {
     pub shared_memories: &'a mut SharedMemories,
     /// The system counter of the process.
     pub clock: Clock,
+    pub events: &'a mut Events,
 }
 
 /// The kernel as services see it.
@@ -481,6 +485,7 @@ struct ServiceContext<'a> {
     registry: &'a Registry,
     shared_memories: &'a mut SharedMemories,
     clock: Clock,
+    events: &'a mut Events,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -509,6 +514,24 @@ impl Context for ServiceContext<'_> {
 
     fn uptime(&self) -> Duration {
         self.clock.elapsed()
+    }
+
+    fn create_event(&mut self) -> EventId {
+        self.events.create()
+    }
+
+    fn event_handle(&mut self, id: EventId) -> Result<u32, Error> {
+        // As for a new session: Ryujinx throws for a full handle table.
+        self.handles.add(Object::ReadableEvent(id)).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "a handle to an event with a full handle table ({} handles)",
+                handle_table::SIZE
+            ))
+        })
+    }
+
+    fn signal_event(&mut self, id: EventId) {
+        self.events.signal(id);
     }
 
     fn shared_memory(
@@ -712,6 +735,7 @@ mod tests {
         handles: HandleTable,
         registry: Registry,
         shared_memories: SharedMemories,
+        events: Events,
     }
 
     impl TestKernel {
@@ -724,6 +748,7 @@ mod tests {
                 handles: HandleTable::new(ThreadId(1)),
                 registry,
                 shared_memories: SharedMemories::default(),
+                events: Events::default(),
             }
         }
 
@@ -739,6 +764,7 @@ mod tests {
                 registry: &self.registry,
                 shared_memories: &mut self.shared_memories,
                 clock: Clock::new(19_200_000),
+                events: &mut self.events,
             };
             self.sessions.request(id, message, 0x51, server, None)
         }

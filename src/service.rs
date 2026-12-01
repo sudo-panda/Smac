@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use std::time::Duration;
 
+use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::memory_map::Permission;
@@ -106,6 +107,17 @@ pub trait Context {
     /// The time since the process started: the time of its system
     /// counter (CNTPCT_EL0).
     fn uptime(&self) -> Duration;
+
+    /// A new event of the services, not signaled.
+    fn create_event(&mut self) -> EventId;
+
+    /// Gives the client a new readable handle to the event `id`. The
+    /// service puts it in the copy handles of its reply.
+    fn event_handle(&mut self, id: EventId) -> Result<u32, Error>;
+
+    /// Signals the event `id`: the threads that wait for it wake after the
+    /// request.
+    fn signal_event(&mut self, id: EventId);
 
     /// Gives a new handle of the client to the shared memory `name` of the
     /// services, which the client maps with `permission`
@@ -200,6 +212,18 @@ mod tests {
 
         fn uptime(&self) -> Duration {
             unreachable!("the services of the tests read no clock")
+        }
+
+        fn create_event(&mut self) -> crate::event::EventId {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
         }
 
         fn shared_memory(

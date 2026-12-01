@@ -168,6 +168,18 @@ mod tests {
             unreachable!()
         }
 
+        fn create_event(&mut self) -> crate::event::EventId {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the service of the test has no events")
+        }
+
         fn shared_memory(
             &mut self,
             name: &'static str,
