@@ -34,6 +34,8 @@ pub mod program;
 
 pub mod nup;
 
+pub mod png;
+
 pub mod romfs;
 
 pub mod layout;

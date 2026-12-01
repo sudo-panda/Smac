@@ -43,6 +43,7 @@ Smac also loads homebrew NRO files.
 ```sh
 cargo run -- path/to/game
 cargo run -- --seconds 10 path/to/program.nro
+cargo run -- --headless frames path/to/program.nro
 ```
 
 The path is a loose ExeFS folder, the folder that holds it as `exefs/`, a
@@ -51,6 +52,11 @@ to standard output. `--seconds` stops the run after that time, with an
 error. Smac stops at the first SVC or service command that it does not
 implement, and gives an error that names it. The exit status is 0 if the
 program ended, and 1 for an error.
+
+`--headless` writes each frame that the program shows to a PNG file in the
+folder, `frame-000001.png` and on, and prints the SHA-256 hash of its RGBA
+pixels. The PNG files are not compressed: a 1280 by 720 frame takes
+3.7 MB.
 
 ## Controls
 
