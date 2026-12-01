@@ -103,6 +103,10 @@ mod tests {
         }
 
         fn output_object(&mut self, _: Box<dyn Session>) {}
+
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     fn request(command: u32, data: &[u8]) -> Request {

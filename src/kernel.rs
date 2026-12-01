@@ -26,7 +26,7 @@ use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE, RESULT_OUT_
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Registry, Service};
-use crate::sessions::{Outcome, Sessions};
+use crate::sessions::{Outcome, Server, Sessions};
 use crate::sm::Sm;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
@@ -1093,14 +1093,14 @@ impl<M: UserMemory> Kernel<M> {
         } else {
             None
         };
-        let outcome = self.sessions.request(
-            id,
-            &message,
-            PROCESS_ID,
-            &mut self.handles,
-            &self.registry,
-            trace,
-        )?;
+        let server = Server {
+            memory: &self.memory,
+            handles: &mut self.handles,
+            registry: &self.registry,
+        };
+        let outcome = self
+            .sessions
+            .request(id, &message, PROCESS_ID, server, trace)?;
         let result = match outcome {
             Outcome::Reply(reply) => {
                 self.memory.write(tls, reply.as_ref())?;

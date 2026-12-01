@@ -22,6 +22,7 @@ use crate::ipc::{
     DOMAIN_RELEASE, MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL,
     TYPE_CONTROL_WITH_CONTEXT, parse_request, reply_message,
 };
+use crate::kernel::UserMemory;
 use crate::service::{Context, Registry, Session};
 
 /// The ID of a session.
@@ -189,15 +190,13 @@ impl Sessions {
     }
 
     /// Handles the request in `message` to session `id`. `pid` is the
-    /// process ID of the client. New sessions get handles in `handles`.
-    /// `trace` gets a line for each request.
+    /// process ID of the client. `trace` gets a line for each request.
     pub fn request(
         &mut self,
         id: SessionId,
         message: &[u8; MESSAGE_SIZE],
         pid: u64,
-        handles: &mut HandleTable,
-        registry: &Registry,
+        server: Server<'_>,
         mut trace: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Outcome, Error> {
         let session = self
@@ -226,7 +225,7 @@ impl Sessions {
                 if let Some(trace) = trace.as_mut() {
                     trace(&format!("ipc {name} control command {}", request.command));
                 }
-                let reply = self.control(id, &request, handles)?;
+                let reply = self.control(id, &request, server.handles)?;
                 reply_outcome(&reply, /* domain_objects= */ None)
             }
             _ => match (domain, &request.domain) {
@@ -247,13 +246,13 @@ impl Sessions {
                 (Some(domain), Some(header)) => {
                     let object = self.domain_object(name, domain, header.object)?;
                     let target = Target::Domain(domain);
-                    self.invoke(object, target, &request, handles, registry, trace)
+                    self.invoke(object, target, &request, server, trace)
                 }
                 (_, _) => {
                     let Holds::Object(object) = holds else {
                         unreachable!("a request to a domain has a domain header");
                     };
-                    self.invoke(object, Target::Session, &request, handles, registry, trace)
+                    self.invoke(object, Target::Session, &request, server, trace)
                 }
             },
         }
@@ -284,10 +283,14 @@ impl Sessions {
         object: ObjectId,
         target: Target,
         request: &Request,
-        handles: &mut HandleTable,
-        registry: &Registry,
+        server: Server<'_>,
         trace: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Outcome, Error> {
+        let Server {
+            memory,
+            handles,
+            registry,
+        } = server;
         let mut service = self
             .objects
             .get_mut(&object)
@@ -305,6 +308,7 @@ impl Sessions {
         let result = if inputs == 0 {
             let mut context = ServiceContext {
                 sessions: &mut *self,
+                memory,
                 handles: &mut *handles,
                 registry,
                 objects: Vec::new(),
@@ -449,9 +453,18 @@ fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
     format!("ipc {name} {command} ({})", request.command)
 }
 
+/// The parts of the kernel that a request to a session uses: the memory and
+/// the handle table of the client, and the services that sessions open.
+pub struct Server<'a> {
+    pub memory: &'a dyn UserMemory,
+    pub handles: &'a mut HandleTable,
+    pub registry: &'a Registry,
+}
+
 /// The kernel as services see it.
 struct ServiceContext<'a> {
     sessions: &'a mut Sessions,
+    memory: &'a dyn UserMemory,
     handles: &'a mut HandleTable,
     registry: &'a Registry,
     /// The output objects of the request, in order.
@@ -471,12 +484,19 @@ impl Context for ServiceContext<'_> {
     fn output_object(&mut self, object: Box<dyn Session>) {
         self.objects.push(object);
     }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.write(address, bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
     use crate::ipc::{DOMAIN_INVOKE, TYPE_REQUEST};
+    use crate::memory_map::{MemoryInfo, Permission};
     use crate::scheduler::ThreadId;
     use crate::service::{Command, Service};
     use crate::sm::Sm;
@@ -526,22 +546,88 @@ mod tests {
         ];
     }
 
-    /// Sessions, a handle table and a registry with `Counter` and sm:.
-    struct Server {
+    /// The memory of a client: it records the writes, and it has no bytes
+    /// to read.
+    #[derive(Default)]
+    struct TestMemory {
+        writes: RefCell<Vec<(u64, Vec<u8>)>>,
+    }
+
+    impl UserMemory for TestMemory {
+        fn read(&self, va: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            Err(Error::InvalidUserAddress {
+                va,
+                len: bytes.len() as u64,
+            })
+        }
+
+        fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.writes.borrow_mut().push((va, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn query(&self, _: u64) -> MemoryInfo {
+            unreachable!("the services of the tests do not query memory")
+        }
+
+        fn set_permission(&self, _: u64, _: u64, _: Permission) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn set_heap_size(&self, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn heap_size(&self) -> u64 {
+            unreachable!()
+        }
+
+        fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn unmap_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+    }
+
+    /// Sessions, the memory and the handle table of a client, and a
+    /// registry with `Counter`.
+    struct TestKernel {
         sessions: Sessions,
+        memory: TestMemory,
         handles: HandleTable,
         registry: Registry,
     }
 
-    impl Server {
-        fn new() -> Server {
+    impl TestKernel {
+        fn new() -> TestKernel {
             let mut registry = Registry::default();
             registry.register::<Counter>();
-            Server {
+            TestKernel {
                 sessions: Sessions::default(),
+                memory: TestMemory::default(),
                 handles: HandleTable::new(ThreadId(1)),
                 registry,
             }
+        }
+
+        /// Sends `message` to session `id`.
+        fn request(
+            &mut self,
+            id: SessionId,
+            message: &[u8; MESSAGE_SIZE],
+        ) -> Result<Outcome, Error> {
+            let server = Server {
+                memory: &self.memory,
+                handles: &mut self.handles,
+                registry: &self.registry,
+            };
+            self.sessions.request(id, message, 0x51, server, None)
         }
 
         /// A new session to `Counter` and its handle.
@@ -561,9 +647,7 @@ mod tests {
         }
 
         fn send(&mut self, id: SessionId, message: &[u8; MESSAGE_SIZE]) -> Outcome {
-            self.sessions
-                .request(id, message, 0x51, &mut self.handles, &self.registry, None)
-                .unwrap()
+            self.request(id, message).unwrap()
         }
 
         /// The words of the reply to `message`.
@@ -616,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_session_runs_the_commands_of_its_service() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         let reply = server.reply(id, &message(TYPE_REQUEST, 0, None));
         // The CMIF output header at 16: "SFCO", result 0, then the data.
@@ -628,7 +712,7 @@ mod tests {
 
     #[test]
     fn an_output_object_of_a_session_is_a_new_session_handle() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, handle) = server.counter();
         let reply = server.reply(id, &message(TYPE_REQUEST, 1, None));
         // One move handle in the special header at 8.
@@ -646,7 +730,7 @@ mod tests {
     /// release frees an ID.
     #[test]
     fn a_domain_holds_objects_by_id() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         let reply = server.reply(id, &message(TYPE_CONTROL, 0, None));
         // The CMIF output header at 16 and the object ID.
@@ -661,15 +745,7 @@ mod tests {
         assert_eq!(reply[12..14], [1, 1]);
         server.reply(id, &release(2));
         let error = server
-            .sessions
-            .request(
-                id,
-                &message(TYPE_REQUEST, 0, Some(2)),
-                0x51,
-                &mut server.handles,
-                &server.registry,
-                None,
-            )
+            .request(id, &message(TYPE_REQUEST, 0, Some(2)))
             .unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -692,7 +768,7 @@ mod tests {
     /// The domain and its objects end with the last session that holds it.
     #[test]
     fn a_clone_shares_the_domain_of_its_session() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, handle) = server.counter();
         server.reply(id, &message(TYPE_CONTROL, 0, None));
         let mut clones = Vec::new();
@@ -723,7 +799,7 @@ mod tests {
     /// clone is another server session (ServerBase.cs).
     #[test]
     fn a_close_through_a_clone_ends_only_the_clone() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         let reply = server.reply(id, &message(TYPE_CONTROL, 2, None));
         let clone = server.session(reply[3]);
@@ -740,7 +816,7 @@ mod tests {
     /// domain. Both still share the object.
     #[test]
     fn converting_a_clone_leaves_its_session_as_it_was() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         let reply = server.reply(id, &message(TYPE_CONTROL, 2, None));
         let clone = server.session(reply[3]);
@@ -754,7 +830,7 @@ mod tests {
     /// Smac does not pass input objects to services.
     #[test]
     fn a_request_with_input_objects_is_unsupported() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         server.reply(id, &message(TYPE_CONTROL, 0, None));
         let mut request = message(TYPE_REQUEST, 0, Some(1));
@@ -762,17 +838,7 @@ mod tests {
         request[17] = 1;
         request[48] = 1;
         request[4] = 11;
-        let error = server
-            .sessions
-            .request(
-                id,
-                &request,
-                0x51,
-                &mut server.handles,
-                &server.registry,
-                None,
-            )
-            .unwrap_err();
+        let error = server.request(id, &request).unwrap_err();
         assert_eq!(
             error.to_string(),
             "unsupported: count Count (0) with 1 input objects"
@@ -784,7 +850,7 @@ mod tests {
 
     #[test]
     fn close_ends_the_session_for_the_client() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         assert_eq!(server.send(id, &close()), Outcome::Closed);
         assert_eq!(
@@ -795,20 +861,12 @@ mod tests {
 
     #[test]
     fn control_commands_errors() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let (id, _) = server.counter();
         server.reply(id, &message(TYPE_CONTROL, 0, None));
         let mut send = |command| {
             server
-                .sessions
-                .request(
-                    id,
-                    &message(TYPE_CONTROL, command, None),
-                    0x51,
-                    &mut server.handles,
-                    &server.registry,
-                    None,
-                )
+                .request(id, &message(TYPE_CONTROL, command, None))
                 .unwrap_err()
                 .to_string()
         };
@@ -825,7 +883,7 @@ mod tests {
     /// sm: opens sessions through the context.
     #[test]
     fn a_service_opens_sessions_with_handles() {
-        let mut server = Server::new();
+        let mut server = TestKernel::new();
         let handle = server
             .sessions
             .open_handle(Box::new(Sm::default()), &mut server.handles)
@@ -863,5 +921,51 @@ mod tests {
             "ipc sm: GetServiceHandle (1)"
         );
         assert_eq!(ipc_trace_line(&sm, &request(9)), "ipc sm: ? (9)");
+    }
+
+    /// fsp-srv as libnx uses it, through a domain: OpenDataStorage gives
+    /// object 2, and IStorage Read writes the RomFS to the receive buffer
+    /// in the memory of the client.
+    #[test]
+    fn a_service_writes_to_the_memory_of_the_client() {
+        let folder = crate::romfs::tests::TestFolder::new();
+        folder.write("hello.txt", b"Hello, client.");
+        let romfs = crate::romfs::RomFs::build(&folder.0).unwrap();
+        let mut kernel = TestKernel::new();
+        crate::fsp::register(&mut kernel.registry, Some(romfs));
+        let service = kernel.registry.open("fsp-srv").unwrap();
+        let handle = kernel
+            .sessions
+            .open_handle(service, &mut kernel.handles)
+            .unwrap();
+        let id = kernel.session(handle);
+        kernel.reply(id, &message(TYPE_CONTROL, 0, None));
+        let reply = kernel.reply(id, &message(TYPE_REQUEST, 200, Some(1)));
+        // One output object, ID 2.
+        assert_eq!((reply[4], reply[12]), (1, 2));
+        // IStorage Read of 14 bytes at 0x200, the first file, into a
+        // receive buffer at 0x8000: one B descriptor, then the domain
+        // header at 32, the CMIF header at 48 and the offset and size at
+        // 64.
+        let mut read = [0; MESSAGE_SIZE];
+        let mut put = |offset: usize, value: u32| {
+            read[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0, u32::from(TYPE_REQUEST) | 1 << 24);
+        put(4, 15);
+        put(8, 0x100);
+        put(12, 0x8000);
+        put(32, u32::from(DOMAIN_INVOKE) | 32 << 16);
+        put(36, 2);
+        put(48, u32::from_le_bytes(*b"SFCI"));
+        put(64, 0x200);
+        put(72, 14);
+        let reply = kernel.reply(id, &read);
+        // The Result in the CMIF output header at 32.
+        assert_eq!(reply[10], 0);
+        assert_eq!(
+            *kernel.memory.writes.borrow(),
+            [(0x8000, b"Hello, client.".to_vec())]
+        );
     }
 }

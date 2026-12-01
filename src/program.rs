@@ -12,6 +12,11 @@
 //! path can be the ExeFS folder, or a folder with the ExeFS folder as
 //! `exefs/`.
 //!
+//! The RomFS of the program is a `romfs` folder next to the ExeFS folder,
+//! as in Lichii and Eglantine (src/core/loader/
+//! deconstructed_rom_directory.cpp, FindLooseRomFS), or in the ExeFS
+//! folder next to `main`.
+//!
 //! Smac loads only extracted dumps. It does not decrypt anything, so a
 //! container file (NCA, NSP, XCI, and their compressed forms NCZ, NSZ and
 //! XCZ) gives an error that says so.
@@ -35,6 +40,8 @@ pub const MODULES: [&str; 13] = [
 #[derive(Clone, Debug)]
 pub struct Program {
     pub image: Image,
+    /// The folder of the RomFS, if the program has one.
+    pub romfs: Option<PathBuf>,
 }
 
 /// Why a program cannot be loaded.
@@ -138,6 +145,7 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     })?;
     Ok(Program {
         image: loader::nro_image(&nro),
+        romfs: None,
     })
 }
 
@@ -196,8 +204,13 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
         })?;
         modules.push(nso);
     }
+    let mut romfs_folders = vec![exefs.join("romfs")];
+    if let Some(parent) = exefs.parent() {
+        romfs_folders.push(parent.join("romfs"));
+    }
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
+        romfs: romfs_folders.into_iter().find(|folder| folder.is_dir()),
     })
 }
 
@@ -313,6 +326,21 @@ mod tests {
         folder.write("exefs/main", &module(b'm'));
         let program = load(&folder.0).unwrap();
         assert_eq!(text_bytes(&program.image), b"rm");
+        assert_eq!(program.romfs, None);
+    }
+
+    #[test]
+    fn the_romfs_is_next_to_the_exefs_or_in_it() {
+        let folder = Folder::new();
+        folder.write("exefs/main.npdm", &npdm());
+        folder.write("exefs/main", &module(b'm'));
+        folder.write("romfs/file", b"");
+        let romfs = Some(folder.0.join("romfs"));
+        assert_eq!(load(&folder.0).unwrap().romfs, romfs);
+        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, romfs);
+        folder.write("exefs/romfs/file", b"");
+        let inner = Some(folder.0.join("exefs/romfs"));
+        assert_eq!(load(&folder.0.join("exefs")).unwrap().romfs, inner);
     }
 
     #[test]

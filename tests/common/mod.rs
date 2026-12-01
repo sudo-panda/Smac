@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use smac::context::ThreadContext;
 use smac::cores;
+use smac::fsp;
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
@@ -29,7 +30,9 @@ use smac::npdm::Npdm;
 use smac::nro::Nro;
 use smac::nso::Nso;
 use smac::process::{Process, ProcessMemory};
-use smac::service::{Command, Context, Service};
+use smac::program::Program;
+use smac::romfs::RomFs;
+use smac::service::{Command, Context, Registry, Service};
 use smac::syndrome::SystemRegisterAccess;
 use smac::{boot, vectors};
 
@@ -434,11 +437,38 @@ pub fn run_image(
     trace: Trace,
     limit: Duration,
 ) -> Result<(Run, Vec<String>), Error> {
+    run_image_with(image, trace, limit, |_| {})
+}
+
+/// Like `run_image` for `program`, with fsp-srv and the RomFS of the
+/// program.
+pub fn run_program(
+    program: &Program,
+    trace: Trace,
+    limit: Duration,
+) -> Result<(Run, Vec<String>), Error> {
+    let romfs = program
+        .romfs
+        .as_ref()
+        .map(|folder| RomFs::build(folder).unwrap());
+    run_image_with(&program.image, trace, limit, |registry| {
+        fsp::register(registry, romfs)
+    })
+}
+
+/// Like `run_image`. `setup` adds services to the registry of the kernel.
+pub fn run_image_with(
+    image: &loader::Image,
+    trace: Trace,
+    limit: Duration,
+    setup: impl FnOnce(&mut Registry),
+) -> Result<(Run, Vec<String>), Error> {
     let _lock = one_vm();
     let vm = Vm::new()?;
     let process = Process::new(&vm, image)?;
     let mut kernel = Kernel::new(process.memory(), image.settings);
     kernel.registry_mut().register::<AddOne>();
+    setup(kernel.registry_mut());
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&lines);
     kernel.set_trace(trace, move |line| {
