@@ -464,15 +464,36 @@ mod needs_devkitpro {
             );
         }
 
+        /// The lines of `output` with the delta time of a six-axis state,
+        /// "delta N ns", as "delta D ns" if N is the measured time between
+        /// two updates of hid: 1 ms to 100 ms.
+        fn with_measured_deltas(output: &[String]) -> Vec<String> {
+            output
+                .iter()
+                .map(|line| {
+                    let Some((head, rest)) = line.split_once("delta ") else {
+                        return line.clone();
+                    };
+                    let (nanoseconds, tail) = rest.split_once(" ns").unwrap();
+                    let measured =
+                        (1_000_000..=100_000_000).contains(&nanoseconds.parse::<u64>().unwrap());
+                    match measured {
+                        true => format!("{head}delta D ns{tail}"),
+                        false => line.clone(),
+                    }
+                })
+                .collect()
+        }
+
         /// motion reads the six-axis sensors of three players through the
         /// handles of libnx hidGetSixAxisSensorHandles, after
         /// StartSixAxisSensor (66), and stops them with StopSixAxisSensor
         /// (67). Each sensor has its motion in the LIFO of its style: the
         /// Pro Controller of player 1 in FullKey, the left and the right
         /// Joy-Con of player 2's pair in JoyDual, and the right Joy-Con of
-        /// player 3 in JoyRight; the delta time is the update period. Player
-        /// 1 does not turn, so its angle is zero and its direction is the
-        /// identity.
+        /// player 3 in JoyRight; the delta time is the time between two
+        /// updates. Player 1 does not turn, so its angle is zero and its
+        /// direction is the identity.
         #[test]
         fn motion_reaches_the_six_axis_sensors() {
             use smac::hid::{ControllerType, Motion};
@@ -493,10 +514,10 @@ mod needs_devkitpro {
             run.result.unwrap();
             assert!(run.exited);
             let state = |name: &str, motion: &str| {
-                format!("{name}: 1 state, {motion}, delta 4000000 ns, attributes 0x1")
+                format!("{name}: 1 state, {motion}, delta D ns, attributes 0x1")
             };
             assert_eq!(
-                run.debug_output,
+                with_measured_deltas(&run.debug_output),
                 [
                     state(
                         "player 1",
@@ -561,15 +582,16 @@ mod needs_devkitpro {
             .unwrap();
             run.result.unwrap();
             assert!(run.exited);
+            let output = with_measured_deltas(&run.debug_output);
             assert_eq!(
-                run.debug_output[0],
+                output[0],
                 "player 1: 1 state, acceleration 0.50 0.00 -1.00, angular velocity 0.25 0.50 \
-                 0.00, delta 4000000 ns, attributes 0x1"
+                 0.00, delta D ns, attributes 0x1"
             );
             assert_eq!(
-                run.debug_output[4],
+                output[4],
                 "player 3: 1 state, acceleration 0.00 0.00 -1.00, angular velocity 0.00 0.00 \
-                 0.00, delta 4000000 ns, attributes 0x1"
+                 0.00, delta D ns, attributes 0x1"
             );
         }
 

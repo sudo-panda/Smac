@@ -51,7 +51,7 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
@@ -125,6 +125,11 @@ const SIX_AXIS_ANGLE: usize = 0x28;
 const SIX_AXIS_DIRECTION: usize = 0x34;
 const SIX_AXIS_ATTRIBUTES: usize = 0x58;
 const SIX_AXIS_IS_CONNECTED: u32 = 1 << 0;
+
+/// The longest time between updates that turns the sensors: as yuzu
+/// ignores longer times (motion_input.cpp, UpdateRotation and
+/// UpdateOrientation), a pause of the host does not turn them.
+const LONGEST_TURN: Duration = Duration::from_millis(100);
 
 /// The six-axis sensors of a controller: the sensor of the controller, or
 /// the left and the right Joy-Con of a pair.
@@ -605,8 +610,16 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
         Image::new(MOUSE_SIZE, vec![Lifo::mouse()]),
         MouseState::default(),
     );
+    // The time of the last update.
+    let mut last: Option<Instant> = None;
     let input = input.clone();
     Box::new(move |context: &mut TaskContext<'_>| {
+        // The kernel can run the task late: the sensors turn for the time
+        // since the last update, as Ryujinx (MotionInput) and Eden
+        // (sdl_driver.cpp, UpdateMotion) use measured times.
+        let now = Instant::now();
+        let elapsed = last.map_or(UPDATE_PERIOD, |last| now - last);
+        last = Some(now);
         let shared = input.lock();
         let (connected, docked) = (shared.npads(), shared.docked);
         let (mouse_now, mouse_active) = (shared.mouse, shared.mouse_active);
@@ -639,7 +652,7 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
                 continue;
             }
             if let Some((controller, state, motion)) = now {
-                npad.update(state, motion, controller.values(docked));
+                npad.update(state, motion, controller.values(docked), elapsed);
             }
             let offset = NPAD_OFFSET + (entry * NPAD_ENTRY_SIZE) as u64;
             for words in npad.steps() {
@@ -880,8 +893,15 @@ impl Npad {
     /// style and to the SystemExt LIFO, and an empty state to the others;
     /// the `motion` of each sensor to its six-axis LIFO, and an empty state
     /// to the others (NpadDevices.cs, UpdateSixAxis). Each sensor turns for
-    /// one update period first.
-    fn update(&mut self, state: PadState, motion: [Motion; SENSORS], values: TypeValues) {
+    /// `elapsed`, the time since the last update, first, unless it is
+    /// longer than `LONGEST_TURN`.
+    fn update(
+        &mut self,
+        state: PadState,
+        motion: [Motion; SENSORS],
+        values: TypeValues,
+        elapsed: Duration,
+    ) {
         for lifo in 0..LIFO_COUNT {
             let used = lifo == values.lifo || lifo == SYSTEM_EXT_LIFO;
             let state = if used { state } else { PadState::default() };
@@ -897,9 +917,10 @@ impl Npad {
                 npad.put64(at + 0x20, u64::from(attributes));
             });
         }
-        let period = UPDATE_PERIOD.as_secs_f32();
-        for (orientation, motion) in self.orientations.iter_mut().zip(motion) {
-            orientation.turn(motion.angular_velocity, period);
+        if elapsed <= LONGEST_TURN {
+            for (orientation, motion) in self.orientations.iter_mut().zip(motion) {
+                orientation.turn(motion.angular_velocity, elapsed.as_secs_f32());
+            }
         }
         for lifo in 0..SIX_AXIS_LIFO_COUNT {
             let sensor = values.six_axis.iter().position(|&used| used == Some(lifo));
@@ -909,9 +930,9 @@ impl Npad {
                 let Some((motion, orientation)) = sensor else {
                     return;
                 };
-                // yuzu writes its update period as the delta time
-                // (six_axis.cpp, OnUpdate).
-                npad.put64(at + SIX_AXIS_DELTA_TIME, UPDATE_PERIOD.as_nanos() as u64);
+                // The time since the last update, as yuzu writes the time
+                // between its updates (six_axis.cpp, OnUpdate).
+                npad.put64(at + SIX_AXIS_DELTA_TIME, elapsed.as_nanos() as u64);
                 npad.put_floats(at + SIX_AXIS_ACCELERATION, &motion.acceleration);
                 npad.put_floats(at + SIX_AXIS_ANGULAR_VELOCITY, &motion.angular_velocity);
                 npad.put_floats(at + SIX_AXIS_ANGLE, &orientation.angle);
@@ -1411,7 +1432,7 @@ mod tests {
             stick_r: (0, -1),
         };
         for _ in 0..20 {
-            npad.update(state, REST, pro.values(true));
+            npad.update(state, REST, pro.values(true), UPDATE_PERIOD);
         }
         let full_key = 0x28;
         assert_eq!(npad.get64(full_key + 0x10), 20 % 17);
@@ -1561,8 +1582,9 @@ mod tests {
             acceleration: [0.0, 1.0, 0.0],
             angular_velocity: [0.0, 0.0, -0.5],
         };
-        npad.update(PadState::default(), [left, right], pair.values(true));
-        npad.update(PadState::default(), [left, right], pair.values(true));
+        let values = pair.values(true);
+        npad.update(PadState::default(), [left, right], values, UPDATE_PERIOD);
+        npad.update(PadState::default(), [left, right], values, UPDATE_PERIOD);
         let entry = |lifo: usize| 0x1758 + 0x708 * lifo + 0x20 + 0x68 * 2;
         for (lifo, motion) in [(2, left), (3, right)] {
             let at = entry(lifo);
@@ -1583,6 +1605,17 @@ mod tests {
             let state = &npad.words[at / 8 + 1..(at + 0x68) / 8];
             assert_eq!(state.iter().filter(|&&word| word != 0).count(), 1);
         }
+        // The sensors turn for the time since the last update, and the
+        // delta time is that time; a pause longer than 100 ms does not turn
+        // them.
+        for elapsed in [8, 200] {
+            let elapsed = Duration::from_millis(elapsed);
+            npad.update(PadState::default(), [left, right], values, elapsed);
+        }
+        let at = entry(2) + 2 * 0x68;
+        assert_eq!(npad.get64(at + 8), 200_000_000);
+        let angle = left.angular_velocity.map(|velocity| velocity * 0.016);
+        assert_eq!(floats_at(&npad, at + 0x30, 3), angle);
         // A right Joy-Con has its one sensor in the JoyRight LIFO.
         let right_joy_con = ControllerType::JoyConRight.values(true);
         assert_eq!(right_joy_con.six_axis, [Some(5), None]);
@@ -1632,13 +1665,13 @@ mod tests {
     fn steps_write_sampling_numbers_then_states_then_counts() {
         let values = ControllerType::ProController.values(true);
         let mut npad = Npad::new(ControllerType::ProController, true);
-        npad.update(PadState::default(), REST, values);
+        npad.update(PadState::default(), REST, values, UPDATE_PERIOD);
         npad.published = npad.words.clone();
         let state = PadState {
             buttons: 1,
             ..PadState::default()
         };
-        npad.update(state, REST, values);
+        npad.update(state, REST, values, UPDATE_PERIOD);
         let [first, second, third] = npad.steps();
         let changed = |a: &[u64], b: &[u64]| -> Vec<usize> {
             (0..a.len())
