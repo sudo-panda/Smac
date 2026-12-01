@@ -4,7 +4,8 @@
 
 //! The window of the command-line binary. It shows the frames of the
 //! compositor with the Metal renderer in a CAMetalLayer, and gives the keys
-//! of the host keyboard to the controller of player 1 (smac::keyboard).
+//! of the host keyboard to the controllers of the players with keyboard
+//! profiles (smac::keyboard).
 //!
 //! The window runs on the main thread, as AppKit needs; the program runs on
 //! other threads. They share a mailbox with the last frame, and the
@@ -35,6 +36,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::compositor::Frame;
 use crate::hid;
 use crate::keyboard::{KeyEvent, Keyboard};
+use crate::mapping::Mapping;
 use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
@@ -61,8 +63,10 @@ impl Mailbox {
 pub struct Program {
     /// The last frame.
     pub mailbox: Mailbox,
-    /// The input of the controller, once the kernel exists.
+    /// The input of the controllers, once the kernel exists.
     pub inputs: mpsc::Receiver<hid::Input>,
+    /// The players that get the keys of the window, and their mappings.
+    pub keyboards: Vec<(usize, Mapping)>,
     /// True when the run of the program ended.
     pub ended: Arc<AtomicBool>,
 }
@@ -118,7 +122,7 @@ fn fit_layer(layer: &CAMetalLayer, window: &dyn Window) {
 struct App {
     program: Program,
     renderer: Renderer,
-    keyboard: Option<Keyboard>,
+    keyboards: Vec<Keyboard>,
     window: Option<(Box<dyn Window>, Retained<CAMetalLayer>)>,
     closed: Rc<Cell<Option<Closed>>>,
     error: Rc<Cell<Option<String>>>,
@@ -156,16 +160,16 @@ impl App {
     }
 
     fn key_event(&mut self, event: &winit::event::KeyEvent) {
-        let (Some(keyboard), PhysicalKey::Code(code)) = (&mut self.keyboard, event.physical_key)
-        else {
+        let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
-        // The mapping names the key by its W3C name, as winit prints it.
-        if !event.repeat {
-            keyboard.handle(&KeyEvent::new(
-                &code.to_string(),
-                event.state == ElementState::Pressed,
-            ));
+        if event.repeat {
+            return;
+        }
+        // The mappings name the key by its W3C name, as winit prints it.
+        let event = KeyEvent::new(&code.to_string(), event.state == ElementState::Pressed);
+        for keyboard in &mut self.keyboards {
+            keyboard.handle(&event);
         }
     }
 }
@@ -190,7 +194,11 @@ impl ApplicationHandler for App {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         if let Ok(input) = self.program.inputs.try_recv() {
-            self.keyboard = Some(Keyboard::new(input));
+            self.keyboards = (self.program.keyboards.iter())
+                .map(|(player, mapping)| {
+                    Keyboard::with_mapping(input.clone(), *player, mapping.clone())
+                })
+                .collect();
         }
         if let Some((window, _)) = &self.window {
             window.request_redraw();
@@ -221,7 +229,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => self.key_event(&event),
             // Keys that go up while the window has no focus send no event.
             WindowEvent::Focused(false) => {
-                if let Some(keyboard) = &mut self.keyboard {
+                for keyboard in &mut self.keyboards {
                     keyboard.release_all();
                 }
             }
@@ -241,7 +249,7 @@ pub fn run(
     let app = App {
         program,
         renderer: Renderer::new()?,
-        keyboard: None,
+        keyboards: Vec::new(),
         window: None,
         closed: Rc::clone(&closed),
         error: Rc::clone(&error),

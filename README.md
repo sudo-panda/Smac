@@ -62,8 +62,8 @@ by 720 frame takes 3.7 MB.
 
 ## Controls
 
-Smac emulates one Pro Controller as player 1. Its keyboard mapping is fixed:
-the default keyboard mapping of Ryujinx.
+At the start, player 1 has a Pro Controller with the default keyboard
+mapping of Ryujinx:
 
 | Pro Controller | Key |
 |---|---|
@@ -74,9 +74,52 @@ the default keyboard mapping of Ryujinx.
 | D-pad | the arrow keys |
 | Minus, Plus | the `-` and `=` keys |
 
-The keys go to the controller while the window has the focus. When the
+The keys go to the controllers while the window has the focus. When the
 window loses the focus, all the keys go up. In headless mode, the
-controller is connected with no buttons pressed.
+controllers are connected with no buttons pressed.
+
+### Profiles
+
+The data folder holds the input config and the profiles. It is the folder
+of `SMAC_DATA_DIR`, or `~/Library/Application Support/Smac`. For
+development, use `SMAC_DATA_DIR=../private/data`.
+
+`input.toml` gives each player a profile, and sets docked or handheld mode:
+
+```toml
+docked = true
+
+[players.1]
+profile = "keyboard"
+
+[players.2]
+profile = "my-joy-con"
+```
+
+A profile in `profiles/<name>.toml` has the type of the controller
+(`pro_controller`, `handheld`, `joy_con_pair`, `joy_con_left` or
+`joy_con_right`), the kind of host device (`keyboard` or `gamepad`), and a
+binding for each input of the controller:
+
+```toml
+controller = "joy_con_left"
+device = "keyboard"
+
+[bindings]
+dpad_up = "key:ArrowUp"
+minus = "key:Minus"
+left_stick_up = "key:KeyW"
+left_sl = "mouse:left"
+```
+
+Keys have their W3C names (`KeyW`, `ArrowUp`, `Minus`), the names of their
+places on a US layout. Gamepad profiles bind `button:south` and the other
+buttons of SDL3, and halves of axes such as `axis:left_y-` or
+`axis:left_trigger+`; their sticks have a deadzone and a range. Smac does
+not read gamepads yet, so a gamepad profile stops a run with a window. The
+profiles `keyboard` and `gamepad` need no file. Only
+player 1 can have a handheld controller, and only in handheld mode
+(`docked = false`). Joy-Con 2 controllers use the Joy-Con types.
 
 ## Build
 

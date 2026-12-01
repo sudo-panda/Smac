@@ -1,0 +1,550 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Input profiles and the controllers of the players, as TOML files in the
+//! data folder (smac::data_dir):
+//!
+//! - `profiles/<name>.toml`: a profile: the type of the emulated
+//!   controller, the kind of host device (keyboard or gamepad), and the
+//!   mapping (smac::mapping);
+//! - `input.toml`: docked or handheld mode, and the profile of each player.
+//!
+//! Two profiles need no file: "keyboard", the default keyboard mapping,
+//! and "gamepad", the default gamepad mapping. A file with the same name
+//! replaces them. Both have a Pro Controller.
+//!
+//! A profile file looks like this:
+//!
+//! ```toml
+//! controller = "pro_controller"
+//! device = "gamepad"
+//! trigger_threshold = 0.5
+//!
+//! [left_stick]
+//! deadzone = 0.1
+//! range = 1.0
+//!
+//! [bindings]
+//! a = "button:east"
+//! zl = "axis:left_trigger+"
+//! left_stick_up = "axis:left_y-"
+//! ```
+//!
+//! The deadzone and the range of the sticks apply to gamepads only, as in
+//! Ryujinx.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use winit::keyboard::KeyCode;
+
+use crate::hid::{ControllerType, PLAYERS};
+use crate::mapping::{DeviceKind, HostInput, Mapping, StickSettings, TRIGGER_THRESHOLD, Target};
+
+/// The names of the controller types in profiles.
+const CONTROLLERS: [(ControllerType, &str); 5] = [
+    (ControllerType::ProController, "pro_controller"),
+    (ControllerType::Handheld, "handheld"),
+    (ControllerType::JoyConPair, "joy_con_pair"),
+    (ControllerType::JoyConLeft, "joy_con_left"),
+    (ControllerType::JoyConRight, "joy_con_right"),
+];
+
+const DEVICES: [(DeviceKind, &str); 2] = [
+    (DeviceKind::Keyboard, "keyboard"),
+    (DeviceKind::Gamepad, "gamepad"),
+];
+
+/// The longest name of a profile.
+const NAME_LENGTH: usize = 64;
+
+/// A profile: the controller of a player and its mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub controller: ControllerType,
+    pub mapping: Mapping,
+}
+
+impl Profile {
+    /// The built-in profile `name`, if there is one.
+    fn built_in(name: &str) -> Option<Profile> {
+        let mapping = match name {
+            "keyboard" => Mapping::default_keyboard(),
+            "gamepad" => Mapping::default_gamepad(),
+            _ => return None,
+        };
+        Some(Profile {
+            controller: ControllerType::ProController,
+            mapping,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StickFile {
+    deadzone: f32,
+    range: f32,
+}
+
+impl Default for StickFile {
+    fn default() -> StickFile {
+        let settings = StickSettings::default();
+        StickFile {
+            deadzone: settings.deadzone,
+            range: settings.range,
+        }
+    }
+}
+
+fn default_threshold() -> f32 {
+    TRIGGER_THRESHOLD
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileFile {
+    controller: String,
+    device: String,
+    #[serde(default = "default_threshold")]
+    trigger_threshold: f32,
+    #[serde(default)]
+    left_stick: StickFile,
+    #[serde(default)]
+    right_stick: StickFile,
+    #[serde(default)]
+    bindings: BTreeMap<String, String>,
+}
+
+/// The name of `value` in the table `names`.
+fn name_of<T: PartialEq>(names: &[(T, &'static str)], value: &T) -> &'static str {
+    names.iter().find(|(v, _)| v == value).unwrap().1
+}
+
+/// The value of `name` in the table `names`, or an error that names `what`.
+fn value_of<T: Copy>(names: &[(T, &str)], name: &str, what: &str) -> Result<T, String> {
+    names
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(value, _)| *value)
+        .ok_or_else(|| format!("no {what} is named \"{name}\""))
+}
+
+fn stick(file: &StickFile, name: &str) -> Result<StickSettings, String> {
+    if !(0.0..1.0).contains(&file.deadzone) {
+        return Err(format!(
+            "the deadzone of the {name} stick is not from 0 to below 1"
+        ));
+    }
+    if !(file.range.is_finite() && file.range > 0.0) {
+        return Err(format!("the range of the {name} stick is not above 0"));
+    }
+    Ok(StickSettings {
+        deadzone: file.deadzone,
+        range: file.range,
+    })
+}
+
+impl ProfileFile {
+    fn profile(&self) -> Result<Profile, String> {
+        let kind = value_of(&DEVICES, &self.device, "device")?;
+        let mut bindings = BTreeMap::new();
+        for (target, input) in &self.bindings {
+            let target: Target = target.parse()?;
+            let input = match input.parse()? {
+                // The name that winit gives the key in its events: an alias
+                // such as "OSLeft" becomes "MetaLeft".
+                HostInput::Key(code) => {
+                    let key = code
+                        .parse::<KeyCode>()
+                        .map_err(|_| format!("no key is named \"{code}\""))?;
+                    HostInput::Key(key.to_string())
+                }
+                input => input,
+            };
+            let fits = matches!(
+                (&input, kind),
+                (
+                    HostInput::Key(_) | HostInput::Mouse(_),
+                    DeviceKind::Keyboard
+                ) | (
+                    HostInput::Button(_) | HostInput::Axis(..),
+                    DeviceKind::Gamepad
+                )
+            );
+            if !fits {
+                return Err(format!(
+                    "a {} profile binds {target} to {input}",
+                    self.device
+                ));
+            }
+            bindings.insert(target, input);
+        }
+        if !(0.0..=1.0).contains(&self.trigger_threshold) {
+            return Err("the trigger threshold is not from 0 to 1".into());
+        }
+        Ok(Profile {
+            controller: value_of(&CONTROLLERS, &self.controller, "controller type")?,
+            mapping: Mapping {
+                kind,
+                bindings,
+                left_stick: stick(&self.left_stick, "left")?,
+                right_stick: stick(&self.right_stick, "right")?,
+                trigger_threshold: self.trigger_threshold,
+            },
+        })
+    }
+
+    fn of(profile: &Profile) -> ProfileFile {
+        let mapping = &profile.mapping;
+        let stick = |settings: StickSettings| StickFile {
+            deadzone: settings.deadzone,
+            range: settings.range,
+        };
+        ProfileFile {
+            controller: name_of(&CONTROLLERS, &profile.controller).into(),
+            device: name_of(&DEVICES, &mapping.kind).into(),
+            trigger_threshold: mapping.trigger_threshold,
+            left_stick: stick(mapping.left_stick),
+            right_stick: stick(mapping.right_stick),
+            bindings: mapping
+                .bindings
+                .iter()
+                .map(|(target, input)| (target.to_string(), input.to_string()))
+                .collect(),
+        }
+    }
+}
+
+/// Checks the name of a profile: 1 to 64 letters, digits, spaces, "-" and
+/// "_", so it is a file name.
+fn check_name(name: &str) -> Result<(), String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || " -_".contains(c);
+    if name.is_empty() || name.len() > NAME_LENGTH || !name.chars().all(allowed) {
+        return Err(format!(
+            "\"{name}\" is not a profile name: use 1 to {NAME_LENGTH} letters, digits, spaces, \
+             \"-\" and \"_\""
+        ));
+    }
+    Ok(())
+}
+
+/// The profiles in the data folder.
+#[derive(Clone, Debug)]
+pub struct Profiles {
+    folder: PathBuf,
+}
+
+impl Profiles {
+    /// The profiles of the data folder `data_dir`.
+    pub fn new(data_dir: &Path) -> Profiles {
+        Profiles {
+            folder: data_dir.join("profiles"),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.join(format!("{name}.toml"))
+    }
+
+    /// The profile `name`: its file, or the built-in profile.
+    pub fn load(&self, name: &str) -> Result<Profile, String> {
+        check_name(name)?;
+        let path = self.path(name);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Profile::built_in(name)
+                    .ok_or_else(|| format!("there is no profile \"{name}\" ({})", path.display()));
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        toml::from_str::<ProfileFile>(&text)
+            .map_err(|error| error.to_string())
+            .and_then(|file| file.profile())
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Saves `profile` as `name`.
+    pub fn save(&self, name: &str, profile: &Profile) -> Result<(), String> {
+        check_name(name)?;
+        let path = self.path(name);
+        let text = toml::to_string(&ProfileFile::of(profile)).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&self.folder)
+            .and_then(|()| fs::write(&path, text))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+/// The settings of a player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerConfig {
+    /// The name of the profile of the player.
+    pub profile: String,
+}
+
+/// The controllers of the players.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputConfig {
+    /// True in docked mode, false in handheld mode.
+    pub docked: bool,
+    /// The settings of players 1 to 8; a player without settings has no
+    /// controller.
+    pub players: [Option<PlayerConfig>; PLAYERS],
+}
+
+impl Default for InputConfig {
+    /// Docked mode, as in Ryujinx, and the keyboard profile for player 1.
+    fn default() -> InputConfig {
+        let mut players = [const { None }; PLAYERS];
+        players[0] = Some(PlayerConfig {
+            profile: "keyboard".into(),
+        });
+        InputConfig {
+            docked: true,
+            players,
+        }
+    }
+}
+
+/// The number of the player with the key `key` in the config: "1" to "8".
+/// Other spellings, such as "01", would give one player two keys.
+fn player_number(key: &str) -> Result<usize, String> {
+    (1..=PLAYERS)
+        .find(|number| number.to_string() == key)
+        .ok_or_else(|| format!("there is no player \"{key}\": use 1 to {PLAYERS}"))
+}
+
+fn docked_by_default() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlayerFile {
+    profile: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputFile {
+    #[serde(default = "docked_by_default")]
+    docked: bool,
+    /// The players, by their numbers from 1 to 8.
+    #[serde(default)]
+    players: BTreeMap<String, PlayerFile>,
+}
+
+impl InputConfig {
+    /// The path of the config in the data folder `data_dir`.
+    fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("input.toml")
+    }
+
+    /// The config in the data folder `data_dir`, or the default config if
+    /// it has none.
+    pub fn load(data_dir: &Path) -> Result<InputConfig, String> {
+        let path = InputConfig::path(data_dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(InputConfig::default());
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let parse = || -> Result<InputConfig, String> {
+            let file: InputFile = toml::from_str(&text).map_err(|error| error.to_string())?;
+            let mut players = [const { None }; PLAYERS];
+            for (number, player) in file.players {
+                let index = player_number(&number)?;
+                check_name(&player.profile)?;
+                players[index - 1] = Some(PlayerConfig {
+                    profile: player.profile,
+                });
+            }
+            Ok(InputConfig {
+                docked: file.docked,
+                players,
+            })
+        };
+        parse().map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Saves the config in the data folder `data_dir`.
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        let file = InputFile {
+            docked: self.docked,
+            players: self
+                .players
+                .iter()
+                .enumerate()
+                .filter_map(|(index, player)| {
+                    let player = player.as_ref()?;
+                    let file = PlayerFile {
+                        profile: player.profile.clone(),
+                    };
+                    Some(((index + 1).to_string(), file))
+                })
+                .collect(),
+        };
+        let path = InputConfig::path(data_dir);
+        let text = toml::to_string(&file).map_err(|error| error.to_string())?;
+        fs::create_dir_all(data_dir)
+            .and_then(|()| fs::write(&path, text))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::{Button, Direction, GamepadAxis, GamepadButton, Stick};
+
+    /// A new, empty data folder for a test, in the folder for temporary
+    /// files.
+    fn data_dir(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("smac-profile-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn players_have_one_number_each() {
+        assert_eq!(player_number("1"), Ok(1));
+        assert_eq!(player_number("8"), Ok(8));
+        for bad in ["0", "9", "01", "+1", " 1", "one"] {
+            assert!(player_number(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn built_in_profiles_need_no_file() {
+        let profiles = Profiles::new(&data_dir("built-in"));
+        let keyboard = profiles.load("keyboard").unwrap();
+        assert_eq!(keyboard.controller, ControllerType::ProController);
+        assert_eq!(keyboard.mapping, Mapping::default_keyboard());
+        assert_eq!(
+            profiles.load("gamepad").unwrap().mapping,
+            Mapping::default_gamepad()
+        );
+        assert!(profiles.load("gamepad-nintendo").is_err());
+        let error = profiles.load("mine").unwrap_err();
+        assert!(error.starts_with("there is no profile \"mine\""), "{error}");
+        assert!(profiles.load("../input").is_err());
+    }
+
+    /// A saved profile loads the same, and replaces a built-in one.
+    #[test]
+    fn profiles_round_trip() {
+        let profiles = Profiles::new(&data_dir("round-trip"));
+        let mut mapping = Mapping::default_gamepad();
+        mapping.bindings.insert(
+            Target::Button(Button::B),
+            HostInput::Button(GamepadButton::LeftPaddle1),
+        );
+        mapping.left_stick = StickSettings {
+            deadzone: 0.25,
+            range: 1.5,
+        };
+        let profile = Profile {
+            controller: ControllerType::JoyConLeft,
+            mapping,
+        };
+        profiles.save("gamepad", &profile).unwrap();
+        assert_eq!(profiles.load("gamepad").unwrap(), profile);
+        let text = fs::read_to_string(profiles.path("gamepad")).unwrap();
+        assert!(text.contains("controller = \"joy_con_left\""), "{text}");
+        assert!(text.contains("b = \"button:left_paddle1\""), "{text}");
+    }
+
+    #[test]
+    fn a_profile_file_names_its_inputs() {
+        let folder = data_dir("file");
+        let profiles = Profiles::new(&folder);
+        fs::create_dir_all(folder.join("profiles")).unwrap();
+        let write = |text: &str| fs::write(folder.join("profiles/p.toml"), text).unwrap();
+        write(
+            "controller = \"joy_con_pair\"\ndevice = \"gamepad\"\n\n[right_stick]\ndeadzone = 0.2\nrange = 1.0\n\n\
+             [bindings]\nzr = \"axis:right_trigger+\"\nright_stick_left = \"axis:right_x-\"\n",
+        );
+        let profile = profiles.load("p").unwrap();
+        assert_eq!(profile.controller, ControllerType::JoyConPair);
+        assert_eq!(profile.mapping.right_stick.deadzone, 0.2);
+        assert_eq!(profile.mapping.left_stick, StickSettings::default());
+        assert_eq!(
+            profile.mapping.bindings,
+            BTreeMap::from([
+                (
+                    Target::Button(Button::Zr),
+                    HostInput::Axis(GamepadAxis::RightTrigger, true)
+                ),
+                (
+                    Target::Stick(Stick::Right, Direction::Left),
+                    HostInput::Axis(GamepadAxis::RightX, false)
+                ),
+            ])
+        );
+        // A key alias becomes the name that winit gives the key.
+        write(
+            "controller = \"pro_controller\"\ndevice = \"keyboard\"\n[bindings]\nzl = \"key:OSLeft\"\n",
+        );
+        let zl = profiles.load("p").unwrap().mapping.bindings[&Target::Button(Button::Zl)].clone();
+        assert_eq!(zl, HostInput::Key("MetaLeft".into()));
+        let bad = [
+            (
+                "controller = \"wii\"\ndevice = \"keyboard\"\n",
+                "no controller type is named \"wii\"",
+            ),
+            (
+                "controller = \"handheld\"\ndevice = \"keyboard\"\n[bindings]\na = \"button:south\"\n",
+                "a keyboard profile binds a to button:south",
+            ),
+            (
+                "controller = \"handheld\"\ndevice = \"keyboard\"\n[bindings]\na = \"key:Keyz\"\n",
+                "no key is named \"Keyz\"",
+            ),
+            (
+                "controller = \"handheld\"\ndevice = \"gamepad\"\n[left_stick]\ndeadzone = 1.0\nrange = 1.0\n",
+                "the deadzone of the left stick",
+            ),
+            (
+                "controller = \"handheld\"\ndevice = \"gamepad\"\ncolor = 1\n",
+                "unknown field",
+            ),
+        ];
+        for (text, error) in bad {
+            write(text);
+            let message = profiles.load("p").unwrap_err();
+            assert!(message.contains(error), "{message}");
+            assert!(message.contains("p.toml"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_input_config_has_the_players() {
+        let folder = data_dir("input");
+        assert_eq!(InputConfig::load(&folder).unwrap(), InputConfig::default());
+        let mut config = InputConfig {
+            docked: false,
+            ..InputConfig::default()
+        };
+        config.players[3] = Some(PlayerConfig {
+            profile: "gamepad".into(),
+        });
+        config.save(&folder).unwrap();
+        assert_eq!(InputConfig::load(&folder).unwrap(), config);
+        fs::write(
+            folder.join("input.toml"),
+            "[players.9]\nprofile = \"keyboard\"\n",
+        )
+        .unwrap();
+        let error = InputConfig::load(&folder).unwrap_err();
+        assert!(error.contains("there is no player \"9\""), "{error}");
+    }
+}

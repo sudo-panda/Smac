@@ -103,6 +103,11 @@ pub mod mapping;
 pub mod keyboard;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod profile;
+
+pub mod data_dir;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nvdrv;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

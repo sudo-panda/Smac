@@ -170,11 +170,77 @@ fn emulate(
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run(options: Options) -> Result<(), BoxError> {
-    // A program that does not load opens no window.
+    // A program that does not load, or a bad input config, opens no window.
     let program = smac::program::load(&options.path)?;
+    let controllers = Controllers::load()?;
     match options.headless {
-        Some(folder) => run_headless(program, options.limit, folder),
-        None => run_windowed(program, options.limit),
+        Some(folder) => run_headless(program, options.limit, &controllers, folder),
+        None => run_windowed(program, options.limit, controllers),
+    }
+}
+
+/// The controllers of the players: docked or handheld mode, and the
+/// profile of each player that has one, from the input config in the data
+/// folder (smac::profile).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct Controllers {
+    docked: bool,
+    players: Vec<(usize, smac::profile::Profile)>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Controllers {
+    fn load() -> Result<Controllers, BoxError> {
+        use smac::hid::ControllerType;
+        use smac::profile::{InputConfig, Profiles};
+
+        let data_dir = smac::data_dir::data_dir()?;
+        let config = InputConfig::load(&data_dir)?;
+        let profiles = Profiles::new(&data_dir);
+        let mut players = Vec::new();
+        for (player, settings) in config.players.iter().enumerate() {
+            let Some(settings) = settings else {
+                continue;
+            };
+            let profile = profiles.load(&settings.profile)?;
+            if profile.controller == ControllerType::Handheld && player != 0 {
+                return Err(format!(
+                    "player {} has the profile \"{}\" of a handheld controller, which only \
+                     player 1 can have",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            if profile.controller == ControllerType::Handheld && config.docked {
+                return Err(format!(
+                    "player 1 has the profile \"{}\" of a handheld controller, which connects \
+                     only in handheld mode: set docked = false in the input config",
+                    settings.profile
+                )
+                .into());
+            }
+            players.push((player, profile));
+        }
+        Ok(Controllers {
+            docked: config.docked,
+            players,
+        })
+    }
+
+    /// Gives the players their controllers in `input`.
+    fn connect(&self, input: &smac::hid::Input) {
+        input.set_docked(self.docked);
+        for player in 0..smac::hid::PLAYERS {
+            let controller = self
+                .players
+                .iter()
+                .find(|(p, _)| *p == player)
+                .map(|(_, profile)| profile.controller);
+            input
+                .connect(player, controller)
+                .expect("load checks the players");
+        }
     }
 }
 
@@ -183,10 +249,12 @@ fn run(options: Options) -> Result<(), BoxError> {
 fn run_headless(
     program: smac::program::Program,
     limit: Option<Duration>,
+    controllers: &Controllers,
     folder: PathBuf,
 ) -> Result<(), BoxError> {
     let (sender, writer) = frame_writer(folder)?;
     let result = emulate(program, limit, |kernel| {
+        controllers.connect(&kernel.hid_input());
         // The writer ends only after the run.
         kernel.screen().set_sink(move |frame| {
             let _ = sender.send(frame);
@@ -198,14 +266,34 @@ fn run_headless(
 }
 
 /// Runs the program on other threads, and shows its frames in a window on
-/// this thread, the main thread. Closing the window ends Smac.
+/// this thread, the main thread. Closing the window ends Smac. The players
+/// with keyboard profiles get the keys of the window.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Result<(), BoxError> {
+fn run_windowed(
+    program: smac::program::Program,
+    limit: Option<Duration>,
+    controllers: Controllers,
+) -> Result<(), BoxError> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use smac::mapping::DeviceKind;
     use smac::window::{self, Closed, Mailbox, Program};
     use winit::event_loop::EventLoop;
+
+    let mut keyboards = Vec::new();
+    for (player, profile) in &controllers.players {
+        match profile.mapping.kind {
+            DeviceKind::Keyboard => keyboards.push((*player, profile.mapping.clone())),
+            DeviceKind::Gamepad => {
+                return Err(format!(
+                    "player {} has a gamepad profile: Smac does not read gamepads yet",
+                    player + 1
+                )
+                .into());
+            }
+        }
+    }
 
     let event_loop = EventLoop::new()?;
     let proxy = event_loop.create_proxy();
@@ -215,11 +303,13 @@ fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Res
     let side = Program {
         mailbox: mailbox.clone(),
         inputs,
+        keyboards,
         ended: Arc::clone(&ended),
     };
     let emulator = std::thread::spawn(move || {
         let waker = proxy.clone();
         let result = emulate(program, limit, |kernel| {
+            controllers.connect(&kernel.hid_input());
             // The window can end before the program.
             let _ = inputs_sender.send(kernel.hid_input());
             proxy.wake_up();
