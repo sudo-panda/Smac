@@ -105,6 +105,9 @@ pub mod keyboard;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod profile;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod gamepads;
+
 pub mod data_dir;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -142,12 +142,14 @@ fn frame_writer(
 }
 
 /// Runs `program` until it ends, or until `limit`. `setup` can change the
-/// kernel before the run.
+/// kernel before the run; its error ends the run before it starts.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn emulate(
     program: smac::program::Program,
     limit: Option<Duration>,
-    setup: impl FnOnce(&mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>),
+    setup: impl FnOnce(
+        &mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>,
+    ) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
     use smac::hv::Vm;
     use smac::kernel::Kernel;
@@ -161,7 +163,7 @@ fn emulate(
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     fsp::register(kernel.registry_mut(), romfs);
     kernel.set_debug_sink(|text| println!("{text}"));
-    setup(&mut kernel);
+    setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
     // The kernel has the sink of the screen.
     drop(kernel);
@@ -185,13 +187,16 @@ fn run(options: Options) -> Result<(), BoxError> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 struct Controllers {
     docked: bool,
-    players: Vec<(usize, smac::profile::Profile)>,
+    /// Each player with a profile, its profile, and the name of its
+    /// gamepad.
+    players: Vec<(usize, smac::profile::Profile, Option<String>)>,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Controllers {
     fn load() -> Result<Controllers, BoxError> {
         use smac::hid::ControllerType;
+        use smac::mapping::DeviceKind;
         use smac::profile::{InputConfig, Profiles};
 
         let data_dir = smac::data_dir::data_dir()?;
@@ -220,7 +225,15 @@ impl Controllers {
                 )
                 .into());
             }
-            players.push((player, profile));
+            if settings.device.is_some() && profile.mapping.kind != DeviceKind::Gamepad {
+                return Err(format!(
+                    "player {} has a device, but the profile \"{}\" is not a gamepad profile",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            players.push((player, profile, settings.device.clone()));
         }
         Ok(Controllers {
             docked: config.docked,
@@ -235,8 +248,8 @@ impl Controllers {
             let controller = self
                 .players
                 .iter()
-                .find(|(p, _)| *p == player)
-                .map(|(_, profile)| profile.controller);
+                .find(|(p, _, _)| *p == player)
+                .map(|(_, profile, _)| profile.controller);
             input
                 .connect(player, controller)
                 .expect("load checks the players");
@@ -259,6 +272,7 @@ fn run_headless(
         kernel.screen().set_sink(move |frame| {
             let _ = sender.send(frame);
         });
+        Ok(())
     });
     let written = writer.join().expect("the frame writer does not panic");
     result?;
@@ -267,7 +281,8 @@ fn run_headless(
 
 /// Runs the program on other threads, and shows its frames in a window on
 /// this thread, the main thread. Closing the window ends Smac. The players
-/// with keyboard profiles get the keys of the window.
+/// with keyboard profiles get the keys of the window, and the players with
+/// gamepad profiles get the host gamepads (smac::gamepads).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_windowed(
     program: smac::program::Program,
@@ -277,21 +292,17 @@ fn run_windowed(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use smac::gamepads::Gamepads;
     use smac::mapping::DeviceKind;
     use smac::window::{self, Closed, Mailbox, Program};
     use winit::event_loop::EventLoop;
 
-    let mut keyboards = Vec::new();
-    for (player, profile) in &controllers.players {
-        match profile.mapping.kind {
-            DeviceKind::Keyboard => keyboards.push((*player, profile.mapping.clone())),
-            DeviceKind::Gamepad => {
-                return Err(format!(
-                    "player {} has a gamepad profile: Smac does not read gamepads yet",
-                    player + 1
-                )
-                .into());
-            }
+    let (mut keyboards, mut gamepads) = (Vec::new(), Vec::new());
+    for (player, profile, device) in &controllers.players {
+        let mapping = profile.mapping.clone();
+        match mapping.kind {
+            DeviceKind::Keyboard => keyboards.push((*player, mapping)),
+            DeviceKind::Gamepad => gamepads.push((*player, mapping, device.clone())),
         }
     }
 
@@ -308,8 +319,14 @@ fn run_windowed(
     };
     let emulator = std::thread::spawn(move || {
         let waker = proxy.clone();
+        // The thread of the gamepads reads them while the program runs.
+        let mut gamepad_thread = None;
         let result = emulate(program, limit, |kernel| {
             controllers.connect(&kernel.hid_input());
+            if !gamepads.is_empty() {
+                let players = Gamepads::new(kernel.hid_input(), gamepads);
+                gamepad_thread = Some(smac::gamepads::spawn(players)?);
+            }
             // The window can end before the program.
             let _ = inputs_sender.send(kernel.hid_input());
             proxy.wake_up();
@@ -317,7 +334,9 @@ fn run_windowed(
                 mailbox.put(frame);
                 proxy.wake_up();
             });
+            Ok(())
         });
+        drop(gamepad_thread);
         ended.store(true, Ordering::Release);
         waker.wake_up();
         result

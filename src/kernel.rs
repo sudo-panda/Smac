@@ -2117,7 +2117,7 @@ mod tests {
     #[test]
     fn size_zero_reads_nothing() {
         let memory = FakeMemory::new(0x1000, 0x1000);
-        assert_eq!(read_user_bytes(&memory, 0, 0).unwrap(), []);
+        assert_eq!(read_user_bytes(&memory, 0, 0).unwrap(), [0_u8; 0]);
         assert!(memory.reads.borrow().is_empty());
     }
 

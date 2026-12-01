@@ -94,7 +94,15 @@ profile = "keyboard"
 
 [players.2]
 profile = "my-joy-con"
+
+[players.3]
+profile = "gamepad"
+device = "Pro Controller"
 ```
+
+Host gamepads go to the players with gamepad profiles, in the order in
+which the gamepads connect. A player with a `device` gets only the gamepad
+with that name.
 
 A profile in `profiles/<name>.toml` has the type of the controller
 (`pro_controller`, `handheld`, `joy_con_pair`, `joy_con_left` or
@@ -115,8 +123,8 @@ left_sl = "mouse:left"
 Keys have their W3C names (`KeyW`, `ArrowUp`, `Minus`), the names of their
 places on a US layout. Gamepad profiles bind `button:south` and the other
 buttons of SDL3, and halves of axes such as `axis:left_y-` or
-`axis:left_trigger+`; their sticks have a deadzone and a range. Smac does
-not read gamepads yet, so a gamepad profile stops a run with a window. The
+`axis:left_trigger+`; their sticks have a deadzone and a range. Smac reads
+gamepads with SDL3, only in a run with a window. The
 profiles `keyboard` and `gamepad` need no file. Only
 player 1 can have a handheld controller, and only in handheld mode
 (`docked = false`). Joy-Con 2 controllers use the Joy-Con types.

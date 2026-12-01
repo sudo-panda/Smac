@@ -8,7 +8,9 @@
 //! - `profiles/<name>.toml`: a profile: the type of the emulated
 //!   controller, the kind of host device (keyboard or gamepad), and the
 //!   mapping (smac::mapping);
-//! - `input.toml`: docked or handheld mode, and the profile of each player.
+//! - `input.toml`: docked or handheld mode, and the profile of each player,
+//!   with the name of its gamepad for a gamepad profile (any gamepad
+//!   without a name).
 //!
 //! Two profiles need no file: "keyboard", the default keyboard mapping,
 //! and "gamepad", the default gamepad mapping. A file with the same name
@@ -285,6 +287,9 @@ impl Profiles {
 pub struct PlayerConfig {
     /// The name of the profile of the player.
     pub profile: String,
+    /// The name of the gamepad of a player with a gamepad profile, or none
+    /// for any gamepad.
+    pub device: Option<String>,
 }
 
 /// The controllers of the players.
@@ -303,6 +308,7 @@ impl Default for InputConfig {
         let mut players = [const { None }; PLAYERS];
         players[0] = Some(PlayerConfig {
             profile: "keyboard".into(),
+            device: None,
         });
         InputConfig {
             docked: true,
@@ -327,6 +333,8 @@ fn docked_by_default() -> bool {
 #[serde(deny_unknown_fields)]
 struct PlayerFile {
     profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -364,6 +372,7 @@ impl InputConfig {
                 check_name(&player.profile)?;
                 players[index - 1] = Some(PlayerConfig {
                     profile: player.profile,
+                    device: player.device,
                 });
             }
             Ok(InputConfig {
@@ -386,6 +395,7 @@ impl InputConfig {
                     let player = player.as_ref()?;
                     let file = PlayerFile {
                         profile: player.profile.clone(),
+                        device: player.device.clone(),
                     };
                     Some(((index + 1).to_string(), file))
                 })
@@ -536,6 +546,7 @@ mod tests {
         };
         config.players[3] = Some(PlayerConfig {
             profile: "gamepad".into(),
+            device: Some("Pro Controller".into()),
         });
         config.save(&folder).unwrap();
         assert_eq!(InputConfig::load(&folder).unwrap(), config);

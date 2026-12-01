@@ -86,7 +86,7 @@ mod needs_devkitpro {
 
         use super::super::common::{
             DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
-            run_nro_with_keys, run_nro_with_setup, run_program,
+            run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -459,6 +459,60 @@ mod needs_devkitpro {
                     "player 4: style 0x10, device type 0x20, footer 3, buttons 0x8",
                     "player 5: style 0x1, device type 0x1, footer 12, buttons 0x10",
                     "handheld: style 0x2, device type 0xc, footer 4, buttons 0x1",
+                ]
+            );
+        }
+
+        /// The milestone 12 test: a fake host gamepad drives player 1 with a
+        /// mapping that swaps A and B of the default gamepad mapping. Its
+        /// east button, A by default, reaches the
+        /// program as B (0x2). Its left stick axis goes through the deadzone
+        /// to 32767 and sets StickLRight (0x40000); its start button is Plus
+        /// (0x400). Bits of libnx HidNpadButton.
+        #[test]
+        fn a_remapped_gamepad_button_reaches_the_program() {
+            use smac::gamepads::GamepadEvent;
+            use smac::mapping::{Button, GamepadAxis, GamepadButton, HostInput, Mapping, Target};
+            let mut mapping = Mapping::default_gamepad();
+            mapping.bindings.insert(
+                Target::Button(Button::A),
+                HostInput::Button(GamepadButton::South),
+            );
+            mapping.bindings.insert(
+                Target::Button(Button::B),
+                HostInput::Button(GamepadButton::East),
+            );
+            let button = |button, pressed| GamepadEvent::Button {
+                id: 1,
+                button,
+                pressed,
+            };
+            let axis = |value| GamepadEvent::Axis {
+                id: 1,
+                axis: GamepadAxis::LeftX,
+                value,
+            };
+            let events = [
+                button(GamepadButton::East, true),
+                axis(i16::MAX),
+                button(GamepadButton::East, false),
+                axis(0),
+                button(GamepadButton::Start, true),
+                button(GamepadButton::Start, false),
+            ];
+            let run = run_nro_with_gamepad(&homebrew::nro("keys"), mapping, &events).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "ready",
+                    "buttons 0x2, left 0 0, right 0 0",
+                    "buttons 0x40002, left 32767 0, right 0 0",
+                    "buttons 0x40000, left 32767 0, right 0 0",
+                    "buttons 0x0, left 0 0, right 0 0",
+                    "buttons 0x400, left 0 0, right 0 0",
+                    "buttons 0x0, left 0 0, right 0 0",
                 ]
             );
         }
