@@ -587,7 +587,7 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, and hid with its update task.
+    /// time:u, pl:u, set:sys, hid with its update task, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -595,6 +595,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
         let hid_task = hid::register(&mut registry, &hid_input);
+        let nvmap = crate::nvdrv::Nvmap::default();
+        crate::nvdrv::register(&mut registry, &nvmap);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);

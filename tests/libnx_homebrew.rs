@@ -481,6 +481,30 @@ mod needs_devkitpro {
             );
         }
 
+        /// nvmap initializes nvdrv as libnx nvInitialize does (a transfer
+        /// memory, Initialize 3, a clone of the session), opens /dev/nvmap and
+        /// /dev/nvhost-ctrl (Open 0), and creates an nvmap object with libnx
+        /// nvMapCreate (Ioctl 1: Create, Alloc, GetId): handle 4, with the ID
+        /// of its handle, as in Ryujinx. nvMapLoadRemote opens it by its ID
+        /// (FromId) and reads its size and kind (Param): 0x10000 bytes, kind
+        /// Pitch (0). Then it closes the objects (Free), the devices (Close)
+        /// and nvdrv, which waits for its transfer memory to unlock.
+        #[test]
+        fn nvmap_creates_an_object_for_a_buffer() {
+            let run = run_nro(&homebrew::nro("nvmap")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "init: result 0x0",
+                    "create: result 0x0, handle 4, id 4",
+                    "remote: result 0x0, handle 4, size 0x10000, kind 0",
+                    "closed",
+                ]
+            );
+        }
+
         /// The files of the host folder `folder`, as files of a package, with
         /// their paths from `folder`.
         fn package_files(folder: &Path, prefix: &str, files: &mut Vec<TestFile>) {
