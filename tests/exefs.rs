@@ -11,9 +11,9 @@ mod common;
 
 use common::guest_program;
 
-// SVC numbers from libnx svc.s: svcQueryMemory 0x06, svcExitProcess 0x07,
-// svcCreateThread 0x08, svcStartThread 0x09, svcExitThread 0x0a,
-// svcSleepThread 0x0b, svcWaitSynchronization 0x18.
+// SVC numbers from libnx svc.s: svcSetHeapSize 0x01, svcQueryMemory 0x06,
+// svcExitProcess 0x07, svcCreateThread 0x08, svcStartThread 0x09,
+// svcExitThread 0x0a, svcSleepThread 0x0b, svcWaitSynchronization 0x18.
 
 // A runtime linker that finds the next module as rtld does (Switchbrew
 // Rtld page): it queries the memory from its own start, and takes the
@@ -106,11 +106,58 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// Makes a 4 MiB heap and writes its first and last 8 bytes, then makes it
+// 2 MiB and 4 MiB again, and reads them. Then it asks for sizes that
+// svcSetHeapSize rejects.
+guest_program!(
+    heap,
+    "    mov  x1, #0x400000",
+    "    svc  #0x01",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x9, #0x5a",
+    "    str  x9, [x20]",
+    "    add  x10, x20, #0x400, lsl #12",
+    "    sub  x10, x10, #8       // the last 8 bytes",
+    "    str  x9, [x10]",
+    "    ldr  x21, [x10]",
+    "    mov  x1, #0x200000",
+    "    svc  #0x01",
+    "    mov  x22, x0",
+    "    mov  x1, #0x400000",
+    "    svc  #0x01",
+    "    mov  x23, x0",
+    "    ldr  x24, [x10]",
+    "    ldr  x25, [x20]",
+    "    mov  x1, #0x100000      // not a multiple of 2 MiB",
+    "    svc  #0x01",
+    "    mov  x26, x0",
+    "    mov  x1, #0x200000000   // 8 GiB",
+    "    svc  #0x01",
+    "    mov  x27, x0",
+    "    svc  #0x07",
+);
+
+// Makes a 4 MiB heap, makes it 2 MiB, and reads the first freed page.
+guest_program!(
+    read_freed_heap,
+    "    mov  x1, #0x400000",
+    "    svc  #0x01",
+    "    mov  x20, x1",
+    "    mov  x1, #0x200000",
+    "    svc  #0x01",
+    "    add  x10, x20, #0x200, lsl #12",
+    "    ldr  x11, [x10]",
+    "    svc  #0x07",
+);
+
 mod needs_vm {
     use super::*;
     use common::{npdm, nso, run_exefs};
-    use smac::layout::{CODE_START, STACK_REGION};
+    use smac::hv::Error;
+    use smac::layout::{CODE_START, HEAP_REGION, STACK_REGION};
     use smac::loader::{MAIN_THREAD_HANDLE, MAIN_THREAD_TLS};
+    use smac::syndrome::{FaultStatus, Syndrome};
 
     /// The size of a module from `common::nso` in memory: three pages and
     /// 0x1800 bytes of BSS, rounded up to a page.
@@ -184,5 +231,45 @@ mod needs_vm {
             assert!(ticks >= twenty_ms, "{ticks}");
             assert!(ticks < twenty_ms + frequency / 2, "{ticks}");
         }
+    }
+
+    /// svcSetHeapSize makes the heap at the start of the heap region. New
+    /// heap memory is zero, and a smaller heap keeps its first bytes. A
+    /// size that is not a multiple of 2 MiB is InvalidSize (0xca01,
+    /// Switchbrew SVC page), and so is 8 GiB, the limit of Eden.
+    #[test]
+    fn set_heap_size_grows_and_shrinks_the_heap() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x4000,
+        );
+        let run = run_exefs(&[nso(heap())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..21], [0, HEAP_REGION.start]);
+        assert_eq!(x[21], 0x5a);
+        assert_eq!(x[22..24], [0, 0]);
+        assert_eq!(x[24..26], [0, 0x5a]);
+        assert_eq!(x[26..28], [0xca01, 0xca01]);
+    }
+
+    /// The pages that a smaller heap frees are not mapped.
+    #[test]
+    fn freed_heap_memory_is_not_mapped() {
+        let npdm = npdm(
+            /* switch_2= */ false, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x4000,
+        );
+        let run = run_exefs(&[nso(read_freed_heap())], &npdm).unwrap();
+        let Error::GuestException {
+            syndrome, address, ..
+        } = run.result.unwrap_err()
+        else {
+            panic!("no guest exception");
+        };
+        assert!(matches!(
+            Syndrome(syndrome).fault_status(),
+            Some(FaultStatus::Translation { .. })
+        ));
+        assert_eq!(address, HEAP_REGION.start + 0x20_0000);
     }
 }

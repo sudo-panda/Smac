@@ -69,6 +69,9 @@ pub const NRO_SETTINGS: ProcessSettings = ProcessSettings {
 #[derive(Clone, Debug)]
 pub struct Image {
     pub mappings: Vec<Mapping>,
+    /// The size of the heap at the start of the heap region, which the
+    /// kernel makes as svcSetHeapSize does.
+    pub heap_size: u64,
     pub entry: Entry,
     pub settings: ProcessSettings,
 }
@@ -142,8 +145,8 @@ const CONFIG_ENTRY_SIZE: usize = 24;
 /// - the loader page after the BSS: the return address, the loader
 ///   information text and the loader config, with EL0 read and execute
 ///   access;
-/// - the stack, the heap and the thread-local storage, with EL0 read and
-///   write access.
+/// - the stack and the thread-local storage, with EL0 read and write
+///   access, and a heap of `HEAP_SIZE` bytes.
 pub fn nro_image(nro: &Nro) -> Image {
     let mut mappings = code_mappings(
         CODE_START,
@@ -164,16 +167,10 @@ pub fn nro_image(nro: &Nro) -> Image {
         bytes: loader_page_bytes(loader_page),
     });
     mappings.push(stack_mapping(STACK_SIZE));
-    mappings.push(Mapping {
-        va: HEAP_REGION.start,
-        size: HEAP_SIZE,
-        access: Access::UserReadWrite,
-        state: MemoryState::NORMAL,
-        bytes: Vec::new(),
-    });
     mappings.push(thread_local_mapping());
     Image {
         mappings,
+        heap_size: HEAP_SIZE,
         entry: Entry {
             pc: CODE_START,
             x0: loader_page + CONFIG_OFFSET as u64,
@@ -196,8 +193,8 @@ pub fn nro_image(nro: &Nro) -> Image {
 ///   start of the stack region, and the thread-local storage, with EL0
 ///   read and write access.
 ///
-/// The main thread starts at the start of the first module. The other
-/// registers are 0: rtld does not return.
+/// The process has no heap. The main thread starts at the start of the
+/// first module. The other registers are 0: rtld does not return.
 pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
     let mut mappings = Vec::new();
     let mut base = CODE_START;
@@ -218,6 +215,7 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
     mappings.push(thread_local_mapping());
     Image {
         mappings,
+        heap_size: 0,
         entry: Entry {
             pc: CODE_START,
             x0: 0,
@@ -444,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn stack_heap_and_thread_local_storage_are_el0_read_and_write() {
+    fn stack_and_thread_local_storage_are_el0_read_and_write_with_a_heap() {
         let (_, image) = image(0x1000, 0x1000, 0x1000, 0);
         let rest: Vec<_> = image.mappings[4..]
             .iter()
@@ -458,8 +456,7 @@ mod tests {
                 )
             })
             .collect();
-        // Memory states: Stack, Normal (the heap) and ThreadLocal (see
-        // MemoryState).
+        // Memory states: Stack and ThreadLocal (see MemoryState).
         assert_eq!(
             rest,
             [
@@ -471,13 +468,6 @@ mod tests {
                     0
                 ),
                 (
-                    HEAP_REGION.start,
-                    HEAP_SIZE,
-                    Access::UserReadWrite,
-                    0x077e_bd05,
-                    0
-                ),
-                (
                     KERNEL_MAP_REGION.start,
                     0x2_0000,
                     Access::UserReadWrite,
@@ -486,6 +476,7 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(image.heap_size, HEAP_SIZE);
     }
 
     #[test]
@@ -498,7 +489,6 @@ mod tests {
                 CODE_START,
                 CODE_START + 0x1000,
                 STACK_REGION.start,
-                HEAP_REGION.start,
                 KERNEL_MAP_REGION.start,
             ]
         );
@@ -610,6 +600,7 @@ mod tests {
                 tpidrro_el0: KERNEL_MAP_REGION.start + 0x200,
             }
         );
+        assert_eq!(exefs.heap_size, 0);
         assert_eq!(
             exefs.settings,
             ProcessSettings {

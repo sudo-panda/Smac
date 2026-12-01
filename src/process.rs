@@ -14,14 +14,14 @@ use crate::kernel::{RESULT_SUCCESS, UserMemory};
 use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
 use crate::memory_map::{
-    ATTRIBUTE_UNCACHED, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
+    ATTRIBUTE_UNCACHED, HeapChange, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
 };
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::{boot, vectors};
 
 /// The IPA of the first guest memory block. Each mapping gets its own
 /// block at the next free IPA, and the page tables come after the last
-/// block.
+/// block. The heap window comes after the page tables.
 const IPA_START: u64 = 0x4000_0000;
 
 /// The offset of the boot stub in the kernel code page, after the vector
@@ -74,7 +74,7 @@ pub struct Process<'vm> {
 }
 
 impl<'vm> Process<'vm> {
-    /// Maps the memory of `image`, and the kernel code page at
+    /// Maps the memory of `image` and its heap, and the kernel code page at
     /// `KERNEL_CODE`: the vector table, the boot stub and the TLB flush
     /// stub.
     pub fn new(vm: &'vm Vm, image: &Image) -> Result<Process<'vm>, Error> {
@@ -101,9 +101,25 @@ impl<'vm> Process<'vm> {
         let mut table_memory =
             GuestMemory::new(vm, tables.root(), TABLE_MEMORY_SIZE, Permissions::READ)?;
         write_tables(&mut table_memory, &tables)?;
+        let heap_ipa = tables.root() + TABLE_MEMORY_SIZE as u64;
+        let memory = ProcessMemory::new(
+            vm,
+            tables,
+            table_memory,
+            blocks,
+            memory_map(image),
+            heap_ipa,
+        );
+        let result = memory.set_heap_size(image.heap_size)?;
+        if result != RESULT_SUCCESS {
+            return Err(Error::Unsupported(format!(
+                "a heap of {:#x} bytes: svcSetHeapSize gives {result:#x}",
+                image.heap_size
+            )));
+        }
         Ok(Process {
             vm,
-            memory: ProcessMemory::new(tables, table_memory, blocks, memory_map(image)),
+            memory,
             entry: image.entry,
         })
     }
@@ -236,24 +252,68 @@ fn permissions(access: Access) -> Permissions {
 /// change are in `Mutex`es. The locks are taken in one order: the map,
 /// then the tables, then the blocks or the table memory.
 pub struct ProcessMemory<'vm> {
+    vm: &'vm Vm,
     tables: Mutex<PageTables>,
     /// The guest memory that holds the tables, at `tables.root()`.
     table_memory: Mutex<GuestMemory<'vm>>,
-    blocks: Mutex<Vec<GuestMemory<'vm>>>,
+    blocks: Mutex<Blocks<'vm>>,
     map: Mutex<MemoryMap>,
 }
 
+/// The size of each guest memory block of the heap: the unit of the sizes
+/// of svcSetHeapSize (Switchbrew SVC page), so a smaller heap frees whole
+/// blocks.
+const HEAP_BLOCK_SIZE: u64 = 2 << 20;
+
+/// The guest memory blocks of a process.
+struct Blocks<'vm> {
+    /// The blocks of the mappings of the image.
+    image: Vec<GuestMemory<'vm>>,
+    /// The IPA of the heap window: the byte at offset N in the heap region
+    /// is at IPA `heap_ipa + N`.
+    heap_ipa: u64,
+    /// A block for each `HEAP_BLOCK_SIZE` bytes of the heap, in address
+    /// order. Each new block is zero. A smaller heap frees the blocks past
+    /// its end, so it gives back their host memory, and the heap needs no
+    /// more IPAs than its window.
+    heap: Vec<GuestMemory<'vm>>,
+}
+
+impl<'vm> Blocks<'vm> {
+    /// The block that holds `ipa`.
+    fn find(&mut self, ipa: u64) -> Option<&mut GuestMemory<'vm>> {
+        let contains = |block: &&mut GuestMemory<'vm>| {
+            ipa >= block.ipa() && ipa - block.ipa() < block.size() as u64
+        };
+        if ipa >= self.heap_ipa {
+            let index = (ipa - self.heap_ipa) / HEAP_BLOCK_SIZE;
+            return self.heap.get_mut(index as usize).filter(contains);
+        }
+        self.image.iter_mut().find(contains)
+    }
+}
+
 impl<'vm> ProcessMemory<'vm> {
+    /// The memory of a process in `vm`. The heap window starts at
+    /// `heap_ipa`, after the IPAs of `blocks` and of the table memory, and
+    /// is as large as the heap region.
     pub fn new(
+        vm: &'vm Vm,
         tables: PageTables,
         table_memory: GuestMemory<'vm>,
         blocks: Vec<GuestMemory<'vm>>,
         map: MemoryMap,
+        heap_ipa: u64,
     ) -> ProcessMemory<'vm> {
         ProcessMemory {
+            vm,
             tables: Mutex::new(tables),
             table_memory: Mutex::new(table_memory),
-            blocks: Mutex::new(blocks),
+            blocks: Mutex::new(Blocks {
+                image: blocks,
+                heap_ipa,
+                heap: Vec::new(),
+            }),
             map: Mutex::new(map),
         }
     }
@@ -286,13 +346,7 @@ impl<'vm> ProcessMemory<'vm> {
                 .ok_or(invalid.clone())?;
             let in_page = (GRANULE - address % GRANULE) as usize;
             let piece = in_page.min(len - done);
-            let block = blocks
-                .iter_mut()
-                .find(|block| {
-                    translation.ipa >= block.ipa()
-                        && translation.ipa - block.ipa() < block.size() as u64
-                })
-                .ok_or(invalid.clone())?;
+            let block = blocks.find(translation.ipa).ok_or(invalid.clone())?;
             copy(translation.ipa, block, done..done + piece).map_err(|_| invalid.clone())?;
             done += piece;
         }
@@ -344,6 +398,54 @@ impl UserMemory for ProcessMemory<'_> {
         let mut tables = lock(&self.tables);
         tables.protect(va, size, access).map_err(Error::Map)?;
         write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    /// A larger heap gets new blocks for its new pages. A smaller heap
+    /// unmaps its freed pages, writes the tables, then frees the blocks
+    /// past its end.
+    fn set_heap_size(&self, size: u64) -> Result<u32, Error> {
+        let mut map = lock(&self.map);
+        let heap_start = map.heap_region().start;
+        let change = match map.set_heap_size(size) {
+            Ok(change) => change,
+            Err(result) => return Ok(result),
+        };
+        let mut tables = lock(&self.tables);
+        let mut blocks_left = None;
+        match change {
+            HeapChange::None => return Ok(RESULT_SUCCESS),
+            HeapChange::Map { address, size } => {
+                let offset = address - heap_start;
+                let mut blocks = lock(&self.blocks);
+                for block_offset in (offset..offset + size).step_by(HEAP_BLOCK_SIZE as usize) {
+                    let block = GuestMemory::new(
+                        self.vm,
+                        blocks.heap_ipa + block_offset,
+                        HEAP_BLOCK_SIZE as usize,
+                        Permissions::READ | Permissions::WRITE,
+                    )?;
+                    blocks.heap.push(block);
+                }
+                tables
+                    .map(
+                        address,
+                        blocks.heap_ipa + offset,
+                        size,
+                        Access::UserReadWrite,
+                    )
+                    .map_err(Error::Map)?;
+            }
+            HeapChange::Unmap { address, size } => {
+                tables.unmap(address, size).map_err(Error::Map)?;
+                blocks_left = Some(((address - heap_start) / HEAP_BLOCK_SIZE) as usize);
+            }
+        }
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        // The tables no longer point to the freed blocks.
+        if let Some(left) = blocks_left {
+            lock(&self.blocks).heap.truncate(left);
+        }
         Ok(RESULT_SUCCESS)
     }
 

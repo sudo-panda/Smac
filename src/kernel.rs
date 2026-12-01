@@ -25,7 +25,7 @@ use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
-use crate::memory_map::{MemoryInfo, Permission};
+use crate::memory_map::{MemoryInfo, Permission, RESULT_INVALID_SIZE};
 use crate::process::TLB_FLUSH_RETURN;
 use crate::scheduler::{CORE_COUNT, LOWEST_PRIORITY, Scheduler, State, ThreadId};
 use crate::service::{Context, Registry, Service, Session};
@@ -34,6 +34,19 @@ use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_PROCESS: u16 = 0x07;
+
+/// svcSetHeapSize (`svc 0x1` in libnx svc.s). X1 is the size. W0 returns a
+/// Result code, and X1 the address of the heap.
+pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
+
+/// The size of svcSetHeapSize is a multiple of 2 MiB (Switchbrew SVC page),
+/// and less than 8 GiB: SetHeapSize in Eden
+/// (src/core/hle/kernel/svc/svc_physical_memory.cpp) checks it against
+/// MainMemorySizeMax, which is 8 GiB (k_memory_layout.h). The Switchbrew
+/// SVC page gives a limit of 4 GB for [2.0.0+]. Smac takes the limit of
+/// Eden, whose kernel code is newer than the page.
+const HEAP_SIZE_ALIGNMENT: u64 = 2 << 20;
+const HEAP_SIZE_LIMIT: u64 = 8 << 30;
 
 /// svcSetMemoryPermission (`svc 0x2` in libnx svc.s). X0 is the address,
 /// X1 the size and W2 the new permission. W0 returns a Result code.
@@ -201,6 +214,11 @@ pub trait UserMemory {
     /// memory map and the page tables, and gives the Result code.
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error>;
 
+    /// svcSetHeapSize with a `size` that is a multiple of 2 MiB: changes
+    /// the memory map, the page tables and the memory of the heap, and
+    /// gives the Result code.
+    fn set_heap_size(&self, size: u64) -> Result<u32, Error>;
+
     /// svcSetMemoryAttribute for `size` bytes at `va`: changes the
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
@@ -229,6 +247,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_permission(&self, va: u64, size: u64, permission: Permission) -> Result<u32, Error> {
         (**self).set_permission(va, size, permission)
+    }
+
+    fn set_heap_size(&self, size: u64) -> Result<u32, Error> {
+        (**self).set_heap_size(size)
     }
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
@@ -283,6 +305,7 @@ pub fn svc_trace_line(call: &SvcCall) -> String {
 /// page.
 fn svc_name(number: u16) -> Option<&'static str> {
     Some(match number {
+        SVC_SET_HEAP_SIZE => "SetHeapSize",
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
         SVC_MAP_MEMORY => "MapMemory",
@@ -482,6 +505,23 @@ impl<M: UserMemory> Kernel<M> {
         }
         vcpu.set_reg(Reg::x(0), result.into())?;
         Ok(Control::Continue)
+    }
+
+    /// svcSetHeapSize. The size checks are those of Eden
+    /// (svc_physical_memory.cpp, SetHeapSize), and the memory map checks
+    /// the rest.
+    fn set_heap_size(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let size = vcpu.reg(Reg::x(1))?;
+        if !size.is_multiple_of(HEAP_SIZE_ALIGNMENT) || size >= HEAP_SIZE_LIMIT {
+            return reply(vcpu, RESULT_INVALID_SIZE);
+        }
+        let result = self.memory.set_heap_size(size)?;
+        if result == RESULT_SUCCESS {
+            vcpu.set_reg(Reg::x(1), HEAP_REGION.start)?;
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
     }
 
     fn set_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
@@ -920,6 +960,7 @@ impl<M: UserMemory> Kernel<M> {
                     result => return Err(Error::ProgramFailed { result }),
                 }
             }
+            SVC_SET_HEAP_SIZE => self.set_heap_size(vcpu)?,
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
             SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
@@ -1339,6 +1380,10 @@ mod tests {
         }
 
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn set_heap_size(&self, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
 

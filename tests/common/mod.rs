@@ -163,6 +163,10 @@ pub const REMAPPED_IPA: u64 = 0x4900_0000;
 /// The IPA of the stage 1 tables. The guest can only read this memory.
 pub const TABLES_IPA: u64 = 0x4003_0000;
 
+/// The IPA where `run_el0_process` puts heap blocks: after the other
+/// memory of the harness.
+pub const HEAP_IPA: u64 = 0x1_0000_0000;
+
 /// X0 and X1 when an EL0 program starts.
 pub const EL0_X0: u64 = 0x0123_4567_89ab_cdef;
 pub const EL0_X1: u64 = u64::MAX;
@@ -223,7 +227,14 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     } = boot(&vm, program, Mode::El0)?;
     // The harness memory has no memory states, so the map is empty.
     let map = MemoryMap::new(ADDRESS_SPACE, Regions::PROCESS);
-    let memory = ProcessMemory::new(tables.unwrap(), table_memory.unwrap(), vec![ram], map);
+    let memory = ProcessMemory::new(
+        &vm,
+        tables.unwrap(),
+        table_memory.unwrap(),
+        vec![ram],
+        map,
+        HEAP_IPA,
+    );
     let mut kernel = Kernel::new(memory, loader::NRO_SETTINGS);
     let start = Instant::now();
     let result = execute(&mut vcpu, &mut kernel);

@@ -1159,9 +1159,34 @@ mod needs_vm {
         return_to_the_loader, run_data, simd, store_to_read_only, store_to_text,
     };
     use smac::cores;
-    use smac::kernel::{Kernel, Trace};
+    use smac::kernel::{Kernel, Trace, UserMemory};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// A smaller heap gives back the host memory of its freed pages: the
+    /// heap is made of 2 MiB blocks, and the blocks past its end go. The
+    /// test writes 128 MiB of the 256 MiB NRO heap, then makes the heap
+    /// 2 MiB.
+    #[test]
+    fn a_smaller_heap_gives_back_its_host_memory() {
+        let _lock = one_vm();
+        let vm = Vm::new().unwrap();
+        let image = loader::nro_image(&Nro::parse(&nro(return_to_the_loader())).unwrap());
+        let process = Process::new(&vm, &image).unwrap();
+        let memory = process.memory();
+        let chunk = vec![0x5a; 1 << 20];
+        for offset in (0..128 << 20).step_by(1 << 20) {
+            memory.write(HEAP_REGION.start + offset, &chunk).unwrap();
+        }
+        let before = resident_bytes();
+        assert_eq!(memory.set_heap_size(2 << 20).unwrap(), 0);
+        let after = resident_bytes();
+        assert!(before > after + (100 << 20), "{before:#x} -> {after:#x}");
+        // The first block stays, with its bytes.
+        let mut first = [0; 4];
+        memory.read(HEAP_REGION.start, &mut first).unwrap();
+        assert_eq!(first, [0x5a; 4]);
+    }
 
     /// The entry, syndrome and address of the guest exception that ends
     /// `run`.
