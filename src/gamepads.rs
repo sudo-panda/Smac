@@ -331,9 +331,8 @@ impl Gamepads {
                 player.mapper.release_all();
                 player.rumble = (0, 0);
                 player.motion = [Motion::default(); SENSORS];
-                for sensor in (0..SENSORS).filter(|_| player.sensors) {
-                    self.input
-                        .set_motion(player.player, sensor, Motion::default());
+                if player.sensors {
+                    self.input.reset_motion(player.player);
                 }
             }
             Some(values) => {

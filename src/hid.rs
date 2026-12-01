@@ -418,6 +418,8 @@ struct Shared {
     players: [(Option<ControllerType>, PadState); PLAYERS],
     /// The motion of the sensors of each player.
     motion: [[Motion; SENSORS]; PLAYERS],
+    /// True for a player whose source of motion gave its second sensor.
+    second_sensor: [bool; PLAYERS],
     /// The vibration value of each vibration device of each player.
     vibration: [[Vibration; VIBRATION_DEVICES]; PLAYERS],
     rumble_waker: Option<RumbleWaker>,
@@ -441,6 +443,7 @@ impl Default for Shared {
             docked: true,
             players,
             motion: [[Motion::default(); SENSORS]; PLAYERS],
+            second_sensor: [false; PLAYERS],
             vibration: [[Vibration::default(); VIBRATION_DEVICES]; PLAYERS],
             rumble_waker: None,
             mouse: None,
@@ -479,13 +482,30 @@ impl Shared {
             .then_some((entry, controller))
     }
 
+    /// The motion of the sensors of `player`. A source with one sensor
+    /// gives it to both sensors, so both Joy-Con of a pair move, as
+    /// Ryujinx gives the left motion to the right Joy-Con of a gamepad that
+    /// is not a pair, and of a DSU slot with MirrorInput
+    /// (NpadController.cs).
+    fn motions(&self, player: usize) -> [Motion; SENSORS] {
+        let [first, second] = self.motion[player];
+        [
+            first,
+            if self.second_sensor[player] {
+                second
+            } else {
+                first
+            },
+        ]
+    }
+
     /// The connected controller of each npad entry, its state and its
     /// motion.
     fn npads(&self) -> [Option<(ControllerType, PadState, [Motion; SENSORS])>; NPAD_COUNT] {
         let mut npads = [None; NPAD_COUNT];
         for player in 0..PLAYERS {
             if let Some((entry, controller)) = self.npad(player) {
-                npads[entry] = Some((controller, self.players[player].1, self.motion[player]));
+                npads[entry] = Some((controller, self.players[player].1, self.motions(player)));
             }
         }
         npads
@@ -512,9 +532,21 @@ impl Input {
     }
 
     /// Sets the motion of the sensor `sensor` (below `SENSORS`) of the
-    /// controller of `player`, which the next update writes.
+    /// controller of `player`, which the next update writes. Until a
+    /// source sets the second sensor, it has the motion of the first.
     pub fn set_motion(&self, player: usize, sensor: usize, motion: Motion) {
-        self.lock().motion[player][sensor] = motion;
+        let mut shared = self.lock();
+        shared.motion[player][sensor] = motion;
+        shared.second_sensor[player] |= sensor == 1;
+    }
+
+    /// Puts the sensors of the controller of `player` at rest, for
+    /// example when its source of motion goes away. The second sensor
+    /// then has the motion of the first again.
+    pub fn reset_motion(&self, player: usize) {
+        let mut shared = self.lock();
+        shared.motion[player] = [Motion::default(); SENSORS];
+        shared.second_sensor[player] = false;
     }
 
     /// The motion of the sensor `sensor` of the controller of `player`.
@@ -1459,6 +1491,27 @@ mod tests {
                 .iter()
                 .all(|&word| word == 0)
         );
+    }
+
+    /// A source with one sensor gives its motion to both sensors of a
+    /// Joy-Con pair; a source with two gives each its own, until a reset.
+    #[test]
+    fn one_sensor_moves_both_joy_con() {
+        let input = Input::default();
+        input.connect(0, Some(ControllerType::JoyConPair)).unwrap();
+        input.lock().active = true;
+        let turning = Motion {
+            angular_velocity: [0.5, 0.0, 0.0],
+            ..Motion::default()
+        };
+        input.set_motion(0, 0, turning);
+        let motion = |input: &Input| input.lock().npads()[0].unwrap().2;
+        assert_eq!(motion(&input), [turning, turning]);
+        input.set_motion(0, 1, Motion::default());
+        assert_eq!(motion(&input), [turning, Motion::default()]);
+        input.reset_motion(0);
+        input.set_motion(0, 0, turning);
+        assert_eq!(motion(&input), [turning, turning]);
     }
 
     /// Vibration device handles have a style index from 3 to 7, an npad
