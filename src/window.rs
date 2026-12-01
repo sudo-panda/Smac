@@ -28,13 +28,13 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::compositor::Frame;
 use crate::hid;
-use crate::keyboard::{self, Key, Keyboard};
+use crate::keyboard::{KeyEvent, Keyboard};
 use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
@@ -55,37 +55,6 @@ impl Mailbox {
     pub fn take(&self) -> Option<Frame> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
-}
-
-/// The key of the keyboard mapping on the host key `code`, if there is one.
-pub fn key(code: KeyCode) -> Option<Key> {
-    Some(match code {
-        KeyCode::KeyA => Key::A,
-        KeyCode::KeyC => Key::C,
-        KeyCode::KeyD => Key::D,
-        KeyCode::KeyE => Key::E,
-        KeyCode::KeyF => Key::F,
-        KeyCode::KeyH => Key::H,
-        KeyCode::KeyI => Key::I,
-        KeyCode::KeyJ => Key::J,
-        KeyCode::KeyK => Key::K,
-        KeyCode::KeyL => Key::L,
-        KeyCode::KeyO => Key::O,
-        KeyCode::KeyQ => Key::Q,
-        KeyCode::KeyS => Key::S,
-        KeyCode::KeyU => Key::U,
-        KeyCode::KeyV => Key::V,
-        KeyCode::KeyW => Key::W,
-        KeyCode::KeyX => Key::X,
-        KeyCode::KeyZ => Key::Z,
-        KeyCode::ArrowUp => Key::Up,
-        KeyCode::ArrowDown => Key::Down,
-        KeyCode::ArrowLeft => Key::Left,
-        KeyCode::ArrowRight => Key::Right,
-        KeyCode::Minus => Key::Minus,
-        KeyCode::Equal => Key::Equal,
-        _ => return None,
-    })
 }
 
 /// What the program's side gives the window.
@@ -191,11 +160,12 @@ impl App {
         else {
             return;
         };
-        if let (Some(key), false) = (key(code), event.repeat) {
-            keyboard.handle(keyboard::KeyEvent {
-                key,
-                pressed: event.state == ElementState::Pressed,
-            });
+        // The mapping names the key by its W3C name, as winit prints it.
+        if !event.repeat {
+            keyboard.handle(&KeyEvent::new(
+                &code.to_string(),
+                event.state == ElementState::Pressed,
+            ));
         }
     }
 }
@@ -285,15 +255,24 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::KeyCode;
+
     use super::*;
 
+    /// winit prints the names of keys that the mappings use.
     #[test]
-    fn host_keys_have_the_keys_of_the_mapping() {
-        assert_eq!(key(KeyCode::KeyW), Some(Key::W));
-        assert_eq!(key(KeyCode::ArrowLeft), Some(Key::Left));
-        assert_eq!(key(KeyCode::Equal), Some(Key::Equal));
-        assert_eq!(key(KeyCode::KeyB), None);
-        assert_eq!(key(KeyCode::Space), None);
+    fn winit_names_keys_as_the_mappings_do() {
+        assert_eq!(KeyCode::KeyW.to_string(), "KeyW");
+        assert_eq!(KeyCode::ArrowLeft.to_string(), "ArrowLeft");
+        for input in crate::mapping::Mapping::default_keyboard()
+            .bindings
+            .values()
+        {
+            let crate::mapping::HostInput::Key(name) = input else {
+                panic!("{input} is not a key");
+            };
+            assert_eq!(name.parse::<KeyCode>().unwrap().to_string(), *name);
+        }
     }
 
     #[test]

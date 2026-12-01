@@ -522,7 +522,7 @@ pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error
                 return;
             }
             for event in events {
-                keyboard.handle(event);
+                keyboard.handle(&event);
                 if lines.recv_timeout(DEADLINE).is_err() {
                     return;
                 }

@@ -82,7 +82,7 @@ mod needs_devkitpro {
         use super::super::common::nup::{
             BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
         };
-        use smac::keyboard::{Key, KeyEvent};
+        use smac::keyboard::KeyEvent;
 
         use super::super::common::{
             DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
@@ -470,16 +470,16 @@ mod needs_devkitpro {
         /// 0x1, Plus 0x400, StickLUp 0x20000, StickRRight 0x400000.
         #[test]
         fn keys_reach_the_program_as_buttons() {
-            let key = |key: Key, pressed: bool| KeyEvent { key, pressed };
+            let key = KeyEvent::new;
             let events = [
-                key(Key::Z, true),
-                key(Key::W, true),
-                key(Key::Z, false),
-                key(Key::L, true),
-                key(Key::W, false),
-                key(Key::L, false),
-                key(Key::Equal, true),
-                key(Key::Equal, false),
+                key("KeyZ", true),
+                key("KeyW", true),
+                key("KeyZ", false),
+                key("KeyL", true),
+                key("KeyW", false),
+                key("KeyL", false),
+                key("Equal", true),
+                key("Equal", false),
             ];
             let run = run_nro_with_keys(&homebrew::nro("keys"), &events).unwrap();
             run.result.unwrap();
