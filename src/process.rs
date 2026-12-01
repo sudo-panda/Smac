@@ -579,6 +579,18 @@ impl UserMemory for ProcessMemory<'_> {
         Ok(RESULT_SUCCESS)
     }
 
+    fn update_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        words: &[u64],
+    ) -> Result<(), Error> {
+        let mut blocks = lock(&self.blocks);
+        let block = &mut blocks.shared[id.0];
+        let ipa = block.ipa() + offset;
+        block.update_words(ipa, words).map(|_| ())
+    }
+
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         if mask & ATTRIBUTE_UNCACHED != 0 {
             // Uncached changes the cache attributes of the stage 1 pages,

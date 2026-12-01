@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::clock::Clock;
 use crate::context::ThreadContext;
 use crate::handle_table::{HandleTable, Object};
+use crate::hid;
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
@@ -280,6 +281,18 @@ pub trait UserMemory {
     /// The memory part of svcUnmapSharedMemory: unmaps shared memory `id`,
     /// `size` bytes, from `va`, and gives the Result code.
     fn unmap_shared_memory(&self, id: SharedMemoryId, va: u64, size: u64) -> Result<u32, Error>;
+
+    /// Writes `words` to shared memory `id` at `offset`, a multiple of 8,
+    /// while the guest can read them: each word that changes with one
+    /// atomic 64-bit store with release order, from the highest address to
+    /// the lowest (`GuestMemory::update_words`). A guest that reads a word
+    /// with acquire order then sees the words after it.
+    fn update_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        words: &[u64],
+    ) -> Result<(), Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -344,6 +357,15 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn unmap_shared_memory(&self, id: SharedMemoryId, va: u64, size: u64) -> Result<u32, Error> {
         (**self).unmap_shared_memory(id, va, size)
+    }
+
+    fn update_shared_memory(
+        &self,
+        id: SharedMemoryId,
+        offset: u64,
+        words: &[u64],
+    ) -> Result<(), Error> {
+        (**self).update_shared_memory(id, offset, words)
     }
 }
 
@@ -487,6 +509,45 @@ pub struct Kernel<M> {
     /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
     /// the first request.
     entropy: Option<[u64; 4]>,
+    tasks: Vec<PeriodicTask>,
+    hid_input: hid::Input,
+}
+
+/// What a periodic task can use: the memory of the process and the
+/// shared memory of the services.
+pub struct TaskContext<'a> {
+    memory: &'a dyn UserMemory,
+    shared_memories: &'a SharedMemories,
+}
+
+impl TaskContext<'_> {
+    /// Writes `words` at `offset` of the shared memory `name`, as
+    /// `UserMemory::update_shared_memory` does. False if no service has
+    /// created that shared memory yet.
+    pub fn update_shared_memory(
+        &self,
+        name: &str,
+        offset: u64,
+        words: &[u64],
+    ) -> Result<bool, Error> {
+        let Some(shared) = self.shared_memories.get(name) else {
+            return Ok(false);
+        };
+        self.memory.update_shared_memory(shared.id, offset, words)?;
+        Ok(true)
+    }
+}
+
+/// A task that the timer of the run calls at a fixed period, for example
+/// the update of the controllers in the shared memory of hid. An error
+/// ends the run.
+pub type Task = Box<dyn FnMut(&TaskContext<'_>) -> Result<(), Error> + Send>;
+
+struct PeriodicTask {
+    period: Duration,
+    /// When the task runs next.
+    next: Instant,
+    run: Task,
 }
 
 impl<M: UserMemory> Kernel<M> {
@@ -494,12 +555,14 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u and set:sys.
+    /// time:u, pl:u, set:sys, and hid with its update task.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
+        let hid_input = hid::Input::default();
+        let hid_task = hid::register(&mut registry, &hid_input);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
         scheduler.add(MAIN_THREAD, settings.main_thread_priority, core);
@@ -513,7 +576,7 @@ impl<M: UserMemory> Kernel<M> {
             tls: MAIN_THREAD_TLS,
             handles: 1,
         };
-        Kernel {
+        let mut kernel = Kernel {
             memory,
             scheduler,
             threads: BTreeMap::from([(MAIN_THREAD, main_thread)]),
@@ -536,7 +599,50 @@ impl<M: UserMemory> Kernel<M> {
             debug_sink: None,
             clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
+            tasks: Vec::new(),
+            hid_input,
+        };
+        kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
+        kernel
+    }
+
+    /// The controller input of hid, which a host input source sets.
+    pub fn hid_input(&self) -> hid::Input {
+        self.hid_input.clone()
+    }
+
+    /// Adds `task`, which the timer of the run calls each `period`, the
+    /// first time one period from now.
+    pub fn add_periodic_task(&mut self, period: Duration, task: Task) {
+        self.tasks.push(PeriodicTask {
+            period,
+            next: Instant::now() + period,
+            run: task,
+        });
+    }
+
+    /// Runs the periodic tasks that are due at `now`. A task runs once
+    /// even if it is late by more periods, and then runs again one period
+    /// after the time it was due, or one period after `now` if that time
+    /// passed too.
+    pub fn run_due_tasks(&mut self, now: Instant) -> Result<(), Error> {
+        let context = TaskContext {
+            memory: &self.memory,
+            shared_memories: &self.shared_memories,
+        };
+        for task in self.tasks.iter_mut().filter(|task| task.next <= now) {
+            (task.run)(&context)?;
+            task.next += task.period;
+            if task.next <= now {
+                task.next = now + task.period;
+            }
         }
+        Ok(())
+    }
+
+    /// When the next periodic task is due.
+    pub fn next_task(&self) -> Option<Instant> {
+        self.tasks.iter().map(|task| task.next).min()
     }
 
     /// Writes the trace lines that `trace` turns on to `sink` instead of
@@ -1457,6 +1563,8 @@ mod tests {
         base: u64,
         size: u64,
         reads: RefCell<Vec<(u64, usize)>>,
+        /// The shared memory updates, in order.
+        updates: RefCell<Vec<(SharedMemoryId, u64, Vec<u64>)>>,
     }
 
     impl FakeMemory {
@@ -1465,6 +1573,7 @@ mod tests {
                 base,
                 size,
                 reads: RefCell::new(Vec::new()),
+                updates: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1526,11 +1635,11 @@ mod tests {
         }
 
         fn create_shared_memory(&self, _: u64) -> Result<SharedMemoryId, Error> {
-            Err(Error::Unsupported("no memory map".into()))
+            Ok(SharedMemoryId(0))
         }
 
         fn write_shared_memory(&self, _: SharedMemoryId, _: u64, _: &[u8]) -> Result<(), Error> {
-            Err(Error::Unsupported("no memory map".into()))
+            Ok(())
         }
 
         fn map_shared_memory(
@@ -1546,6 +1655,53 @@ mod tests {
         fn unmap_shared_memory(&self, _: SharedMemoryId, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
+
+        fn update_shared_memory(
+            &self,
+            id: SharedMemoryId,
+            offset: u64,
+            words: &[u64],
+        ) -> Result<(), Error> {
+            self.updates.borrow_mut().push((id, offset, words.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// A task runs when it is due, then each period; it writes to a shared
+    /// memory only after a service created it; and a late task runs once.
+    #[test]
+    fn periodic_tasks_run_when_due_and_write_shared_memory() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        // Only the task of the test, without the hid task of the kernel.
+        kernel.tasks.clear();
+        let period = Duration::from_millis(4);
+        let mut count = 0;
+        kernel.add_periodic_task(
+            period,
+            Box::new(move |context| {
+                count += 1;
+                context.update_shared_memory("test", 8, &[count])?;
+                Ok(())
+            }),
+        );
+        let due = kernel.next_task().unwrap();
+        kernel.run_due_tasks(due - Duration::from_nanos(1)).unwrap();
+        assert_eq!(kernel.next_task(), Some(due));
+        // Due, but no shared memory "test" yet.
+        kernel.run_due_tasks(due).unwrap();
+        assert_eq!(kernel.next_task(), Some(due + period));
+        assert!(kernel.memory.updates.borrow().is_empty());
+        let shared = kernel
+            .shared_memories
+            .get_or_create(&kernel.memory, "test", 0x1000, Permission::READ, &Vec::new)
+            .unwrap();
+        kernel.run_due_tasks(due + period).unwrap();
+        assert_eq!(*kernel.memory.updates.borrow(), [(shared.id, 8, vec![2])]);
+        // Late by ten periods: it runs once, and is due a period after now.
+        let late = due + 12 * period;
+        kernel.run_due_tasks(late).unwrap();
+        assert_eq!(kernel.memory.updates.borrow().len(), 2);
+        assert_eq!(kernel.next_task(), Some(late + period));
     }
 
     fn pattern(size: usize) -> Vec<u8> {

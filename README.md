@@ -52,6 +52,23 @@ error. Smac stops at the first SVC or service command that it does not
 implement, and gives an error that names it. The exit status is 0 if the
 program ended, and 1 for an error.
 
+## Controls
+
+Smac emulates one Pro Controller as player 1. Its keyboard mapping is fixed:
+the default keyboard mapping of Ryujinx.
+
+| Pro Controller | Key |
+|---|---|
+| Left stick | W, A, S, D; F to press it |
+| Right stick | I, J, K, L; H to press it |
+| A, B, X, Y | Z, X, C, V |
+| L, ZL, R, ZR | E, Q, U, O |
+| D-pad | the arrow keys |
+| Minus, Plus | the `-` and `=` keys |
+
+The command-line binary has no keyboard source yet, so the controller is
+connected with no buttons pressed.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode

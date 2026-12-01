@@ -39,6 +39,11 @@ pub struct SharedMemories {
 }
 
 impl SharedMemories {
+    /// The shared memory `name`, if a service created it.
+    pub fn get(&self, name: &str) -> Option<SharedMemory> {
+        self.named.get(name).copied()
+    }
+
     /// The shared memory `name`. The first call creates it in `memory`:
     /// `size` bytes, with the bytes of `contents` at the start and zeros
     /// after them, which the process maps with `permission`.

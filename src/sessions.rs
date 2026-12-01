@@ -690,6 +690,10 @@ mod tests {
         fn unmap_shared_memory(&self, _: SharedMemoryId, _: u64, _: u64) -> Result<u32, Error> {
             unreachable!()
         }
+
+        fn update_shared_memory(&self, _: SharedMemoryId, _: u64, _: &[u64]) -> Result<(), Error> {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a
