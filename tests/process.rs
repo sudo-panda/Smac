@@ -973,6 +973,66 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// Thread B waits for the address of the heap word at 0x200, which holds 0
+// (WaitIfEqual), and stores the Result after the word. The main thread
+// sleeps 1 ms, then signals the address: X22 is the Result of
+// SignalAndIncrementIfEqual of the value 5, X23 of the SignalType 3, and
+// X24 of SignalAndIncrementIfEqual of 0. It waits for thread B, then X25
+// is the word and X26 the Result of thread B.
+guest_program!(
+    signal_to_address,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    add  x21, x19, #0x200",
+    "    str  wzr, [x21]",
+    "    mov  w9, #0x55",
+    "    str  w9, [x21, #4]",
+    "    adr  x1, 2f",
+    "    mov  x2, x21",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x1",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16  // 1 ms",
+    "    svc  #0x0b",
+    "    mov  x0, x21",
+    "    mov  w1, #1",
+    "    mov  w2, #5",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x22, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #3",
+    "    mov  w2, #0",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x23, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #1",
+    "    mov  w2, #0",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x24, x0",
+    "    str  w20, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    ldr  w25, [x21]",
+    "    ldr  w26, [x21, #4]",
+    "    svc  #0x07",
+    "2:  mov  x19, x0",
+    "    mov  w1, #2",
+    "    mov  w2, #0",
+    "    mov  x3, #-1",
+    "    svc  #0x34",
+    "    str  w0, [x19, #4]",
+    "    svc  #0x0a",
+);
+
 // RegisterClient with TIPC, then GetServiceHandle of each name after label
 // 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
 // the OR of the Results.
@@ -2733,6 +2793,17 @@ mod needs_vm {
             registers.x[20..25],
             [0xfa01, 0xea01, 0xea01, 0xcc01, 0xf001]
         );
+    }
+
+    /// svcSignalToAddress checks the value and the type, increments the
+    /// word, and wakes the thread that waits for the address.
+    #[test]
+    fn signal_to_address_wakes_the_waiting_thread() {
+        let run = run_nro(&nro(super::signal_to_address())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidState, InvalidEnumValue, ResultSuccess, the word 1 and the
+        // ResultSuccess of thread B.
+        assert_eq!(registers.x[22..27], [0xfa01, 0xf001, 0, 1, 0]);
     }
 
     /// svcSignalEvent signals the writable side of an event, and the

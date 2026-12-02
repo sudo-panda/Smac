@@ -165,6 +165,17 @@ pub const SVC_SIGNAL_PROCESS_WIDE_KEY: u16 = 0x1d;
 /// returns a Result code.
 pub const SVC_WAIT_FOR_ADDRESS: u16 = 0x34;
 
+/// svcSignalToAddress (`svc 0x35` in libnx svc.s): X0 is the address, W1
+/// the SignalType, W2 the value and W3 the number of threads to wake, all
+/// of them if it is not positive. W0 returns a Result code.
+pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
+
+/// The SignalTypes Signal and SignalAndIncrementIfEqual of
+/// svcSignalToAddress (Switchbrew SVC; the types are 0 Signal, 1
+/// SignalAndIncrementIfEqual and 2 SignalAndModifyByWaitingCountIfEqual).
+const SIGNAL: u32 = 0;
+const SIGNAL_AND_INCREMENT_IF_EQUAL: u32 = 1;
+
 /// The ArbitrationType WaitIfEqual of svcWaitForAddress (Switchbrew SVC;
 /// the types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan and 2
 /// WaitIfEqual).
@@ -660,6 +671,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_ARBITRATE_UNLOCK => "ArbitrateUnlock",
         SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => "WaitProcessWideKeyAtomic",
         SVC_WAIT_FOR_ADDRESS => "WaitForAddress",
+        SVC_SIGNAL_TO_ADDRESS => "SignalToAddress",
         SVC_SIGNAL_PROCESS_WIDE_KEY => "SignalProcessWideKey",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
@@ -1253,6 +1265,62 @@ impl<M: UserMemory> Kernel<M> {
         self.begin_wait(id, None, deadline);
         self.threads.get_mut(&id).unwrap().arbitration = Some(Arbitration::Address { address });
         Ok(Next::Switch)
+    }
+
+    /// svcSignalToAddress, with the checks of svcWaitForAddress, then
+    /// InvalidEnumValue for an unknown SignalType (Eden
+    /// svc_address_arbiter.cpp). It wakes up to `count` threads that wait
+    /// for the address, in the order of their priorities, then of their
+    /// waits; all of them if `count` is not positive (Eden
+    /// k_address_arbiter.cpp, Signal). SignalAndIncrementIfEqual first
+    /// changes the u32 at the address from the value to the value plus 1,
+    /// in one atomic step: InvalidCurrentMemory if it cannot, and
+    /// InvalidState if the u32 is not the value, with no thread woken.
+    /// SignalAndModifyByWaitingCountIfEqual gives an error that names it.
+    fn signal_to_address(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let kind = vcpu.reg(Reg::x(1))? as u32;
+        let value = vcpu.reg(Reg::x(2))? as u32;
+        let count = vcpu.reg(Reg::x(3))? as u32 as i32;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        match kind {
+            SIGNAL => {}
+            SIGNAL_AND_INCREMENT_IF_EQUAL => {
+                let increment = &mut |old: u32| {
+                    if old == value {
+                        value.wrapping_add(1)
+                    } else {
+                        old
+                    }
+                };
+                match self.memory.update_u32(address, increment) {
+                    Ok(old) if old == value => {}
+                    Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
+                    Err(Error::InvalidUserWrite { .. }) => {
+                        return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            2 => {
+                return Err(Error::Unimplemented(
+                    "svcSignalToAddress of the SignalType 2".to_string(),
+                ));
+            }
+            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        }
+        let mut waiters = self.arbitration_waiters(|arbitration| {
+            matches!(arbitration, Arbitration::Address { address: waits } if waits == address)
+        });
+        if count > 0 {
+            waiters.truncate(count as usize);
+        }
+        for id in waiters {
+            self.end_arbitration(id, RESULT_SUCCESS);
+        }
+        continue_with(vcpu, RESULT_SUCCESS)
     }
 
     /// svcSignalProcessWideKey: wakes up to `count` threads that wait for
@@ -2297,6 +2365,7 @@ impl<M: UserMemory> Kernel<M> {
                 return self.wait_process_wide_key_atomic(vcpu, core);
             }
             SVC_WAIT_FOR_ADDRESS => return self.wait_for_address(vcpu, core),
+            SVC_SIGNAL_TO_ADDRESS => return self.signal_to_address(vcpu),
             SVC_SIGNAL_PROCESS_WIDE_KEY => self.signal_process_wide_key(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
