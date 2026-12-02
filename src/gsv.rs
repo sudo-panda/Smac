@@ -626,15 +626,34 @@ impl Vi2Session {
     fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         handshake(context, request, "Vi2Session")
     }
+
+    /// Commands 1 and 3 (GetDisplayCount in Lichii, a guess): a u32 of 1,
+    /// as Lichii gives (nx2_gsv.h, ReturnOne).
+    fn return_one(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("Vi2Session {}", request.command);
+        undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
+    }
 }
 
 impl Service for Vi2Session {
     const NAME: &'static str = "Vi2Session";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 0,
-        name: "Handshake (Lichii's name)",
-        handler: Vi2Session::handshake,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: Vi2Session::handshake,
+        },
+        Command {
+            id: 1,
+            name: "Unknown1",
+            handler: Vi2Session::return_one,
+        },
+        Command {
+            id: 3,
+            name: "GetDisplayCount (Lichii's guess)",
+            handler: Vi2Session::return_one,
+        },
+    ];
     const TIPC: bool = true;
 }
 
@@ -845,6 +864,10 @@ mod tests {
             vi2.invoke(&mut context, &token).unwrap().data,
             0x99_u64.to_le_bytes()
         );
+        for command in [1, 3] {
+            let reply = vi2.invoke(&mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.data, 1_u32.to_le_bytes());
+        }
         let error = Session::invoke(&mut supervisor, &mut context, &tipc(305)).unwrap_err();
         assert_eq!(
             error.to_string(),
