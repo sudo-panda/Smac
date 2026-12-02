@@ -18,11 +18,38 @@ use crate::ipc::{Reply, Request};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
 use crate::service::{Command, Context, Registry, Service};
 
+/// AppletMessage FocusStateChanged (Switchbrew Applet_Manager_services
+/// page, AppletMessage; libnx AppletMessage_FocusStateChanged).
+const MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
+
+/// FocusState InFocus (libnx AppletFocusState_InFocus).
+const FOCUS_STATE_IN_FOCUS: u8 = 1;
+
+/// The Result code of ReceiveMessage when no message waits (Switchbrew
+/// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
+const RESULT_NO_MESSAGES: u32 = 0x680;
+
 /// The state of the applet of the application, which all its interfaces
 /// share, as the Applet of Eden (src/core/hle/service/am/applet.h).
-#[derive(Clone, Default)]
+///
+/// The application is the only applet, and it stays in the foreground, so
+/// it is always in focus. Its messages follow the LifecycleManager of Eden
+/// (lifecycle_manager.cpp) for an application in focus: the focus state
+/// changes once when it starts, so its first message is FocusStateChanged.
+#[derive(Clone)]
 pub struct Applet {
     state: Arc<Mutex<AppletState>>,
+}
+
+impl Default for Applet {
+    fn default() -> Applet {
+        Applet {
+            state: Arc::new(Mutex::new(AppletState {
+                focus_state_changed: true,
+                ..AppletState::default()
+            })),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,6 +57,32 @@ struct AppletState {
     /// The events of the applet, which their first use creates.
     suspended_tick_changed: Option<EventId>,
     gpu_error_detected: Option<EventId>,
+    /// The event that is signaled while a message waits.
+    message: Option<EventId>,
+    /// True until ReceiveMessage gives FocusStateChanged.
+    focus_state_changed: bool,
+}
+
+impl AppletState {
+    /// The next message, which leaves the queue.
+    fn pop_message(&mut self) -> Option<u32> {
+        std::mem::take(&mut self.focus_state_changed).then_some(MESSAGE_FOCUS_STATE_CHANGED)
+    }
+
+    fn has_message(&self) -> bool {
+        self.focus_state_changed
+    }
+
+    /// Signals the message event if a message waits, and clears it if
+    /// not, as SignalSystemEventIfNeeded of Eden.
+    fn update_message_event(&self, context: &mut dyn Context) {
+        if let Some(event) = self.message {
+            match self.has_message() {
+                true => context.signal_event(event),
+                false => context.clear_event(event),
+            }
+        }
+    }
 }
 
 /// A reply with a copy handle to the event in `slot`, which this call
@@ -174,16 +227,52 @@ impl Service for ApplicationProxy {
 
 /// ICommonStateGetter.
 pub struct CommonStateGetter {
-    _applet: Applet,
+    applet: Applet,
 }
 
 impl Interface for CommonStateGetter {
     fn new(applet: Applet) -> Self {
-        CommonStateGetter { _applet: applet }
+        CommonStateGetter { applet }
     }
 }
 
 impl CommonStateGetter {
+    /// GetEventHandle (0): a copy handle to the event that is signaled
+    /// while a message waits.
+    fn get_event_handle(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut state = self.applet.lock();
+        let reply = event_reply(context, &mut state.message)?;
+        state.update_message_event(context);
+        Ok(reply)
+    }
+
+    /// ReceiveMessage (1): the next AppletMessage (u32), or the Result code
+    /// RESULT_NO_MESSAGES.
+    fn receive_message(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut state = self.applet.lock();
+        let message = state.pop_message();
+        state.update_message_event(context);
+        Ok(match message {
+            Some(message) => Reply {
+                data: message.to_le_bytes().to_vec(),
+                ..Reply::default()
+            },
+            None => Reply::with_result(RESULT_NO_MESSAGES),
+        })
+    }
+
+    /// GetCurrentFocusState (9): the FocusState (u8), always InFocus.
+    fn get_current_focus_state(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: vec![FOCUS_STATE_IN_FOCUS],
+            ..Reply::default()
+        })
+    }
+
     /// SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled (900,
     /// [11.0.0+]): no input or output. Eden keeps the setting for the next
     /// program that the application starts (common_state_getter.cpp).
@@ -199,12 +288,29 @@ impl CommonStateGetter {
 
 impl Service for CommonStateGetter {
     const NAME: &'static str = "ICommonStateGetter";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 900,
-        name: "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
-        handler:
-            CommonStateGetter::set_request_exit_to_library_applet_at_execute_next_program_enabled,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "GetEventHandle",
+            handler: CommonStateGetter::get_event_handle,
+        },
+        Command {
+            id: 1,
+            name: "ReceiveMessage",
+            handler: CommonStateGetter::receive_message,
+        },
+        Command {
+            id: 9,
+            name: "GetCurrentFocusState",
+            handler: CommonStateGetter::get_current_focus_state,
+        },
+        Command {
+            id: 900,
+            name: "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
+            handler:
+                CommonStateGetter::set_request_exit_to_library_applet_at_execute_next_program_enabled,
+        },
+    ];
 }
 
 /// IWindowController.
@@ -383,6 +489,39 @@ mod tests {
             assert_eq!(context.objects.len(), 1);
             assert_eq!(context.objects[0].service_name(), "IApplicationProxy");
         }
+    }
+
+    /// The first message is FocusStateChanged. The event is signaled
+    /// while it waits, and clear after it.
+    #[test]
+    fn the_first_message_is_the_change_of_the_focus_state() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let reply = Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        assert_eq!(context.events, [true]);
+        let mut other = CommonStateGetter::new(applet);
+        let reply = Session::invoke(&mut other, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 15_u32.to_le_bytes());
+        assert_eq!(context.events, [false]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(0x680));
+        let reply = Session::invoke(&mut getter, &mut context, &request(9)).unwrap();
+        assert_eq!(reply.data, [1]);
+    }
+
+    /// A message that waits before the event exists signals the event when
+    /// it is created; no message leaves it clear.
+    #[test]
+    fn a_new_message_event_shows_the_queue() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet);
+        Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        assert_eq!(context.events, [false]);
     }
 
     #[test]
