@@ -831,7 +831,8 @@ guest_program!(
 
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
-// and with the main thread, which runs.
+// and with the main thread, which runs; then svcCreateThread with the
+// kernel priority 3.
 guest_program!(
     thread_errors,
     "    movz x19, #0x20, lsl #32",
@@ -862,6 +863,13 @@ guest_program!(
     "    mov  w0, #1              // the main thread",
     "    svc  #0x09",
     "    mov  x26, x0",
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, x19",
+    "    mov  w4, #3",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x27, x0",
     "    svc  #0x07",
     "1:  svc  #0x0a",
 );
@@ -1970,12 +1978,16 @@ mod needs_vm {
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
     /// 0xe001, InvalidCpuCore 0xe201, InvalidHandle 0xe401 and
-    /// InvalidState 0xfa01. Processor ID -2 is the default core.
+    /// InvalidState 0xfa01. Processor ID -2 is the default core. An NRO
+    /// does not have the kernel priorities.
     #[test]
     fn thread_svcs_check_their_arguments() {
         let run = run_nro(&nro(super::thread_errors())).unwrap();
         let x = run.result.unwrap().x;
-        assert_eq!(x[20..27], [0xe001, 0xe201, 0xe201, 0, 2, 0xe401, 0xfa01]);
+        assert_eq!(
+            x[20..28],
+            [0xe001, 0xe201, 0xe201, 0, 2, 0xe401, 0xfa01, 0xe001]
+        );
     }
 
     /// svcCloseHandle frees an exited thread and its thread-local region,

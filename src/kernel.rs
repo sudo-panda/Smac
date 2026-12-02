@@ -1139,10 +1139,10 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Next::Switch)
     }
 
-    /// Creates a thread that is not started. The process allows every core
-    /// and priority: an NRO has no NPDM that limits them. The checks and
-    /// their order are those of Ryujinx (Syscall.cs, CreateThread): the
-    /// core, then the priority.
+    /// Creates a thread that is not started. The checks and their order are
+    /// those of Eden (svc_thread.cpp, CreateThread): a core of the core
+    /// mask of the process (InvalidCoreId), then a priority of its priority
+    /// mask (InvalidPriority).
     fn create_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let entry = vcpu.reg(Reg::x(1))?;
         let argument = vcpu.reg(Reg::x(2))?;
@@ -1152,10 +1152,11 @@ impl<M: UserMemory> Kernel<M> {
             DEFAULT_PROCESSOR => self.settings.main_thread_core,
             core => core as u32 as usize,
         };
-        if core >= CORE_COUNT {
+        if core >= CORE_COUNT || self.settings.core_mask & 1 << core == 0 {
             return reply(vcpu, RESULT_INVALID_CPU_CORE);
         }
-        if priority > u32::from(LOWEST_PRIORITY) {
+        if priority > u32::from(LOWEST_PRIORITY) || self.settings.priority_mask & 1 << priority == 0
+        {
             return reply(vcpu, RESULT_INVALID_PRIORITY);
         }
         let tls = self.free_tls()?;

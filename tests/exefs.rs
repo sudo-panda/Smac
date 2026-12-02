@@ -60,7 +60,7 @@ guest_program!(
     "    svc  #0x07",
 );
 
-// A thread created with processor ID -2 and priority 0x3f sets a flag in
+// A thread created with processor ID -2 and priority 0x3b sets a flag in
 // the data page of the module, with the BSS as its stack. It cannot run on
 // the core of the main thread while the main thread spins there, and it
 // runs while the main thread waits for it.
@@ -73,7 +73,7 @@ guest_program!(
     "    mov  x2, x19",
     "    add  x3, x19, #0x2, lsl #12",
     "    add  x3, x3, #0x800     // the end of the BSS",
-    "    mov  w4, #0x3f",
+    "    mov  w4, #0x3b",
     "    mov  w5, #-2",
     "    svc  #0x08",
     "    mov  x22, x1",
@@ -268,6 +268,34 @@ guest_program!(
     "    ldr  x28, [sp, #8]       // the size of the range",
     "    ldr  w18, [sp, #16]      // the memory type",
     "    svc  #0x07",
+);
+
+// svcCreateThread (0x8) on core 1 with priority 0x1b and 0x3c, outside
+// the priorities 28 to 59 of the NPDM, then with 0x1c and 0x3b, the ends
+// of the range. The threads are not started.
+guest_program!(
+    create_threads_at_the_ends_of_the_priorities,
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, sp",
+    "    mov  w5, #1",
+    "    mov  w4, #0x1b",
+    "    svc  #0x08",
+    "    mov  x19, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x3c",
+    "    svc  #0x08",
+    "    mov  x20, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x1c",
+    "    svc  #0x08",
+    "    mov  x21, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x3b",
+    "    svc  #0x08",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+    "1:  brk  #0",
 );
 
 // Asks for a heap of 8 GiB - 2 MiB.
@@ -491,6 +519,23 @@ mod needs_vm {
         assert_eq!(x[24..28], [0xcc01, 0xca01, 0xdc01, 0xdc01]);
         assert_eq!(x[28], 0x3000);
         assert_eq!(x[18] as u32, MemoryState::NORMAL.memory_type());
+    }
+
+    /// A new thread must have a priority of the priority mask of the NPDM:
+    /// InvalidPriority (0xe001) outside it.
+    #[test]
+    fn create_thread_takes_the_priorities_of_the_npdm() {
+        let npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let run = run_exefs(
+            &[nso(create_threads_at_the_ends_of_the_priorities())],
+            &npdm,
+        )
+        .unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0xe001, 0xe001, 0, 0]);
     }
 
     /// A heap must leave room for the code and the main thread stack in
