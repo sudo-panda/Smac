@@ -580,6 +580,19 @@ impl GpuSession {
         undocumented(context, "GpuSession 21", Vec::new())
     }
 
+    /// Command 33: takes a u32 and gives a u32. Lichii gives 1 and calls it
+    /// a count (nx2_gsv.h, GetCount33); its GraphicsSupervisor 434 takes
+    /// the output as the ID of a GPU address space.
+    fn command_33(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 33 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        undocumented(context, "GpuSession 33", 1_u32.to_le_bytes().to_vec())
+    }
+
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
     /// flags and a u64 debug label, and gives a u32 ID of a new graphics
     /// device, which later calls name (nx2_gsv.h). Lichii gives the first
@@ -690,6 +703,11 @@ impl Service for GpuSession {
             id: 22,
             name: "OpenSubSession (Lichii's guess)",
             handler: GpuSession::open_sub_session,
+        },
+        Command {
+            id: 33,
+            name: "Unknown33",
+            handler: GpuSession::command_33,
         },
         Command {
             id: 41,
@@ -1351,6 +1369,19 @@ mod tests {
         assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
         sub.invoke(&mut context, &with_id(21, 3)).unwrap();
         assert_eq!(context.events, [true]);
+    }
+
+    #[test]
+    fn gpu_command_33_gives_1() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 5_u32.to_le_bytes().to_vec(),
+            ..tipc(33)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data, 1_u32.to_le_bytes());
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(33)).is_err());
     }
 
     /// Graphics devices get the IDs 1 to 63, then OutOfResource.
