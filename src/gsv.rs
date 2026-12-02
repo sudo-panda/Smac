@@ -153,16 +153,12 @@ impl GraphicsSupervisor {
     /// TIPC session of the sync points of the GPU (nx2_gsv.h and
     /// NX2_NOTES.md, row 19).
     fn command_202(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        context.warn(
-            "GraphicsSupervisor 202 has no public documentation of its arguments and output; \
-             Smac gives a sync point session, as Lichii does"
-                .to_string(),
-        );
-        let handle = context.open_session(Box::new(SyncptSession))?;
-        Ok(Reply {
-            copy_handles: vec![handle],
-            ..Reply::default()
-        })
+        give_session(
+            context,
+            "GraphicsSupervisor 202",
+            "a sync point session",
+            Box::new(SyncptSession),
+        )
     }
 
     /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
@@ -179,16 +175,12 @@ impl GraphicsSupervisor {
                 request.data.len()
             )));
         }
-        context.warn(
-            "GraphicsSupervisor 497 has no public documentation of its arguments and output; \
-             Smac gives a GPU session, as Lichii does"
-                .to_string(),
-        );
-        let handle = context.open_session(Box::new(GpuSession::default()))?;
-        Ok(Reply {
-            copy_handles: vec![handle],
-            ..Reply::default()
-        })
+        give_session(
+            context,
+            "GraphicsSupervisor 497",
+            "a GPU session",
+            Box::new(GpuSession::default()),
+        )
     }
 
     /// Command 1402 (OpenNvsrvSession in Lichii): a copy handle to a new
@@ -198,16 +190,12 @@ impl GraphicsSupervisor {
     /// NX2_NOTES.md, row 23). Smac gives an nvdrv session that shares the
     /// nvmap objects of nvdrv; its Open needs no Initialize.
     fn command_1402(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        context.warn(
-            "GraphicsSupervisor 1402 has no public documentation of its arguments and output; \
-             Smac gives an nvdrv session, as Lichii does"
-                .to_string(),
-        );
-        let handle = context.open_session(Box::new(nvdrv::session(&self.graphics.nvmap)))?;
-        Ok(Reply {
-            copy_handles: vec![handle],
-            ..Reply::default()
-        })
+        give_session(
+            context,
+            "GraphicsSupervisor 1402",
+            "an nvdrv session",
+            Box::new(nvdrv::session(&self.graphics.nvmap)),
+        )
     }
 
     /// Commands 4 and 101: Lichii gives success and no output (nx2_gsv.h,
@@ -373,6 +361,26 @@ impl Service for GraphicsSupervisor {
     const TIPC: bool = true;
 }
 
+/// A reply with a copy handle to a new session to `object`, for `call`,
+/// which has no public documentation, with a warning that Smac gives
+/// `what`, as Lichii does.
+fn give_session(
+    context: &mut dyn Context,
+    call: &str,
+    what: &str,
+    object: Box<dyn crate::service::Session>,
+) -> Result<Reply, Error> {
+    context.warn(format!(
+        "{call} has no public documentation of its arguments and output; \
+         Smac gives {what}, as Lichii does"
+    ));
+    let handle = context.open_session(object)?;
+    Ok(Reply {
+        copy_handles: vec![handle],
+        ..Reply::default()
+    })
+}
+
 /// The handshake of the TIPC sessions of the Switch 2 graphics (command 0):
 /// a u64 token, which the reply gives back. Lichii says that newer SDKs
 /// send it first and stop unless the reply has the token (nx2_gsv.h,
@@ -506,16 +514,12 @@ impl GpuSession {
     /// second session of the same GPU object, which takes the same
     /// commands (nx2_gsv.h).
     fn open_sub_session(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        context.warn(
-            "GpuSession 22 has no public documentation of its arguments and output; \
-             Smac gives a second session to the same GPU object, as Lichii does"
-                .to_string(),
-        );
-        let handle = context.open_session(Box::new(self.clone()))?;
-        Ok(Reply {
-            copy_handles: vec![handle],
-            ..Reply::default()
-        })
+        give_session(
+            context,
+            "GpuSession 22",
+            "a second session to the same GPU object",
+            Box::new(self.clone()),
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, GpuState> {
