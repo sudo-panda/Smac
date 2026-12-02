@@ -104,6 +104,109 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
     }
 }
 
+/// NVGPU_GPU_IOCTL_GET_CHARACTERISTICS of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services), with the argument of Switch 2 programs: 0xE8 bytes, read
+/// and write.
+const GET_CHARACTERISTICS_3: u32 = 0xc0e8_4705;
+
+/// The size of the GPU characteristics that Switch 2 programs ask for
+/// (Lichii nvhost_ctrl_gpu.cpp, Nx2CharacteristicsSize; Switch 1 programs
+/// ask for 0xA0 bytes).
+const SWITCH_2_CHARACTERISTICS_SIZE: usize = 0xd0;
+
+/// The size of the GPU characteristics in the layout of the Switch 1.
+const CHARACTERISTICS_SIZE: usize = 0xa0;
+
+/// The GPU characteristics of the Switch 2, in the layout of the Switch 1
+/// with zeros after it, from Lichii (nvhost_ctrl_gpu.cpp,
+/// GetCharacteristics3, ApplyNx2Characteristics and
+/// ApplyNx2CharacteristicsTail), which calls its values best guesses. The
+/// layout of the first 0xA0 bytes is that of Switchbrew NV_services and
+/// Eden (nvhost_ctrl_gpu.h, IoctlGpuCharacteristics).
+fn switch_2_characteristics() -> [u8; SWITCH_2_CHARACTERISTICS_SIZE] {
+    let mut block = [0; SWITCH_2_CHARACTERISTICS_SIZE];
+    let mut put = |offset: usize, bytes: &[u8]| {
+        block[offset..offset + bytes.len()].copy_from_slice(bytes);
+    };
+    let u32s = [
+        (0x00, 0x170),   // arch: Ampere
+        (0x04, 0xe),     // impl: chip 0x17E
+        (0x08, 0xa1),    // rev
+        (0x0c, 1),       // num_gpc
+        (0x20, 6),       // num_tpc_per_gpc
+        (0x24, 0x20),    // bus_type
+        (0x28, 0x20000), // big_page_size
+        (0x2c, 0x20000), // compression_page_size
+        (0x30, 0x1b),    // pde_coverage_bit_count
+        (0x34, 0x30000), // available_big_page_sizes
+        (0x38, 1),       // gpc_mask
+        (0x3c, 0x808),   // sm_arch_sm_version
+        (0x40, 0x808),   // sm_arch_spa_version
+        (0x44, 0x80),    // sm_arch_warp_count
+        (0x48, 0x28),    // gpu_va_bit_count
+        (0x58, 0x902d),  // twod_class
+        (0x5c, 0xc797),  // threed_class: AMPERE_B
+        (0x60, 0xc7c0),  // compute_class: AMPERE_COMPUTE_B
+        (0x64, 0xc56f),  // gpfifo_class: AMPERE_CHANNEL_GPFIFO_A
+        (0x68, 0xa140),  // inline_to_memory_class
+        (0x6c, 0xc7b5),  // dma_copy_class: AMPERE_DMA_COPY_B
+        (0x84, 1),       // max_gpc_count
+        (0x88, 0x21d70), // rop_l2_en_mask_0
+        // The maximum subcontexts of a TSG, after the layout of the Switch 1.
+        (0xb4, 64),
+    ];
+    for (offset, value) in u32s {
+        put(offset, &u32::to_le_bytes(value));
+    }
+    put(0x10, &0x40000_u64.to_le_bytes()); // l2_cache_size
+    // flags: those of the Switch 1 (0x55), TSG (bit 8), TSG subcontexts
+    // (22), sync point addresses (26), mapping modify (34), remap (35) and
+    // the engines (40 to 44).
+    let flags: u64 = 0x55 | 1 << 8 | 1 << 22 | 1 << 26 | 1 << 34 | 1 << 35 | 0x1f << 40;
+    put(0x50, &flags.to_le_bytes());
+    // Nine s16 interface versions in the place of max_fbps_count to
+    // max_tex_per_tpc.
+    for offset in (0x70..=0x80).step_by(2) {
+        put(offset, &0x40_i16.to_le_bytes());
+    }
+    // chipname: the value of Lichii, the bytes "ga01f" (its comment says
+    // "ga10f").
+    put(0x90, &0x66_3130_6167_u64.to_le_bytes());
+    block
+}
+
+/// GetCharacteristics of /dev/nvhost-ctrl-gpu through Ioctl3. The argument
+/// is the u64 size and the u64 address of the block of the client, then
+/// the characteristics in the layout of the Switch 1; the second output
+/// gets the block. Smac gives the Switch 2 values of Lichii, with a
+/// warning, and the size 0xD0. It leaves the address of the client; Eden
+/// writes 0xdeadbeef in its place and says the field is not used.
+fn get_characteristics(
+    context: &mut dyn Context,
+    argument: &mut [u8],
+    inline: &mut [u8],
+) -> Result<u32, Error> {
+    let size = u64::from_le_bytes(argument[0..8].try_into().unwrap());
+    if size < SWITCH_2_CHARACTERISTICS_SIZE as u64 {
+        return Err(Error::Unsupported(format!(
+            "nvdrv GetCharacteristics of {size:#x} bytes, less than the {:#x} of Switch 2 \
+             programs",
+            SWITCH_2_CHARACTERISTICS_SIZE
+        )));
+    }
+    context.warn(
+        "nvdrv /dev/nvhost-ctrl-gpu GetCharacteristics: the Switch 2 GPU has no public \
+         documentation; Smac gives the values of Lichii"
+            .to_string(),
+    );
+    let block = switch_2_characteristics();
+    argument[0..8].copy_from_slice(&(SWITCH_2_CHARACTERISTICS_SIZE as u64).to_le_bytes());
+    argument[0x10..0x10 + CHARACTERISTICS_SIZE].copy_from_slice(&block[..CHARACTERISTICS_SIZE]);
+    let length = inline.len().min(block.len());
+    inline[..length].copy_from_slice(&block[..length]);
+    Ok(NV_SUCCESS)
+}
+
 /// A reply with `values` (u32 each) as its output.
 fn reply(values: &[u32]) -> Reply {
     Reply {
@@ -176,10 +279,30 @@ impl NvDrv {
     /// in an auto-select input buffer; gives an NvResult, and the argument
     /// in an auto-select output buffer.
     fn ioctl(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
-        let fd = input_u32("Ioctl", request, 0)?;
-        let number = input_u32("Ioctl", request, 4)?;
+        self.ioctl_with(context, request, /* inline_output= */ false)
+    }
+
+    /// Ioctl3 (12, [3.0.0+], Switchbrew NV_services): Ioctl with a second
+    /// auto-select output buffer, which the ioctl also fills (Eden
+    /// nvdrv_interface.cpp, Ioctl3).
+    fn ioctl3(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        self.ioctl_with(context, request, /* inline_output= */ true)
+    }
+
+    /// Ioctl, or Ioctl3 if `inline_output`.
+    fn ioctl_with(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+        inline_output: bool,
+    ) -> Result<Reply, Error> {
+        let command = if inline_output { "Ioctl3" } else { "Ioctl" };
+        let fd = input_u32(command, request, 0)?;
+        let number = input_u32(command, request, 4)?;
         let device = *self.devices.get(&fd).ok_or_else(|| {
-            Error::Unsupported(format!("nvdrv Ioctl on the file {fd}, which is not open"))
+            Error::Unsupported(format!(
+                "nvdrv {command} on the file {fd}, which is not open"
+            ))
         })?;
         let size = ioctl_size(number);
         let direction = ioctl_direction(number);
@@ -192,19 +315,40 @@ impl NvDrv {
                 })?;
             context.read(buffer.address, &mut argument)?;
         }
-        let result = match device {
-            Device::Nvmap => self.nvmap_ioctl(number, &mut argument)?,
-            Device::NvhostCtrl => {
-                return Err(Error::Unimplemented(format!(
-                    "nvdrv /dev/nvhost-ctrl ioctl {number:#x}"
-                )));
-            }
-            Device::NvhostCtrlGpu => {
-                return Err(Error::Unimplemented(format!(
-                    "nvdrv /dev/nvhost-ctrl-gpu ioctl {number:#x}"
-                )));
-            }
+        // The second output buffer of Ioctl3, and its bytes.
+        let inline = if inline_output {
+            let buffer =
+                auto_select(&request.receives, &request.receive_list, 1).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "nvdrv Ioctl3 {number:#x} without its second output"
+                    ))
+                })?;
+            Some((buffer, vec![0; buffer.size as usize]))
+        } else {
+            None
         };
+        let unimplemented = || {
+            let path = match device {
+                Device::Nvmap => "/dev/nvmap",
+                Device::NvhostCtrl => "/dev/nvhost-ctrl",
+                Device::NvhostCtrlGpu => "/dev/nvhost-ctrl-gpu",
+            };
+            Err(Error::Unimplemented(format!(
+                "nvdrv {path} ioctl {number:#x}{}",
+                if inline_output { " through Ioctl3" } else { "" }
+            )))
+        };
+        let mut inline = inline;
+        let result = match (device, inline.as_mut()) {
+            (Device::Nvmap, None) => self.nvmap_ioctl(number, &mut argument)?,
+            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_CHARACTERISTICS_3 => {
+                get_characteristics(context, &mut argument, bytes)?
+            }
+            _ => return unimplemented(),
+        };
+        if let Some((buffer, bytes)) = inline.filter(|_| direction & IOC_READ != 0) {
+            context.write(buffer.address, &bytes)?;
+        }
         if direction & IOC_READ != 0 {
             let buffer = auto_select(&request.receives, &request.receive_list, 0)
                 .filter(|buffer| buffer.size >= size as u64)
@@ -411,6 +555,11 @@ impl Service for NvDrv {
             handler: NvDrv::initialize,
         },
         Command {
+            id: 12,
+            name: "Ioctl3",
+            handler: NvDrv::ioctl3,
+        },
+        Command {
             id: 13,
             name: "SetGraphicsFirmwareMemoryMarginEnabled",
             handler: NvDrv::set_graphics_firmware_memory_margin_enabled,
@@ -473,6 +622,50 @@ mod tests {
             error.to_string(),
             "unimplemented nvdrv /dev/nvhost-ctrl-gpu ioctl 0x4701"
         );
+    }
+
+    /// GetCharacteristics through Ioctl3 writes the size, the layout of the
+    /// Switch 1 and the block of the Switch 2.
+    #[test]
+    fn get_characteristics_gives_the_switch_2_gpu() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        let mut input = vec![0xee; 0xe8];
+        input[0..8].copy_from_slice(&0xd0_u64.to_le_bytes());
+        input[8..16].copy_from_slice(&0x5000_u64.to_le_bytes());
+        context.regions.push((0x2000, input));
+        context.regions.push((0x3000, vec![0; 0xe8]));
+        context.regions.push((0x4000, vec![0xee; 0xd0]));
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(GET_CHARACTERISTICS_3.to_le_bytes());
+        let ioctl3 = Request {
+            message_type: 4,
+            command: 12,
+            data,
+            sends: vec![buffer(0x2000, 0xe8)],
+            receives: vec![buffer(0x3000, 0xe8), buffer(0x4000, 0xd0)],
+            ..Request::default()
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl3).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        let output = &context.regions[2].1;
+        assert_eq!(output[0..8], 0xd0_u64.to_le_bytes());
+        assert_eq!(output[8..16], 0x5000_u64.to_le_bytes());
+        // arch, impl, the 3D class and the chip name.
+        assert_eq!(output[0x10..0x18], [0x70, 1, 0, 0, 0xe, 0, 0, 0]);
+        assert_eq!(output[0x10 + 0x5c..0x10 + 0x60], 0xc797_u32.to_le_bytes());
+        assert_eq!(output[0x10 + 0x90..0x10 + 0x95], *b"ga01f");
+        // The bytes after the layout of the Switch 1 stay.
+        assert!(output[0xb0..].iter().all(|&byte| byte == 0xee));
+        let block = &context.regions[3].1;
+        assert_eq!(block[..0xa0], output[0x10..0xb0]);
+        assert_eq!(block[0x70..0x74], [0x40, 0, 0x40, 0]);
+        assert_eq!(block[0xb4..0xb8], 64_u32.to_le_bytes());
+        assert!(block[0xa0..0xb4].iter().all(|&byte| byte == 0));
+        assert_eq!(context.warnings.len(), 1);
     }
 
     #[test]
