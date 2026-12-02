@@ -121,6 +121,11 @@ pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Res
     })
 }
 
+/// The output of StubReplyZeroed of Lichii and Eglantine, which they give
+/// for some commands without public documentation: 32 zero words
+/// (src/core/hle/service/service.cpp, StubZeroedWords).
+pub const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
+
 /// What a service can ask the kernel to do.
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its

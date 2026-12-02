@@ -17,7 +17,7 @@ use crate::gsv::{Graphics, GraphicsSupervisor};
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
-use crate::service::{Command, Context, Registry, Service, undocumented};
+use crate::service::{Command, Context, Registry, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
 /// AppletMessage FocusStateChanged (Switchbrew Applet_Manager_services
 /// page, AppletMessage; libnx AppletMessage_FocusStateChanged).
@@ -128,11 +128,6 @@ fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Er
         ))
     })
 }
-
-/// The output of StubReplyZeroed of Lichii and Eglantine, which they give
-/// for some commands without public documentation: 32 zero words
-/// (src/core/hle/service/service.cpp, StubZeroedWords).
-const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
 
 /// A reply with a copy handle to the event in `slot`, which this call
 /// creates if the slot is empty.

@@ -12,7 +12,7 @@ use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::nvdrv::{self, Nvmap};
-use crate::service::{Command, Context, Service, undocumented};
+use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
 /// objects of nvdrv.
@@ -376,6 +376,12 @@ impl SyncptSession {
             SYNCPT_COUNT.to_le_bytes().to_vec(),
         )
     }
+
+    /// Command 21: Lichii gives its zeroed reply, for "firmware commands
+    /// without a known meaning" (nx2_gsv.h, INx2SyncptSession).
+    fn command_21(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "SyncptSession 21", vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
 }
 
 impl Service for SyncptSession {
@@ -390,6 +396,11 @@ impl Service for SyncptSession {
             id: 1,
             name: "GetCount (Lichii's guess)",
             handler: SyncptSession::get_count,
+        },
+        Command {
+            id: 21,
+            name: "Unknown21",
+            handler: SyncptSession::command_21,
         },
     ];
     const TIPC: bool = true;
@@ -467,6 +478,8 @@ mod tests {
         assert_eq!(reply.data, 0x1122_3344_5566_7788_u64.to_le_bytes());
         let reply = syncpt.invoke(&mut context, &tipc(1)).unwrap();
         assert_eq!(reply.data, 32_u32.to_le_bytes());
+        let reply = syncpt.invoke(&mut context, &tipc(21)).unwrap();
+        assert_eq!(reply.data, [0; 128]);
     }
 
     /// A context with the read-write memory of the sync points at
