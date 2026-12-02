@@ -99,8 +99,8 @@ impl AddressSpace {
 }
 
 /// The mappings of GPU virtual addresses to guest virtual addresses, which
-/// the GPU session makes and the GPU uses. A mapping at the first address
-/// of an earlier one replaces it.
+/// the GPU session makes and the GPU uses. A new mapping replaces the parts
+/// of older mappings that it covers, and keeps their other parts.
 #[derive(Clone, Debug, Default)]
 pub struct GpuMappings(Arc<Mutex<BTreeMap<u64, (u64, u64)>>>);
 
@@ -108,7 +108,24 @@ impl GpuMappings {
     /// Maps the `size` bytes at the GPU address `gpu` to the guest virtual
     /// address `guest`.
     pub fn map(&self, gpu: u64, size: u64, guest: u64) {
-        self.lock().insert(gpu, (size, guest));
+        let end = gpu.saturating_add(size);
+        let mut mappings = self.lock();
+        let covered: Vec<(u64, (u64, u64))> = mappings
+            .range(..end)
+            .filter(|&(&start, &(size, _))| start.saturating_add(size) > gpu)
+            .map(|(&start, &mapping)| (start, mapping))
+            .collect();
+        for (start, (old_size, old_guest)) in covered {
+            mappings.remove(&start);
+            if start < gpu {
+                mappings.insert(start, (gpu - start, old_guest));
+            }
+            let old_end = start.saturating_add(old_size);
+            if old_end > end {
+                mappings.insert(end, (old_end - end, old_guest + (end - start)));
+            }
+        }
+        mappings.insert(gpu, (size, guest));
     }
 
     /// The guest virtual address of the GPU address `gpu`, and the number
@@ -180,6 +197,36 @@ mod tests {
         assert_eq!(
             mappings.translate(0x8000_0010),
             Some((0x30_0000_0010, 0xff0))
+        );
+        assert_eq!(
+            mappings.translate(0x8000_1000),
+            Some((0x20_0000_2000, 0x1000))
+        );
+    }
+
+    /// A mapping inside an older one splits it: the older parts before and
+    /// after it stay.
+    #[test]
+    fn a_mapping_inside_another_keeps_its_other_parts() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x2000_0000, 0x1000_0000, 0x2000_0000);
+        mappings.map(0x2800_0000, 0x1000, 0x40_0000_0000);
+        assert_eq!(mappings.translate(0x27ff_f000), Some((0x27ff_f000, 0x1000)));
+        assert_eq!(
+            mappings.translate(0x2800_0008),
+            Some((0x40_0000_0008, 0xff8))
+        );
+        assert_eq!(
+            mappings.translate(0x2800_1000),
+            Some((0x2800_1000, 0x7ff_f000))
+        );
+        // A mapping over the end of one and the start of the next.
+        mappings.map(0x27ff_f800, 0x1000, 0x50_0000_0000);
+        assert_eq!(mappings.translate(0x27ff_f7fc), Some((0x27ff_f7fc, 4)));
+        assert_eq!(mappings.translate(0x2800_07fc), Some((0x50_0000_0ffc, 4)));
+        assert_eq!(
+            mappings.translate(0x2800_0800),
+            Some((0x40_0000_0800, 0x800))
         );
     }
 
