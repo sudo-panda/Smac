@@ -8,12 +8,13 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
-use crate::kernel::{Task, TaskContext};
+use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
 use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
@@ -524,7 +525,13 @@ pub struct GpuSession {
 struct GpuState {
     /// The event of each ID, which the first use creates.
     events: [Option<EventId>; GPU_IDS as usize],
+    /// The IDs of the graphics devices of command 41.
+    devices: BTreeSet<u32>,
 }
+
+/// The graphics device IDs of command 41: 1 to 63, as Lichii gives (its
+/// table of 64 IDs, without 0, which is not a valid ID).
+const GRAPHICS_DEVICE_IDS: std::ops::RangeInclusive<u32> = 1..=63;
 
 /// The number of IDs of the GPU session, each with an event: Lichii's
 /// `NumIds` (nx2_gsv.h, INx2GpuSession).
@@ -571,6 +578,44 @@ impl GpuSession {
         let event = self.event_of(context, request, 21)?;
         context.signal_event(event);
         undocumented(context, "GpuSession 21", Vec::new())
+    }
+
+    /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
+    /// flags and a u64 debug label, and gives a u32 ID of a new graphics
+    /// device, which later calls name (nx2_gsv.h). Lichii gives the first
+    /// free ID from 1 to 63, or the kernel Result OutOfResource if none is
+    /// free, and says that it has seen only flags 0. Smac does the same,
+    /// with a warning, and gives an error for other flags.
+    fn create_graphics_device(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(_name), Some(flags), Some(_label)) = (
+            request.bytes::<8>(0),
+            request.bytes::<8>(8).map(u64::from_le_bytes),
+            request.bytes::<8>(16),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 41 with {} bytes of input, not 24",
+                request.data.len()
+            )));
+        };
+        if flags != 0 {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 41 with flags {flags:#x}; Lichii has seen only 0"
+            )));
+        }
+        let mut state = self.lock();
+        let Some(id) = GRAPHICS_DEVICE_IDS
+            .clone()
+            .find(|id| !state.devices.contains(id))
+        else {
+            return Ok(Reply::with_result(RESULT_OUT_OF_RESOURCE));
+        };
+        state.devices.insert(id);
+        drop(state);
+        undocumented(context, "GpuSession 41", id.to_le_bytes().to_vec())
     }
 
     /// Command 22 (OpenSubSession in Lichii, a guess): a copy handle to a
@@ -645,6 +690,11 @@ impl Service for GpuSession {
             id: 22,
             name: "OpenSubSession (Lichii's guess)",
             handler: GpuSession::open_sub_session,
+        },
+        Command {
+            id: 41,
+            name: "CreateGraphicsDevice (Lichii's name)",
+            handler: GpuSession::create_graphics_device,
         },
     ];
     const TIPC: bool = true;
@@ -1301,6 +1351,31 @@ mod tests {
         assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
         sub.invoke(&mut context, &with_id(21, 3)).unwrap();
         assert_eq!(context.events, [true]);
+    }
+
+    /// Graphics devices get the IDs 1 to 63, then OutOfResource.
+    #[test]
+    fn graphics_devices_get_ids_1_to_63() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |flags: u64| Request {
+            data: [7, flags, 9]
+                .iter()
+                .flat_map(|word: &u64| word.to_le_bytes())
+                .collect(),
+            ..tipc(41)
+        };
+        for id in 1..=63_u32 {
+            let reply = Session::invoke(&mut gpu, &mut context, &create(0)).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        let reply = Session::invoke(&mut gpu, &mut context, &create(0)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_OUT_OF_RESOURCE));
+        let error = Session::invoke(&mut gpu, &mut context, &create(1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 41 with flags 0x1; Lichii has seen only 0"
+        );
     }
 
     /// Start signals the event of its ID.

@@ -264,8 +264,10 @@ pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
 
 /// Kernel Result codes (module 1) from Ryujinx
-/// src/Ryujinx.Horizon.Common/KernelResult.cs: HandleTableFull (105),
-/// InvalidHandle (114), MaximumExceeded (119) and PortRemoteClosed (123).
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: OutOfResource (103),
+/// HandleTableFull (105), InvalidHandle (114), MaximumExceeded (119) and
+/// PortRemoteClosed (123).
+pub const RESULT_OUT_OF_RESOURCE: u32 = 103 << 9 | 1;
 pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
 pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
 pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
