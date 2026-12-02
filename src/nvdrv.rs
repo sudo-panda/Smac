@@ -978,9 +978,13 @@ impl NvDrv {
     /// QueryEvent (4, Switchbrew NV_services): takes a file and a u32 event
     /// ID, and gives a copy handle to the event and an NvResult.
     /// /dev/nvhost-ctrl-gpu has events 1 and 2, as in Eden
-    /// (nvhost_ctrl_gpu.cpp, QueryEvent: 1 is its error notifier); Smac
-    /// signals neither. Other devices and IDs give an error that names
-    /// them.
+    /// (nvhost_ctrl_gpu.cpp, QueryEvent: 1 is its error notifier).
+    /// /dev/nvhost-gpu has events 1 to 3, as in Eden (nvhost_gpu.cpp,
+    /// QueryEvent: two reports of SM exceptions and the error notifier),
+    /// and event 7: Lichii says Switch 2 programs wait for it with their
+    /// sync point events and that it does not signal it (nvhost_gpu.cpp),
+    /// so it gives a warning. Smac signals none of them. Other devices and
+    /// IDs give an error that names them.
     fn query_event(
         &mut self,
         context: &mut dyn Context,
@@ -993,11 +997,21 @@ impl NvDrv {
                 "nvdrv QueryEvent on the file {fd}, which is not open"
             ))
         })?;
-        if !matches!((device, id), (Device::NvhostCtrlGpu, 1 | 2)) {
+        if !matches!(
+            (device, id),
+            (Device::NvhostCtrlGpu, 1 | 2) | (Device::NvhostGpu, 1..=3 | 7)
+        ) {
             return Err(Error::Unimplemented(format!(
                 "nvdrv QueryEvent {id} of {}",
                 device.path()
             )));
+        }
+        if (*device, id) == (Device::NvhostGpu, 7) {
+            context.warn(
+                "nvdrv QueryEvent 7 of /dev/nvhost-gpu has no public documentation; Smac gives \
+                 an event that it does not signal, as Lichii does"
+                    .to_string(),
+            );
         }
         let event = *self
             .events
@@ -1244,7 +1258,7 @@ mod tests {
     fn the_gpu_control_device_has_two_events() {
         let mut context = crate::service::testing::TestContext::default();
         let mut nvdrv = nvdrv();
-        for path in ["/dev/nvhost-ctrl-gpu", "/dev/nvmap"] {
+        for path in ["/dev/nvhost-ctrl-gpu", "/dev/nvmap", "/dev/nvhost-gpu"] {
             context.regions.clear();
             let open = open_request(&mut context, path);
             crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
@@ -1267,6 +1281,15 @@ mod tests {
             );
             assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         }
+        for (id, event) in [(3, 2), (7, 3)] {
+            let reply =
+                crate::service::Session::invoke(&mut nvdrv, &mut context, &query(2, id)).unwrap();
+            assert_eq!(
+                reply.copy_handles,
+                [crate::service::testing::event_handle(EventId(event))]
+            );
+        }
+        assert_eq!(context.warnings.len(), 1);
         for (fd, id, error) in [
             (
                 0,
@@ -1274,10 +1297,11 @@ mod tests {
                 "unimplemented nvdrv QueryEvent 3 of /dev/nvhost-ctrl-gpu",
             ),
             (1, 1, "unimplemented nvdrv QueryEvent 1 of /dev/nvmap"),
+            (2, 4, "unimplemented nvdrv QueryEvent 4 of /dev/nvhost-gpu"),
             (
-                2,
+                3,
                 1,
-                "unsupported: nvdrv QueryEvent on the file 2, which is not open",
+                "unsupported: nvdrv QueryEvent on the file 3, which is not open",
             ),
         ] {
             let result = crate::service::Session::invoke(&mut nvdrv, &mut context, &query(fd, id));
