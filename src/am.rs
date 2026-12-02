@@ -494,7 +494,7 @@ impl SelfController {
         context: &mut dyn Context,
         _: &Request,
     ) -> Result<Reply, Error> {
-        let handle = context.open_session(Box::new(GraphicsSupervisor))?;
+        let handle = context.open_session(Box::new(GraphicsSupervisor::default()))?;
         Ok(Reply {
             copy_handles: vec![handle],
             ..Reply::default()

@@ -14,24 +14,54 @@ use crate::service::{Command, Context, Service, undocumented};
 
 /// The GraphicsSupervisor session of the application.
 #[derive(Default)]
-pub struct GraphicsSupervisor;
+pub struct GraphicsSupervisor {
+    /// True after command 11.
+    client_handle_registered: bool,
+}
 
 impl GraphicsSupervisor {
-    /// Command 4: Lichii gives success and no output, and calls it Boot as
-    /// a guess (nx2_gsv.h, INx2GraphicsSystemSession). The program calls it
-    /// first, after svcGetInfo RemoteMemoryUsage and RemoteMemoryUsagePeak.
-    fn command_4(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        undocumented(context, "GraphicsSupervisor 4", Vec::new())
+    /// Commands 4 and 101: Lichii gives success and no output (nx2_gsv.h,
+    /// INx2GraphicsSystemSession::Stub), and calls 4 Boot as a guess. The
+    /// program calls 4 first, after svcGetInfo RemoteMemoryUsage and
+    /// RemoteMemoryUsagePeak.
+    fn no_output(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("GraphicsSupervisor {}", request.command);
+        undocumented(context, &call, Vec::new())
+    }
+
+    /// Command 11 (RegisterClientHandle in Lichii): a handle of the client
+    /// in the request. Lichii gives success and no output once (nx2_gsv.h).
+    /// It gives its generic ResultUnknown for a second call, which is no
+    /// Horizon Result code, so a second call is an error that says so.
+    fn command_11(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        if std::mem::replace(&mut self.client_handle_registered, true) {
+            return Err(Error::Unsupported(
+                "GraphicsSupervisor 11 (RegisterClientHandle) a second time".to_string(),
+            ));
+        }
+        undocumented(context, "GraphicsSupervisor 11", Vec::new())
     }
 }
 
 impl Service for GraphicsSupervisor {
     const NAME: &'static str = "GraphicsSupervisor";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 4,
-        name: "Boot (Lichii's guess)",
-        handler: GraphicsSupervisor::command_4,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 4,
+            name: "Boot (Lichii's guess)",
+            handler: GraphicsSupervisor::no_output,
+        },
+        Command {
+            id: 11,
+            name: "RegisterClientHandle (Lichii's name)",
+            handler: GraphicsSupervisor::command_11,
+        },
+        Command {
+            id: 101,
+            name: "Unknown101",
+            handler: GraphicsSupervisor::no_output,
+        },
+    ];
     const TIPC: bool = true;
 }
 
@@ -51,10 +81,27 @@ mod tests {
     }
 
     #[test]
-    fn command_4_succeeds_with_a_warning() {
+    fn commands_4_and_101_succeed_with_a_warning() {
         let mut context = TestContext::default();
-        let reply = Session::invoke(&mut GraphicsSupervisor, &mut context, &tipc(4)).unwrap();
+        for command in [4, 101] {
+            let mut supervisor = GraphicsSupervisor::default();
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        }
+        assert_eq!(context.warnings.len(), 2);
+        assert!(context.warnings[1].starts_with("GraphicsSupervisor 101 "));
+    }
+
+    #[test]
+    fn the_client_handle_registers_once() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(11)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
-        assert_eq!(context.warnings.len(), 1);
+        let error = Session::invoke(&mut supervisor, &mut context, &tipc(11)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 11 (RegisterClientHandle) a second time"
+        );
     }
 }
