@@ -27,9 +27,19 @@ pub struct Applet {
 
 #[derive(Default)]
 struct AppletState {
-    /// The event of GetAccumulatedSuspendedTickChangedEvent, which the
-    /// first use creates.
+    /// The events of the applet, which their first use creates.
     suspended_tick_changed: Option<EventId>,
+    gpu_error_detected: Option<EventId>,
+}
+
+/// A reply with a copy handle to the event in `slot`, which this call
+/// creates if the slot is empty.
+fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<Reply, Error> {
+    let event = *slot.get_or_insert_with(|| context.create_event());
+    Ok(Reply {
+        copy_handles: vec![context.event_handle(event)?],
+        ..Reply::default()
+    })
 }
 
 impl Applet {
@@ -255,15 +265,7 @@ impl SelfController {
         context: &mut dyn Context,
         _: &Request,
     ) -> Result<Reply, Error> {
-        let event = *self
-            .applet
-            .lock()
-            .suspended_tick_changed
-            .get_or_insert_with(|| context.create_event());
-        Ok(Reply {
-            copy_handles: vec![context.event_handle(event)?],
-            ..Reply::default()
-        })
+        event_reply(context, &mut self.applet.lock().suspended_tick_changed)
     }
 }
 
@@ -273,6 +275,40 @@ impl Service for SelfController {
         id: 91,
         name: "GetAccumulatedSuspendedTickChangedEvent",
         handler: SelfController::get_accumulated_suspended_tick_changed_event,
+    }];
+}
+
+/// IApplicationFunctions.
+pub struct ApplicationFunctions {
+    applet: Applet,
+}
+
+impl Interface for ApplicationFunctions {
+    fn new(applet: Applet) -> Self {
+        ApplicationFunctions { applet }
+    }
+}
+
+impl ApplicationFunctions {
+    /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
+    /// event that the applet signals when the GPU finds an error (Eden
+    /// application_functions.cpp; one event for the applet). Smac does not
+    /// detect GPU errors, so the event stays clear.
+    fn get_gpu_error_detected_system_event(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        event_reply(context, &mut self.applet.lock().gpu_error_detected)
+    }
+}
+
+impl Service for ApplicationFunctions {
+    const NAME: &'static str = "IApplicationFunctions";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 130,
+        name: "GetGpuErrorDetectedSystemEvent",
+        handler: ApplicationFunctions::get_gpu_error_detected_system_event,
     }];
 }
 
@@ -304,7 +340,6 @@ interfaces! {
     AudioController = "IAudioController";
     DisplayController = "IDisplayController";
     LibraryAppletCreator = "ILibraryAppletCreator";
-    ApplicationFunctions = "IApplicationFunctions";
     /// [S2]: IsCpuOverclockEnabled and SetCpuOverclockEnabled.
     PerformanceFunctions = "IPerformanceFunctions";
     /// [S2]: GetGraphicsScalingParameters and debug commands.
@@ -377,6 +412,21 @@ mod tests {
         assert_eq!(context.events, [false]);
         let handle = testing::event_handle(EventId(0));
         assert_eq!(handles, [handle, handle]);
+    }
+
+    /// Each event of the applet is its own event.
+    #[test]
+    fn the_gpu_error_event_is_another_event_of_the_applet() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut controller = SelfController::new(applet.clone());
+        Session::invoke(&mut controller, &mut context, &request(91)).unwrap();
+        let mut functions = ApplicationFunctions::new(applet);
+        for _ in 0..2 {
+            let reply = Session::invoke(&mut functions, &mut context, &request(130)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
+        }
+        assert_eq!(context.events, [false, false]);
     }
 
     #[test]
