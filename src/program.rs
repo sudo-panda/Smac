@@ -38,6 +38,7 @@ use crate::nro::{Nro, NroError};
 use crate::nso::{Nso, NsoError};
 use crate::nup::{self, Node, Nup, NupError, PackageKind};
 use crate::romfs::Tree;
+use crate::symbols::Modules;
 
 /// The modules of an ExeFS, in their load order.
 pub const MODULES: [&str; 13] = [
@@ -49,6 +50,8 @@ pub const MODULES: [&str; 13] = [
 #[derive(Clone, Debug)]
 pub struct Program {
     pub image: Image,
+    /// The modules of the image, for the reports when the program stops.
+    pub modules: Modules,
     /// The files of the RomFS, if the program has one.
     pub romfs: Option<Tree>,
     /// The program ID of the NPDM (ACI0), if the program has one: NRO
@@ -197,6 +200,7 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     })?;
     Ok(Program {
         image: loader::nro_image(&nro),
+        modules: loader::nro_modules(&nro),
         romfs: None,
         program_id: None,
     })
@@ -246,6 +250,7 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
         error,
     })?;
     let mut modules = Vec::new();
+    let mut names = Vec::new();
     for name in MODULES {
         let module_path = exefs.join(name);
         if !module_path.is_file() {
@@ -256,6 +261,7 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
             error,
         })?;
         modules.push(nso);
+        names.push(name);
     }
     let mut romfs_folders = vec![exefs.join("romfs")];
     if let Some(parent) = exefs.parent() {
@@ -271,6 +277,7 @@ fn load_exefs(path: &Path) -> Result<Program, LoadError> {
     };
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
+        modules: loader::exefs_modules(&names, &modules),
         romfs,
         program_id: Some(npdm.program_id),
     })
@@ -316,6 +323,7 @@ fn load_nup(path: &Path) -> Result<Program, LoadError> {
         error,
     })?;
     let mut modules = Vec::new();
+    let mut names = Vec::new();
     for name in MODULES {
         let Some(module) = file(name) else {
             continue;
@@ -326,6 +334,7 @@ fn load_nup(path: &Path) -> Result<Program, LoadError> {
             error,
         })?;
         modules.push(nso);
+        names.push(name);
     }
     if file("main").is_none() {
         return Err(LoadError::MissingFile {
@@ -346,6 +355,7 @@ fn load_nup(path: &Path) -> Result<Program, LoadError> {
     };
     Ok(Program {
         image: loader::exefs_image(&modules, &npdm),
+        modules: loader::exefs_modules(&names, &modules),
         romfs,
         program_id: Some(npdm.program_id),
     })

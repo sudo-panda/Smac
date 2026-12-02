@@ -58,6 +58,19 @@ pub struct Nso {
     pub data: Segment,
     /// The size of the zeroed memory after the data segment.
     pub bss_size: u64,
+    /// The dynamic string table and the dynamic symbol table (.dynstr and
+    /// .dynsym), in the read-only segment: the extents at 0x90 and 0x98 of
+    /// the header (Switchbrew NSO page). The loader does not check them:
+    /// only the reports of `crate::symbols` read them.
+    pub dynamic_strings: Extent,
+    pub dynamic_symbols: Extent,
+}
+
+/// A range of a segment: an offset from its start and a size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extent {
+    pub offset: u32,
+    pub size: u32,
 }
 
 /// The names of the segments, in the order of the header.
@@ -248,11 +261,17 @@ impl Nso {
             });
         }
         let [text, ro, data] = segments.try_into().unwrap();
+        let extent = |at: usize| Extent {
+            offset: word(at),
+            size: word(at + 4),
+        };
         Ok(Nso {
             text,
             ro,
             data,
             bss_size: u64::from(word(0x3c)),
+            dynamic_strings: extent(0x90),
+            dynamic_symbols: extent(0x98),
         })
     }
 
@@ -351,6 +370,29 @@ pub mod tests {
         assert_eq!(nso.bss_size, 0x1000);
         // 0x800 bytes of data and 0x1000 of BSS end at 0x3800.
         assert_eq!(nso.size(), 0x4000);
+    }
+
+    #[test]
+    fn the_header_gives_the_dynamic_tables() {
+        let mut bytes = Layout::default().bytes();
+        for (at, value) in [(0x90, 0x10_u32), (0x94, 0x20), (0x98, 0x30), (0x9c, 0x48)] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let nso = Nso::parse(&bytes).unwrap();
+        assert_eq!(
+            nso.dynamic_strings,
+            Extent {
+                offset: 0x10,
+                size: 0x20
+            }
+        );
+        assert_eq!(
+            nso.dynamic_symbols,
+            Extent {
+                offset: 0x30,
+                size: 0x48
+            }
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub mod lz4;
 pub mod zstd;
 
 pub mod nso;
+pub mod symbols;
 
 pub mod npdm;
 

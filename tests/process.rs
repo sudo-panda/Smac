@@ -684,6 +684,45 @@ guest_program!(
     "1:  .word 0xd401",
 );
 
+// svcBreak with a frame chain that the program makes: X29 points to a frame
+// record whose return address is label 1, which points to a second record
+// with label 2 and no next record. X30 is label 3. Labels 1, 2 and 3 follow
+// the svc, 4 bytes apart.
+guest_program!(
+    break_in_a_frame_chain,
+    "    sub  sp, sp, #0x40",
+    "    adr  x10, 1f",
+    "    adr  x11, 2f",
+    "    add  x12, sp, #0x20",
+    "    stp  x12, x10, [sp]",
+    "    stp  xzr, x11, [sp, #0x20]",
+    "    mov  x29, sp",
+    "    adr  x30, 3f",
+    "    mov  w0, #0              // Panic",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "1:  nop",
+    "2:  nop",
+    "3:  nop",
+);
+
+// svcBreak with X30 equal to the return address of the first frame
+// record (label 1), as after a function saved X30 in its record.
+guest_program!(
+    break_with_x30_in_the_frame,
+    "    sub  sp, sp, #0x40",
+    "    adr  x10, 1f",
+    "    stp  xzr, x10, [sp]",
+    "    mov  x29, sp",
+    "    mov  x30, x10",
+    "    mov  w0, #0              // Panic",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "1:  nop",
+);
+
 // svcBreak with Assert and 6 bytes of data.
 guest_program!(
     break_with_data,
@@ -1751,7 +1790,8 @@ mod needs_vm {
 
     use super::common::{
         NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
-        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with, run_nro_with_trace,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with, run_nro_with_setup,
+        run_nro_with_trace,
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
@@ -2122,15 +2162,48 @@ mod needs_vm {
         let run = run_nro(&nro(super::break_that_only_notifies())).unwrap();
         assert_eq!(run.result.unwrap().x[19], 0);
         let run = run_nro(&nro(super::break_with_a_result())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "the program stopped with svcBreak (Panic): Result 0xd401"
+        let error = run.result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("the program stopped with svcBreak (Panic): Result 0xd401; at "),
+            "{error}"
         );
         let run = run_nro(&nro(super::break_with_data())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]"
+        let error = run.result.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]; at "
+            ),
+            "{error}"
         );
+    }
+
+    /// The error of svcBreak names the svc, then the call of X30 and of
+    /// each frame record, as module + offset. A call is 4 bytes before its
+    /// return address: with the svc at S, X30 gives S + 8, the first
+    /// record S and the second S + 4.
+    #[test]
+    fn break_names_the_calls_of_the_frame_chain() {
+        let bytes = nro(super::break_in_a_frame_chain());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).unwrap();
+        let offsets: Vec<u64> = places
+            .split(" <- ")
+            .map(|place| {
+                let offset = place.strip_prefix("nro+0x").expect(place);
+                u64::from_str_radix(offset, 16).unwrap()
+            })
+            .collect();
+        let svc = offsets[0];
+        assert_eq!(offsets, [svc, svc + 8, svc, svc + 4]);
+        // X30 that the first record holds comes once.
+        let bytes = nro(super::break_with_x30_in_the_frame());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).unwrap();
+        assert_eq!(places.split(" <- ").count(), 2, "{places}");
     }
 
     #[test]
