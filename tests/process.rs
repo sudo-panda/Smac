@@ -662,6 +662,31 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetThreadId (0x25): W1 the thread handle; X1 returns the ID. The main
+// thread asks for its own ID through the pseudo-handle, creates a thread
+// and asks for its ID, then asks with a handle that is not in the table.
+guest_program!(
+    get_thread_id,
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x25",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    movz x1, #0x40, lsl #32  // the entry: never started",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the stack top: the heap",
+    "    mov  w4, #0x30",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    svc  #0x25",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x1, #0x1234",
+    "    svc  #0x25",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs.
@@ -1750,6 +1775,15 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_thread_priority())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[19..24], [0, 0x2c, 0, 0x30, 0xe401]);
+    }
+
+    /// The main thread has ID 1 and the next thread ID 2. A handle that is
+    /// not in the table gives InvalidHandle.
+    #[test]
+    fn get_thread_id_gives_the_id_of_a_thread() {
+        let run = run_nro(&nro(super::get_thread_id())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..24], [0, 1, 0, 2, 0xe401]);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
