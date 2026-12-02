@@ -636,6 +636,32 @@ guest_program!(
     "    brk  #0",
 );
 
+// svcGetThreadPriority (0xc): W1 the thread handle; W1 returns the
+// priority. The main thread asks for its own priority through the
+// pseudo-handle, creates a thread of priority 0x30 and asks for its
+// priority, then asks with a handle that is not in the table.
+guest_program!(
+    get_thread_priority,
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x0c",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    movz x1, #0x40, lsl #32  // the entry: never started",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the stack top: the heap",
+    "    mov  w4, #0x30",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    svc  #0x0c",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x1, #0x1234",
+    "    svc  #0x0c",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs.
@@ -1714,6 +1740,16 @@ mod needs_vm {
         let second_tls = KERNEL_MAP_REGION.start + 2 * 0x200;
         assert_eq!(x[20..24], [0, 2, 0, 0xfa01]);
         assert_eq!(x[24..27], [heap, second_tls, heap + 0x10000]);
+    }
+
+    /// The main thread of an NRO has priority 0x2c, a new thread the
+    /// priority it is created with, and a handle that is not in the table
+    /// gives InvalidHandle.
+    #[test]
+    fn get_thread_priority_gives_the_priority_of_a_thread() {
+        let run = run_nro(&nro(super::get_thread_priority())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..24], [0, 0x2c, 0, 0x30, 0xe401]);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority

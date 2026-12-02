@@ -125,6 +125,10 @@ pub const SVC_CREATE_THREAD: u16 = 0x08;
 /// returns a Result code.
 pub const SVC_START_THREAD: u16 = 0x09;
 
+/// svcGetThreadPriority (`svc 0xc` in libnx svc.s). W1 is the thread
+/// handle. W0 returns a Result code, and W1 the priority.
+pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
+
 /// svcExitThread (`svc 0xa` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_THREAD: u16 = 0x0a;
 
@@ -458,6 +462,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
+        SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
@@ -1112,6 +1117,20 @@ impl<M: UserMemory> Kernel<M> {
         reply(vcpu, result)
     }
 
+    /// The priority of a thread. Ryujinx (Syscall.cs, GetThreadPriority)
+    /// gives InvalidHandle for a handle that is not a thread.
+    fn get_thread_priority(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(1))? as u32;
+        let Some(priority) = self
+            .thread_of(handle, core)
+            .and_then(|id| self.scheduler.priority(id))
+        else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        vcpu.set_reg(Reg::x(1), priority.into())?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
     /// The thread of `handle` for an SVC from `core`. The pseudo-handle
     /// `CURRENT_THREAD_HANDLE` names the thread that calls, as in Ryujinx
     /// (KHandleTable.GetKThread).
@@ -1433,6 +1452,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
+            SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
