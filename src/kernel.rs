@@ -55,6 +55,11 @@ const INFO_TYPE_PRIORITY_MASK: u32 = 1;
 const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
 const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
 
+/// svcGetInfo SystemResourceSizeTotal and SystemResourceSizeUsed
+/// ([3.0.0+], Switchbrew SVC page, InfoType).
+const INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL: u32 = 16;
+const INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED: u32 = 17;
+
 /// svcGetInfo TotalNonSystemMemorySize and UsedNonSystemMemorySize
 /// ([6.0.0+], Switchbrew SVC page, InfoType): the total and used memory
 /// without the system resource.
@@ -1017,6 +1022,12 @@ impl<M: UserMemory> Kernel<M> {
             INFO_TYPE_CORE_MASK => Some(self.settings.core_mask),
             INFO_TYPE_PRIORITY_MASK => Some(self.settings.priority_mask),
             INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
+            // The system resource of the NPDM, as in Eden (k_process.h,
+            // GetTotalSystemResourceSize). The kernel of Smac keeps its
+            // page tables and its other data in host memory, so it uses
+            // none of the resource.
+            INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL => Some(self.settings.system_resource_size),
+            INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED => Some(0),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
             // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
             // and GetUsedNonSystemUserPhysicalMemorySize) takes the system

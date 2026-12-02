@@ -177,7 +177,8 @@ guest_program!(
 );
 
 // Reads TotalMemorySize (6), UsedMemorySize (7), TotalNonSystemMemorySize
-// (21) and UsedNonSystemMemorySize (22) with svcGetInfo.
+// (21), UsedNonSystemMemorySize (22), SystemResourceSizeTotal (16) and
+// SystemResourceSizeUsed (17) with svcGetInfo.
 guest_program!(
     non_system_memory,
     "    mov  w2, #0xffff8001    // the current process",
@@ -194,6 +195,12 @@ guest_program!(
     "    mov  x1, #22",
     "    svc  #0x29",
     "    mov  x22, x1",
+    "    mov  x1, #16",
+    "    svc  #0x29",
+    "    mov  x23, x1",
+    "    mov  x1, #17",
+    "    svc  #0x29",
+    "    mov  x24, x1",
     "    svc  #0x07",
 );
 
@@ -373,7 +380,8 @@ mod needs_vm {
     }
 
     /// The non-system memory sizes do not count the system resource of the
-    /// NPDM (SystemResourceSize at 0x14).
+    /// NPDM (SystemResourceSize at 0x14). The kernel uses none of the
+    /// resource.
     #[test]
     fn non_system_memory_leaves_out_the_system_resource() {
         let mut npdm = npdm(
@@ -395,6 +403,7 @@ mod needs_vm {
             [total_non_system, used_non_system],
             [total - system_resource, startup]
         );
+        assert_eq!(x[23..25], [system_resource, 0]);
     }
 
     /// The masks come from the ThreadInfo kernel capability of the NPDM:
