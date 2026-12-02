@@ -165,6 +165,8 @@ pub mod null_gpu;
 
 pub mod gpu_vm;
 
+pub mod account;
+
 pub mod syncpoint;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

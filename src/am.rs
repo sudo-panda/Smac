@@ -12,6 +12,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::account::Account;
 use crate::event::EventId;
 use crate::gsv::{Graphics, GraphicsSupervisor};
 use crate::hv::Error;
@@ -60,6 +61,8 @@ pub struct Applet {
     state: Arc<Mutex<AppletState>>,
     /// What the graphics supervisor of the applet shares with the kernel.
     graphics: Graphics,
+    /// The user of the console.
+    account: Account,
 }
 
 impl Default for Applet {
@@ -73,6 +76,7 @@ impl Applet {
     pub fn new(graphics: Graphics) -> Applet {
         Applet {
             graphics,
+            account: Account::default(),
             state: Arc::new(Mutex::new(AppletState {
                 focus_state_changed: true,
                 handheld: false,
@@ -151,6 +155,11 @@ impl Applet {
     /// What the graphics supervisor of the applet shares with the kernel.
     pub fn graphics(&self) -> &Graphics {
         &self.graphics
+    }
+
+    /// The user of the console, which the account service shares.
+    pub fn account(&self) -> &Account {
+        &self.account
     }
 
     /// Puts the console in docked mode, or in handheld mode.

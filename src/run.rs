@@ -6,6 +6,7 @@
 //! players from the input config (smac::profile). The command-line binary
 //! and the GUI binary share it.
 
+use crate::account::User;
 use std::any::Any;
 use std::error::Error;
 use std::path::Path;
@@ -42,6 +43,8 @@ pub struct Controllers {
     dsu: Vec<(usize, dsu::Source)>,
     /// The amiibo on the NFC reader at the start, and its file.
     amiibo: Option<(Amiibo, nfp::AmiiboFile)>,
+    /// The user of the console, from `account.toml` in the data folder.
+    user: User,
 }
 
 impl Controllers {
@@ -97,6 +100,7 @@ impl Controllers {
             players,
             dsu,
             amiibo,
+            user: User::load(data_dir)?,
         })
     }
 
@@ -107,11 +111,12 @@ impl Controllers {
         }
     }
 
-    /// Gives the players their controllers in `input`, and puts hid and the
-    /// applet in docked or handheld mode.
+    /// Gives the players their controllers in `input`, puts hid and the
+    /// applet in docked or handheld mode, and gives the applet the user.
     pub fn connect(&self, input: &hid::Input, applet: &crate::am::Applet) {
         input.set_docked(self.docked);
         applet.set_docked(self.docked);
+        applet.account().set_user(self.user.clone());
         input.connect_mouse(self.mouse);
         for player in 0..PLAYERS {
             let controller = self
@@ -276,18 +281,26 @@ mod tests {
         );
     }
 
-    /// The docked setting of the input config reaches the applet.
+    /// The docked setting of the input config and the user of the account
+    /// file reach the applet.
     #[test]
-    fn the_docked_setting_reaches_the_applet() {
+    fn the_docked_setting_and_the_user_reach_the_applet() {
         let folder = std::env::temp_dir().join(format!("smac-run-docked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("input.toml"), "docked = false\n").unwrap();
+        std::fs::write(
+            folder.join("account.toml"),
+            "[user]\nuid = \"11111111111111111111111111111111\"\nnickname = \"P\"\n",
+        )
+        .unwrap();
         let controllers = Controllers::load(&folder, None).unwrap();
         let applet = crate::am::Applet::default();
         assert!(applet.docked());
+        assert_eq!(applet.account().user(), User::default());
         controllers.connect(&hid::Input::default(), &applet);
         assert!(!applet.docked());
+        assert_eq!(applet.account().user().nickname, "P");
     }
 
     /// A player with a DSU slot gets the slot, and the sensors of its
