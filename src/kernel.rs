@@ -672,7 +672,7 @@ impl<M: UserMemory> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
-        registry.register::<crate::am::ApplicationProxyService>();
+        crate::am::register(&mut registry, &crate::am::Applet::default());
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();

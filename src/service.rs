@@ -189,15 +189,22 @@ impl Registry {
 pub(crate) mod testing {
     use super::*;
 
-    /// A context with guest memory in regions, which keeps the output
-    /// objects and the debug texts. It has no services, no clock, no
-    /// events and no shared memory.
+    /// A context with guest memory in regions and events, which keeps the
+    /// output objects and the debug texts. It has no services, no clock and
+    /// no shared memory.
     #[derive(Default)]
     pub struct TestContext {
         /// The guest memory: each region is its address and its bytes.
         pub regions: Vec<(u64, Vec<u8>)>,
         pub objects: Vec<Box<dyn Session>>,
         pub texts: Vec<String>,
+        /// The events, by `EventId`: true if signaled.
+        pub events: Vec<bool>,
+    }
+
+    /// The handle that `TestContext` gives for event `id`.
+    pub fn event_handle(id: crate::event::EventId) -> u32 {
+        0x100 + id.0
     }
 
     impl TestContext {
@@ -247,19 +254,20 @@ pub(crate) mod testing {
         }
 
         fn create_event(&mut self) -> crate::event::EventId {
-            unreachable!("the test context has no events")
+            self.events.push(false);
+            crate::event::EventId(self.events.len() as u32 - 1)
         }
 
-        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
-            unreachable!("the test context has no events")
+        fn event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
+            Ok(event_handle(id))
         }
 
-        fn signal_event(&mut self, _: crate::event::EventId) {
-            unreachable!("the test context has no events")
+        fn signal_event(&mut self, id: crate::event::EventId) {
+            self.events[id.0 as usize] = true;
         }
 
-        fn clear_event(&mut self, _: crate::event::EventId) {
-            unreachable!("the test context has no events")
+        fn clear_event(&mut self, id: crate::event::EventId) {
+            self.events[id.0 as usize] = false;
         }
 
         fn shared_memory(

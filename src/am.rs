@@ -10,14 +10,53 @@
 //! behavior, each command names its source, mostly Eden
 //! (src/core/hle/service/am).
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
-use crate::kernel::RESULT_SUCCESS;
-use crate::service::{Command, Context, Service};
+use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
+use crate::service::{Command, Context, Registry, Service};
+
+/// The state of the applet of the application, which all its interfaces
+/// share, as the Applet of Eden (src/core/hle/service/am/applet.h).
+#[derive(Clone, Default)]
+pub struct Applet {
+    state: Arc<Mutex<AppletState>>,
+}
+
+#[derive(Default)]
+struct AppletState {
+    /// The event of GetAccumulatedSuspendedTickChangedEvent, which the
+    /// first use creates.
+    suspended_tick_changed: Option<EventId>,
+}
+
+impl Applet {
+    fn lock(&self) -> MutexGuard<'_, AppletState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Registers appletOE with the state of the applet.
+pub fn register(registry: &mut Registry, applet: &Applet) {
+    let applet = applet.clone();
+    registry.register_with(move || ApplicationProxyService {
+        applet: applet.clone(),
+    });
+}
+
+/// An interface of the applet.
+trait Interface: Service {
+    fn new(applet: Applet) -> Self;
+}
 
 /// appletOE (IApplicationProxyService).
-#[derive(Default)]
-pub struct ApplicationProxyService;
+pub struct ApplicationProxyService {
+    applet: Applet,
+}
 
 impl ApplicationProxyService {
     /// OpenApplicationProxy (0): takes a reserved u64, the process ID and a
@@ -29,7 +68,9 @@ impl ApplicationProxyService {
         context: &mut dyn Context,
         _: &Request,
     ) -> Result<Reply, Error> {
-        context.output_object(Box::new(ApplicationProxy));
+        context.output_object(Box::new(ApplicationProxy {
+            applet: self.applet.clone(),
+        }));
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 }
@@ -51,15 +92,17 @@ impl Service for ApplicationProxyService {
 }
 
 /// IApplicationProxy. Each command gives an interface.
-pub struct ApplicationProxy;
+pub struct ApplicationProxy {
+    applet: Applet,
+}
 
-/// A command of `S` that gives a new `T`.
-fn give<T: Service + Default, S>(
-    _: &mut S,
+/// A command of IApplicationProxy that gives a new `T`.
+fn give<T: Interface>(
+    proxy: &mut ApplicationProxy,
     context: &mut dyn Context,
     _: &Request,
 ) -> Result<Reply, Error> {
-    context.output_object(Box::new(T::default()));
+    context.output_object(Box::new(T::new(proxy.applet.clone())));
     Ok(Reply::with_result(RESULT_SUCCESS))
 }
 
@@ -69,54 +112,168 @@ impl Service for ApplicationProxy {
         Command {
             id: 0,
             name: "GetCommonStateGetter",
-            handler: give::<CommonStateGetter, Self>,
+            handler: give::<CommonStateGetter>,
         },
         Command {
             id: 1,
             name: "GetSelfController",
-            handler: give::<SelfController, Self>,
+            handler: give::<SelfController>,
         },
         Command {
             id: 2,
             name: "GetWindowController",
-            handler: give::<WindowController, Self>,
+            handler: give::<WindowController>,
         },
         Command {
             id: 3,
             name: "GetAudioController",
-            handler: give::<AudioController, Self>,
+            handler: give::<AudioController>,
         },
         Command {
             id: 4,
             name: "GetDisplayController",
-            handler: give::<DisplayController, Self>,
+            handler: give::<DisplayController>,
         },
         Command {
             id: 11,
             name: "GetLibraryAppletCreator",
-            handler: give::<LibraryAppletCreator, Self>,
+            handler: give::<LibraryAppletCreator>,
         },
         Command {
             id: 20,
             name: "GetApplicationFunctions",
-            handler: give::<ApplicationFunctions, Self>,
+            handler: give::<ApplicationFunctions>,
         },
         Command {
             id: 40,
             name: "GetPerformanceFunctions",
-            handler: give::<PerformanceFunctions, Self>,
+            handler: give::<PerformanceFunctions>,
         },
         Command {
             id: 60,
             name: "GetGraphicsScalingParametersFunctions",
-            handler: give::<GraphicsScalingParametersFunctions, Self>,
+            handler: give::<GraphicsScalingParametersFunctions>,
         },
         Command {
             id: 1000,
             name: "GetDebugFunctions",
-            handler: give::<DebugFunctions, Self>,
+            handler: give::<DebugFunctions>,
         },
     ];
+}
+
+/// ICommonStateGetter.
+pub struct CommonStateGetter {
+    _applet: Applet,
+}
+
+impl Interface for CommonStateGetter {
+    fn new(applet: Applet) -> Self {
+        CommonStateGetter { _applet: applet }
+    }
+}
+
+impl CommonStateGetter {
+    /// SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled (900,
+    /// [11.0.0+]): no input or output. Eden keeps the setting for the next
+    /// program that the application starts (common_state_getter.cpp).
+    /// Smac starts no other program, so the setting changes nothing.
+    fn set_request_exit_to_library_applet_at_execute_next_program_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for CommonStateGetter {
+    const NAME: &'static str = "ICommonStateGetter";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 900,
+        name: "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
+        handler:
+            CommonStateGetter::set_request_exit_to_library_applet_at_execute_next_program_enabled,
+    }];
+}
+
+/// IWindowController.
+pub struct WindowController {
+    _applet: Applet,
+}
+
+impl Interface for WindowController {
+    fn new(applet: Applet) -> Self {
+        WindowController { _applet: applet }
+    }
+}
+
+impl WindowController {
+    /// GetAppletResourceUserId (1): the u64 ID of the applet resources of
+    /// the application, which hid and other services take. Eden gives the
+    /// process ID (src/core/hle/service/am/applet.cpp and
+    /// service/window_controller.cpp).
+    fn get_applet_resource_user_id(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: PROCESS_ID.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+}
+
+impl Service for WindowController {
+    const NAME: &'static str = "IWindowController";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 1,
+        name: "GetAppletResourceUserId",
+        handler: WindowController::get_applet_resource_user_id,
+    }];
+}
+
+/// ISelfController.
+pub struct SelfController {
+    applet: Applet,
+}
+
+impl Interface for SelfController {
+    fn new(applet: Applet) -> Self {
+        SelfController { applet }
+    }
+}
+
+impl SelfController {
+    /// GetAccumulatedSuspendedTickChangedEvent (91): a copy handle to the
+    /// event that the applet signals when the time that it was suspended
+    /// changes (Eden self_controller.cpp; one event for the applet). Smac
+    /// does not suspend the application, so the event stays clear.
+    fn get_accumulated_suspended_tick_changed_event(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let event = *self
+            .applet
+            .lock()
+            .suspended_tick_changed
+            .get_or_insert_with(|| context.create_event());
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+}
+
+impl Service for SelfController {
+    const NAME: &'static str = "ISelfController";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 91,
+        name: "GetAccumulatedSuspendedTickChangedEvent",
+        handler: SelfController::get_accumulated_suspended_tick_changed_event,
+    }];
 }
 
 /// Declares interfaces that have no commands yet: a command to one of them
@@ -125,8 +282,15 @@ macro_rules! interfaces {
     ($($(#[$doc:meta])* $name:ident = $text:literal;)*) => {
         $(
             $(#[$doc])*
-            #[derive(Default)]
-            pub struct $name;
+            pub struct $name {
+                _applet: Applet,
+            }
+
+            impl Interface for $name {
+                fn new(applet: Applet) -> Self {
+                    $name { _applet: applet }
+                }
+            }
 
             impl Service for $name {
                 const NAME: &'static str = $text;
@@ -137,9 +301,6 @@ macro_rules! interfaces {
 }
 
 interfaces! {
-    CommonStateGetter = "ICommonStateGetter";
-    SelfController = "ISelfController";
-    WindowController = "IWindowController";
     AudioController = "IAudioController";
     DisplayController = "IDisplayController";
     LibraryAppletCreator = "ILibraryAppletCreator";
@@ -155,7 +316,13 @@ interfaces! {
 mod tests {
     use super::*;
     use crate::service::Session;
-    use crate::service::testing::TestContext;
+    use crate::service::testing::{self, TestContext};
+
+    fn proxy() -> ApplicationProxy {
+        ApplicationProxy {
+            applet: Applet::default(),
+        }
+    }
 
     fn request(command: u32) -> Request {
         Request {
@@ -170,7 +337,9 @@ mod tests {
         for command in [0, 10] {
             let mut context = TestContext::default();
             let reply = Session::invoke(
-                &mut ApplicationProxyService,
+                &mut ApplicationProxyService {
+                    applet: Applet::default(),
+                },
                 &mut context,
                 &request(command),
             )
@@ -179,6 +348,47 @@ mod tests {
             assert_eq!(context.objects.len(), 1);
             assert_eq!(context.objects[0].service_name(), "IApplicationProxy");
         }
+    }
+
+    #[test]
+    fn exit_to_library_applet_at_the_next_program_succeeds() {
+        let reply = Session::invoke(
+            &mut CommonStateGetter::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(900),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+    }
+
+    /// The interfaces of one applet give one event.
+    #[test]
+    fn the_suspended_tick_event_belongs_to_the_applet() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let mut controller = SelfController::new(applet.clone());
+            let reply = Session::invoke(&mut controller, &mut context, &request(91)).unwrap();
+            assert_eq!(reply.result, RESULT_SUCCESS);
+            handles.extend(reply.copy_handles);
+        }
+        // One event, not signaled.
+        assert_eq!(context.events, [false]);
+        let handle = testing::event_handle(EventId(0));
+        assert_eq!(handles, [handle, handle]);
+    }
+
+    #[test]
+    fn the_applet_resource_user_id_is_the_process_id() {
+        let reply = Session::invoke(
+            &mut WindowController::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(1),
+        )
+        .unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 0x51_u64.to_le_bytes());
     }
 
     #[test]
@@ -197,15 +407,11 @@ mod tests {
         ];
         for (command, name) in names {
             let mut context = TestContext::default();
-            Session::invoke(&mut ApplicationProxy, &mut context, &request(command)).unwrap();
+            Session::invoke(&mut proxy(), &mut context, &request(command)).unwrap();
             assert_eq!(context.objects[0].service_name(), name);
         }
-        let error = Session::invoke(
-            &mut ApplicationProxy,
-            &mut TestContext::default(),
-            &request(10),
-        )
-        .unwrap_err();
+        let error =
+            Session::invoke(&mut proxy(), &mut TestContext::default(), &request(10)).unwrap_err();
         assert_eq!(
             error.to_string(),
             "unimplemented IApplicationProxy command 10"
