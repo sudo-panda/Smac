@@ -554,6 +554,9 @@ struct GpuState {
     /// The GPU accessible memory of command 101, by handle: its address
     /// and size.
     memory: BTreeMap<u32, (u64, u64)>,
+    /// The mappings of command 211, by first GPU address: the size and the
+    /// guest virtual address that the GPU addresses give.
+    mappings: BTreeMap<u64, (u64, u64)>,
 }
 
 /// The GPU virtual addresses that Lichii gives to programs for their
@@ -706,6 +709,51 @@ impl GpuSession {
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
 
+    /// Command 211 (NormalMapGpuMemory4K in Lichii): maps GPU addresses to
+    /// GPU accessible memory, as a job of a slot. Lichii reads the words
+    /// of the input as a u32, the u64 first and last GPU addresses, the u32
+    /// handle of the memory (command 101) and a u64 offset in it, and the
+    /// u32 slot at offset 0x3c; it maps the addresses and signals the event
+    /// of the slot at once (nx2_gsv.h, SubSubmitJob). Smac does the same:
+    /// it keeps the mapping, for the GPU. An unknown handle or a last
+    /// address before the first gives an error; Lichii writes a warning.
+    fn map_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(handle), Some(offset), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(20).map(u32::from_le_bytes),
+            request.bytes::<8>(24).map(u64::from_le_bytes),
+            request.bytes::<4>(0x3c).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 211 with {} bytes of input, less than 0x40",
+                request.data.len()
+            )));
+        };
+        let mut state = self.lock();
+        let &(address, _) = state.memory.get(&handle).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession 211 with the unknown memory handle {handle}"
+            ))
+        })?;
+        if last < first {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 211 with the last address {last:#x} before the first {first:#x}"
+            )));
+        }
+        state
+            .mappings
+            .insert(first, (last - first + 1, address + offset));
+        drop(state);
+        let event = self.event_of_id(context, slot, 211)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 211", Vec::new())
+    }
+
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
     /// flags and a u64 debug label, and gives a u32 ID of a new graphics
     /// device, which later calls name (nx2_gsv.h). Lichii gives the first
@@ -778,6 +826,16 @@ impl GpuSession {
                     request.data.len()
                 ))
             })?;
+        self.event_of_id(context, id, command)
+    }
+
+    /// The event of the ID `id`, for `command`.
+    fn event_of_id(
+        &mut self,
+        context: &mut dyn Context,
+        id: u32,
+        command: u32,
+    ) -> Result<EventId, Error> {
         let mut state = self.lock();
         let slot = state.events.get_mut(id as usize).ok_or_else(|| {
             Error::Unsupported(format!(
@@ -831,6 +889,11 @@ impl Service for GpuSession {
             id: 101,
             name: "CreateGpuAccessibleMemory (Lichii's name)",
             handler: GpuSession::create_gpu_accessible_memory,
+        },
+        Command {
+            id: 211,
+            name: "NormalMapGpuMemory4K (Lichii's name)",
+            handler: GpuSession::map_gpu_memory,
         },
         Command {
             id: 202,
@@ -1565,6 +1628,40 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported: GpuSession 101 with the last address 0x1000 before the first 0x2000"
+        );
+    }
+
+    /// A map job keeps the mapping and completes at once.
+    #[test]
+    fn a_map_job_maps_and_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = Request {
+            data: [0x2000_0000_u64, 0x2000_3fff]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        let map = |handle: u32, first: u64, last: u64| {
+            let mut data = vec![0; 0x48];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[20..24].copy_from_slice(&handle.to_le_bytes());
+            data[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+            data[0x3c..0x40].copy_from_slice(&5_u32.to_le_bytes());
+            Request { data, ..tipc(211) }
+        };
+        let reply =
+            Session::invoke(&mut gpu, &mut context, &map(1, 0x8000_0000, 0x8000_1fff)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(gpu.lock().mappings[&0x8000_0000], (0x2000, 0x2000_1000));
+        assert_eq!(context.events, [true]);
+        let error = Session::invoke(&mut gpu, &mut context, &map(2, 0, 0)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 211 with the unknown memory handle 2"
         );
     }
 
