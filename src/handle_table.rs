@@ -27,10 +27,12 @@ pub enum Object {
     Session(SessionId),
     SharedMemory(SharedMemory),
     /// A transfer memory: `size` bytes at `address` of the process, locked
-    /// while the handle is open.
+    /// while the handle is open, or for the life of the process if a
+    /// service keeps it (`kept`).
     TransferMemory {
         address: u64,
         size: u64,
+        kept: bool,
     },
     /// The readable side of an event of the services.
     ReadableEvent(EventId),
@@ -102,8 +104,20 @@ impl HandleTable {
     /// `handle` names transfer memory.
     pub fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
         match self.objects.get(&handle) {
-            Some(&Object::TransferMemory { address, size }) => Some((address, size)),
+            Some(&Object::TransferMemory { address, size, .. }) => Some((address, size)),
             _ => None,
+        }
+    }
+
+    /// Marks the transfer memory of `handle` as kept by a service. False if
+    /// `handle` names no transfer memory.
+    pub fn keep_transfer_memory(&mut self, handle: u32) -> bool {
+        match self.objects.get_mut(&handle) {
+            Some(Object::TransferMemory { kept, .. }) => {
+                *kept = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -160,12 +174,19 @@ mod tests {
             .add(Object::TransferMemory {
                 address: 0x1000,
                 size: 0x2000,
+                kept: false,
             })
             .unwrap();
+        assert!(table.keep_transfer_memory(memory));
         let writable = table.add(Object::WritableEvent(EventId(3))).unwrap();
         let readable = table.add(Object::ReadableEvent(EventId(3))).unwrap();
         assert_eq!(table.transfer_memory(memory), Some((0x1000, 0x2000)));
         assert_eq!(table.transfer_memory(readable), None);
+        assert!(!table.keep_transfer_memory(readable));
+        assert!(matches!(
+            table.get_mut(memory),
+            Some(Object::TransferMemory { kept: true, .. })
+        ));
         assert_eq!(table.readable_event(writable), None);
         assert_eq!(table.writable_event(writable), Some(EventId(3)));
         assert_eq!(table.writable_event(readable), None);

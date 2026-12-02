@@ -172,6 +172,12 @@ pub trait Context {
     /// copy handle of the request.
     fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)>;
 
+    /// Keeps the transfer memory of the client handle `handle` locked after
+    /// the client closes the handle, for the life of the process, as the
+    /// copy of the handle in a server keeps it on the console. An error if
+    /// `handle` names no transfer memory.
+    fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error>;
+
     /// Copies `bytes` to the guest virtual address `address` through a
     /// mapping of the service, whatever the access of the client: for
     /// memory that the service maps itself.
@@ -281,6 +287,8 @@ pub(crate) mod testing {
         /// The transfer memories of the client, by handle: their address
         /// and size.
         pub transfer_memories: BTreeMap<u32, (u64, u64)>,
+        /// The handles of the transfer memories that the service keeps.
+        pub kept_transfer_memories: Vec<u32>,
     }
 
     /// The handle that `TestContext` gives for event `id`.
@@ -369,6 +377,16 @@ pub(crate) mod testing {
 
         fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
             self.write(address, bytes)
+        }
+
+        fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error> {
+            if !self.transfer_memories.contains_key(&handle) {
+                return Err(Error::Unsupported(format!(
+                    "handle {handle:#x} is no transfer memory"
+                )));
+            }
+            self.kept_transfer_memories.push(handle);
+            Ok(())
         }
 
         fn signal_event(&mut self, id: crate::event::EventId) {
@@ -466,6 +484,10 @@ mod tests {
         }
 
         fn write_mapped(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
+        fn keep_transfer_memory(&mut self, _: u32) -> Result<(), Error> {
             unreachable!("the service of the test takes no transfer memory")
         }
 

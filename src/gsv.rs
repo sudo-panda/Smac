@@ -322,6 +322,9 @@ impl GraphicsSupervisor {
             SYNCPT_RO_BITS,
         ];
         let header: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
+        // The server keeps both transfer memories, which stay locked.
+        context.keep_transfer_memory(request.copy_handles[0])?;
+        context.keep_transfer_memory(request.copy_handles[1])?;
         let read_only = request.copy_handles[1];
         context.write_transfer_memory(read_only, 0, &header)?;
         context.write_transfer_memory(
@@ -1772,6 +1775,7 @@ mod tests {
         assert_eq!(header, [1, 0, 0x40, 0x40, 0, 0x1040, 0x100, 0x1100]);
         assert!(read_only[0x40..0x240].iter().all(|&byte| byte == 0));
         assert_eq!(read_only[0x240], 0xff);
+        assert_eq!(context.kept_transfer_memories, [0x50, 0x51]);
         assert_eq!(context.warnings.len(), 1);
         let error = Session::invoke(&mut supervisor, &mut context, &attach(0x40)).unwrap_err();
         assert_eq!(

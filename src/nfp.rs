@@ -1094,6 +1094,10 @@ mod tests {
             unreachable!("the service of the test takes no transfer memory")
         }
 
+        fn keep_transfer_memory(&mut self, _: u32) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
         fn signal_event(&mut self, id: EventId) {
             self.events.insert(id.0, true);
         }

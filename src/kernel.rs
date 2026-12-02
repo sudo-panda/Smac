@@ -1477,7 +1477,12 @@ impl<M: UserMemory> Kernel<M> {
                 .lock_transfer_memory(address, size, permission)?
             {
                 RESULT_SUCCESS => {
-                    match self.handles.add(Object::TransferMemory { address, size }) {
+                    let memory = Object::TransferMemory {
+                        address,
+                        size,
+                        kept: false,
+                    };
+                    match self.handles.add(memory) {
                         Some(handle) => (RESULT_SUCCESS, handle),
                         None => {
                             self.memory.unlock_transfer_memory(address, size)?;
@@ -2285,10 +2290,14 @@ impl<M: UserMemory> Kernel<M> {
             Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
             // The services keep their events.
             Some(Object::ReadableEvent(_) | Object::WritableEvent(_)) => RESULT_SUCCESS,
-            // The services do not keep transfer memory, so the handle is
-            // its last reference, and its memory unlocks (Eden
-            // KTransferMemory::Finalize).
-            Some(Object::TransferMemory { address, size }) => {
+            // A service that keeps the transfer memory keeps it locked for
+            // the life of the process, as the copy of the handle in a server
+            // keeps it on the console; Smac does not see when the server
+            // ends.
+            Some(Object::TransferMemory { kept: true, .. }) => RESULT_SUCCESS,
+            // Otherwise the handle is the last reference of the transfer
+            // memory, and the memory unlocks (Eden KTransferMemory::Finalize).
+            Some(Object::TransferMemory { address, size, .. }) => {
                 let result = self.memory.unlock_transfer_memory(address, size)?;
                 if result != RESULT_SUCCESS {
                     return Err(Error::Unsupported(format!(

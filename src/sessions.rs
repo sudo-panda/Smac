@@ -575,6 +575,16 @@ impl Context for ServiceContext<'_> {
         self.memory.write_mapped(address, bytes)
     }
 
+    fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error> {
+        if self.handles.keep_transfer_memory(handle) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(format!(
+                "handle {handle:#x} is no transfer memory"
+            )))
+        }
+    }
+
     fn signal_event(&mut self, id: EventId) {
         self.events.signal(id);
     }

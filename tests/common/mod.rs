@@ -406,7 +406,8 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// start of the memory. Command 8 (WritableEvent) gives a copy handle to the
 /// writable side of the event of the session. Command 9 (WriteMapped) takes
 /// a u64 address and writes 4 bytes there through the mapping of the
-/// service. It has no other command.
+/// service. Command 10 (KeepTransferMemory) takes a copy handle to transfer
+/// memory and keeps the memory. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -492,6 +493,18 @@ impl AddOne {
         Ok(Reply::default())
     }
 
+    fn keep_transfer_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let handle = *request.copy_handles.first().ok_or_else(|| {
+            Error::Unsupported("smac:t KeepTransferMemory with no copy handle".to_string())
+        })?;
+        context.keep_transfer_memory(handle)?;
+        Ok(Reply::default())
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -548,6 +561,11 @@ impl Service for AddOne {
             id: 9,
             name: "WriteMapped",
             handler: AddOne::write_mapped,
+        },
+        Command {
+            id: 10,
+            name: "KeepTransferMemory",
+            handler: AddOne::keep_transfer_memory,
         },
     ];
 }
