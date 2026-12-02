@@ -107,6 +107,10 @@ pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 /// writable event. W0 returns a Result code.
 pub const SVC_SIGNAL_EVENT: u16 = 0x11;
 
+/// svcClearEvent (`svc 0x12` in libnx svc.s): W0 is the handle of the
+/// writable or the readable side of an event. W0 returns a Result code.
+pub const SVC_CLEAR_EVENT: u16 = 0x12;
+
 /// svcResetSignal (`svc 0x17` in libnx svc.s): W0 is the handle of a
 /// readable event. W0 returns a Result code.
 pub const SVC_RESET_SIGNAL: u16 = 0x17;
@@ -619,6 +623,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_CREATE_TRANSFER_MEMORY => "CreateTransferMemory",
         SVC_RESET_SIGNAL => "ResetSignal",
         SVC_SIGNAL_EVENT => "SignalEvent",
+        SVC_CLEAR_EVENT => "ClearEvent",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
@@ -1967,6 +1972,26 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    /// svcClearEvent: clears the event of the writable or the readable
+    /// handle in W0, whether it is signaled or not. As in Eden
+    /// (svc_event.cpp, ClearEvent), another handle gives InvalidHandle.
+    fn clear_event(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let event = self
+            .handles
+            .writable_event(handle)
+            .or_else(|| self.handles.readable_event(handle));
+        let result = match event {
+            None => RESULT_INVALID_HANDLE,
+            Some(id) => {
+                self.events.reset(id);
+                RESULT_SUCCESS
+            }
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     /// svcResetSignal: clears the readable event of the handle in W0. As in
     /// Eden (KReadableEvent::Reset), an event that is not signaled gives
     /// InvalidState; another handle gives InvalidHandle.
@@ -2188,6 +2213,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(vcpu)?,
             SVC_RESET_SIGNAL => self.reset_signal(vcpu)?,
             SVC_SIGNAL_EVENT => self.signal_event(vcpu)?,
+            SVC_CLEAR_EVENT => self.clear_event(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,

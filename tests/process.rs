@@ -730,7 +730,9 @@ guest_program!(
 // Gets a session to smac:t, the writable side of its event (WritableEvent,
 // 8) in X21 and the readable side (Event, 3) in X22, signals the writable
 // side (X23, the Result), waits for the readable side with a timeout of 0
-// (X24, the Result), and signals the readable side (X25, the Result).
+// (X24, the Result), and signals the readable side (X25, the Result). Then
+// it clears the readable side (X26), waits again (X27), clears the
+// writable side (X28) and clears the session handle (X29).
 guest_program!(
     signal_an_event,
     "    adr  x1, 9f",
@@ -774,6 +776,20 @@ guest_program!(
     "    mov  w0, w22",
     "    svc  #0x11",
     "    mov  x25, x0",
+    "    mov  w0, w22",
+    "    svc  #0x12",
+    "    mov  x26, x0",
+    "    mov  x1, x19",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x27, x0",
+    "    mov  w0, w21",
+    "    svc  #0x12",
+    "    mov  x28, x0",
+    "    mov  w0, w20",
+    "    svc  #0x12",
+    "    mov  x29, x0",
     "    svc  #0x07",
     // A CMIF request of command W12 with no input to the session X20.
     "7:  mov  w10, #4",
@@ -2518,14 +2534,17 @@ mod needs_vm {
     }
 
     /// svcSignalEvent signals the writable side of an event, and the
-    /// readable side gives InvalidHandle.
+    /// readable side gives InvalidHandle. svcClearEvent clears either
+    /// side, and another handle gives InvalidHandle.
     #[test]
-    fn signal_event_signals_a_writable_event() {
+    fn signal_event_and_clear_event_change_an_event() {
         let run = run_nro(&nro(super::signal_an_event())).unwrap();
         let registers = run.result.unwrap();
         assert_ne!(registers.x[21], registers.x[22]);
         // ResultSuccess, ResultSuccess, then InvalidHandle.
         assert_eq!(registers.x[23..26], [0, 0, 0xe401]);
+        // ResultSuccess, TimedOut, ResultSuccess, then InvalidHandle.
+        assert_eq!(registers.x[26..30], [0, 0xea01, 0, 0xe401]);
     }
 
     /// A service writes transfer memory through its own mapping, also
