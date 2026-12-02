@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
@@ -81,11 +82,23 @@ enum Device {
     NvhostCtrlGpu,
 }
 
+impl Device {
+    fn path(self) -> &'static str {
+        match self {
+            Device::Nvmap => "/dev/nvmap",
+            Device::NvhostCtrl => "/dev/nvhost-ctrl",
+            Device::NvhostCtrlGpu => "/dev/nvhost-ctrl-gpu",
+        }
+    }
+}
+
 /// A session to nvdrv. Clones of the session share it.
 pub struct NvDrv {
     nvmap: Nvmap,
     devices: BTreeMap<u32, Device>,
     next_fd: u32,
+    /// The events of QueryEvent, by file and event ID.
+    events: BTreeMap<(u32, u32), EventId>,
 }
 
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
@@ -101,6 +114,7 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
         nvmap: nvmap.clone(),
         devices: BTreeMap::new(),
         next_fd: 0,
+        events: BTreeMap::new(),
     }
 }
 
@@ -445,13 +459,9 @@ impl NvDrv {
             None
         };
         let unimplemented = || {
-            let path = match device {
-                Device::Nvmap => "/dev/nvmap",
-                Device::NvhostCtrl => "/dev/nvhost-ctrl",
-                Device::NvhostCtrlGpu => "/dev/nvhost-ctrl-gpu",
-            };
             Err(Error::Unimplemented(format!(
-                "nvdrv {path} ioctl {number:#x}{}",
+                "nvdrv {} ioctl {number:#x}{}",
+                device.path(),
                 if inline_output { " through Ioctl3" } else { "" }
             )))
         };
@@ -652,6 +662,40 @@ impl NvDrv {
 }
 
 impl NvDrv {
+    /// QueryEvent (4, Switchbrew NV_services): takes a file and a u32 event
+    /// ID, and gives a copy handle to the event and an NvResult.
+    /// /dev/nvhost-ctrl-gpu has events 1 and 2, as in Eden
+    /// (nvhost_ctrl_gpu.cpp, QueryEvent: 1 is its error notifier); Smac
+    /// signals neither. Other devices and IDs give an error that names
+    /// them.
+    fn query_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let fd = input_u32("QueryEvent", request, 0)?;
+        let id = input_u32("QueryEvent", request, 4)?;
+        let device = self.devices.get(&fd).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "nvdrv QueryEvent on the file {fd}, which is not open"
+            ))
+        })?;
+        if !matches!((device, id), (Device::NvhostCtrlGpu, 1 | 2)) {
+            return Err(Error::Unimplemented(format!(
+                "nvdrv QueryEvent {id} of {}",
+                device.path()
+            )));
+        }
+        let event = *self
+            .events
+            .entry((fd, id))
+            .or_insert_with(|| context.create_event());
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..reply(&[NV_SUCCESS])
+        })
+    }
+
     /// SetGraphicsFirmwareMemoryMarginEnabled (13, [8.0.0+], Switchbrew
     /// NV_services page): takes a u8 bool. Eden gives success and no output
     /// (nvdrv_interface.cpp). Smac gives the GPU firmware no memory, so the
@@ -692,6 +736,11 @@ impl Service for NvDrv {
             handler: NvDrv::initialize,
         },
         Command {
+            id: 4,
+            name: "QueryEvent",
+            handler: NvDrv::query_event,
+        },
+        Command {
             id: 12,
             name: "Ioctl3",
             handler: NvDrv::ioctl3,
@@ -715,11 +764,7 @@ mod tests {
     }
 
     fn nvdrv() -> NvDrv {
-        NvDrv {
-            nvmap: Nvmap::default(),
-            devices: BTreeMap::new(),
-            next_fd: 0,
-        }
+        session(&Nvmap::default())
     }
 
     /// An Open request of `path`, in a send buffer at 0x1000 of `context`.
@@ -871,6 +916,52 @@ mod tests {
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         assert_eq!(context.warnings.len(), 1);
         context.regions.pop().unwrap().1
+    }
+
+    /// The GPU control device has events 1 and 2, one for each ID.
+    #[test]
+    fn the_gpu_control_device_has_two_events() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        for path in ["/dev/nvhost-ctrl-gpu", "/dev/nvmap"] {
+            context.regions.clear();
+            let open = open_request(&mut context, path);
+            crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        }
+        let query = |fd: u32, id: u32| Request {
+            message_type: 4,
+            command: 4,
+            data: [fd, id]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..Request::default()
+        };
+        for (id, event) in [(1, 0), (2, 1), (1, 0)] {
+            let reply =
+                crate::service::Session::invoke(&mut nvdrv, &mut context, &query(0, id)).unwrap();
+            assert_eq!(
+                reply.copy_handles,
+                [crate::service::testing::event_handle(EventId(event))]
+            );
+            assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        }
+        for (fd, id, error) in [
+            (
+                0,
+                3,
+                "unimplemented nvdrv QueryEvent 3 of /dev/nvhost-ctrl-gpu",
+            ),
+            (1, 1, "unimplemented nvdrv QueryEvent 1 of /dev/nvmap"),
+            (
+                2,
+                1,
+                "unsupported: nvdrv QueryEvent on the file 2, which is not open",
+            ),
+        ] {
+            let result = crate::service::Session::invoke(&mut nvdrv, &mut context, &query(fd, id));
+            assert_eq!(result.unwrap_err().to_string(), error);
+        }
     }
 
     /// GetEngineInfo gives the size that the engines need, then the
