@@ -527,6 +527,35 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
     }
 
+    /// Command 315 (CreateNativeWindowAliasImagePool in Lichii): takes the
+    /// u32 ID of a native image pool (command 429) and a u32 count, and
+    /// marks the pool as a pool of window images; Lichii uses the mark to
+    /// present the images (nx2_gsv.h, ConfigureWindowImagePool). The null
+    /// GPU presents no picture, so Smac keeps no mark. It gives success and
+    /// no output, with a warning, and an error for an ID that command 429
+    /// did not give; Lichii ignores such an ID.
+    fn create_window_image_pool(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(_count)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<4>(4),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 315 with {} bytes of input, not 8",
+                request.data.len()
+            )));
+        };
+        if id == 0 || id >= self.graphics.native.lock().next_image {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 315 with the unknown native image {id}"
+            )));
+        }
+        undocumented(context, "GraphicsSupervisor 315", Vec::new())
+    }
+
     /// Command 435 (CalculateNativeImageSize in Lichii): takes the
     /// preference of an image and a u32 count, as command 1510, and gives
     /// the u64 size of the count of images, with a count of 0 as 1
@@ -703,6 +732,11 @@ impl Service for GraphicsSupervisor {
             id: 423,
             name: "BindNativeGpuMemory (Lichii's name)",
             handler: GraphicsSupervisor::bind_native_gpu_memory,
+        },
+        Command {
+            id: 315,
+            name: "CreateNativeWindowAliasImagePool (Lichii's name)",
+            handler: GraphicsSupervisor::create_window_image_pool,
         },
         Command {
             id: 429,
@@ -2309,6 +2343,15 @@ mod tests {
             assert_eq!(reply.data, id.to_le_bytes());
         }
         assert!(Session::invoke(&mut supervisor, &mut context, &image(1, 9)).is_err());
+        // Command 315 takes the images of command 429.
+        let pool = |id: u32| Request {
+            data: [id, 3].iter().flat_map(|word| word.to_le_bytes()).collect(),
+            ..tipc(315)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &pool(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(Session::invoke(&mut supervisor, &mut context, &pool(6)).is_err());
+        assert!(Session::invoke(&mut supervisor, &mut context, &pool(0)).is_err());
     }
 
     #[test]
