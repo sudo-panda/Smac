@@ -462,11 +462,24 @@ impl UserMemory for ProcessMemory<'_> {
         )
     }
 
+    /// The pages must be memory of the process in the memory map, not free
+    /// or outside the address space, as the page of the kernel code is.
     fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
         let invalid = Error::InvalidUserWrite {
             va,
             len: bytes.len() as u64,
         };
+        let end = va.checked_add(bytes.len() as u64).ok_or(invalid.clone())?;
+        let map = lock(&self.map);
+        let mut address = va;
+        while address < end {
+            let info = map.query(address);
+            if matches!(info.state, MemoryState::FREE | MemoryState::INACCESSIBLE) {
+                return Err(invalid);
+            }
+            address = info.address.saturating_add(info.size);
+        }
+        drop(map);
         self.each_page(
             va,
             bytes.len(),

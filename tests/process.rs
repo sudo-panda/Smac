@@ -811,6 +811,56 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// Gets a session to smac:t and sends WriteMapped (9) with the address
+// after label 7.
+guest_program!(
+    write_through_a_service,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF WriteMapped: type 4, 10 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #10",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    adr  x11, 7f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "7:  .quad 0x4000000          // KERNEL_CODE",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
 // RegisterClient with TIPC, then GetServiceHandle of each name after label
 // 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
 // the OR of the Results.
@@ -2531,6 +2581,21 @@ mod needs_vm {
         run.result.unwrap();
         assert_eq!(run.warnings, ["smac:t warns 7"]);
         assert!(run.debug_output.is_empty());
+    }
+
+    /// A service cannot write the page of the kernel code through its own
+    /// mapping: the page is outside the address space of the process.
+    #[test]
+    fn a_service_cannot_write_the_kernel_page() {
+        let run = run_nro(&nro(super::write_through_a_service())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            Error::InvalidUserWrite {
+                va: smac::layout::KERNEL_CODE,
+                len: 4
+            }
+            .to_string()
+        );
     }
 
     /// svcSignalEvent signals the writable side of an event, and the

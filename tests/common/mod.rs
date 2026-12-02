@@ -404,7 +404,9 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// the warning "smac:t warns <u32>". Command 7 (WriteTransferMemory) takes
 /// a u32 and a copy handle to transfer memory, and writes the u32 at the
 /// start of the memory. Command 8 (WritableEvent) gives a copy handle to the
-/// writable side of the event of the session. It has no other command.
+/// writable side of the event of the session. Command 9 (WriteMapped) takes
+/// a u64 address and writes 4 bytes there through the mapping of the
+/// service. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -480,6 +482,16 @@ impl AddOne {
         Ok(Reply::default())
     }
 
+    fn write_mapped(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let address = request.bytes::<8>(0).map(u64::from_le_bytes).unwrap_or(0);
+        context.write_mapped(address, &[0x5a; 4])?;
+        Ok(Reply::default())
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -531,6 +543,11 @@ impl Service for AddOne {
             id: 8,
             name: "WritableEvent",
             handler: AddOne::writable_event,
+        },
+        Command {
+            id: 9,
+            name: "WriteMapped",
+            handler: AddOne::write_mapped,
         },
     ];
 }
