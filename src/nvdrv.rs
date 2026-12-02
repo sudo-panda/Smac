@@ -746,7 +746,7 @@ impl NvDrv {
                     self.bind_channel(fd, &argument)?
                 }
                 (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
-                    self.syncpoint_shim(context, fd, &mut argument)
+                    self.syncpoint_shim(context, fd, &mut argument)?
                 }
                 (Device::NvhostAsGpu, None) if number == AS_GET_VA_REGIONS => {
                     self.va_regions(fd, &mut argument, &mut [])
@@ -993,19 +993,30 @@ impl NvDrv {
     /// address space; Smac gives the same address, with a warning.
     /// A file without an address space gives the NvResult NotSupported, as
     /// Lichii gives.
-    fn syncpoint_shim(&mut self, context: &mut dyn Context, fd: u32, argument: &mut [u8]) -> u32 {
+    fn syncpoint_shim(
+        &mut self,
+        context: &mut dyn Context,
+        fd: u32,
+        argument: &mut [u8],
+    ) -> Result<u32, Error> {
         let Some(space) = self.address_spaces.get(&fd) else {
-            return NV_NOT_SUPPORTED;
+            return Ok(NV_NOT_SUPPORTED);
         };
+        let page = space.end.checked_sub(SMALL_PAGE_SIZE).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "nvdrv sync point shim of an address space that ends at {:#x}, below one page",
+                space.end
+            ))
+        })?;
         context.warn(
             "nvdrv /dev/nvhost-as-gpu sync point shim (0x8010410b) has no public \
              documentation; Smac gives the place of Lichii"
                 .to_string(),
         );
-        argument[0..8].copy_from_slice(&(space.end - SMALL_PAGE_SIZE).to_le_bytes());
+        argument[0..8].copy_from_slice(&page.to_le_bytes());
         argument[8..12].copy_from_slice(&4_u32.to_le_bytes());
         argument[12..16].copy_from_slice(&SHIM_SYNCPOINTS.to_le_bytes());
-        NV_SUCCESS
+        Ok(NV_SUCCESS)
     }
 
     /// GET_VA_REGIONS of the address space of `fd`: the argument is a u64
@@ -1901,20 +1912,37 @@ mod tests {
         let mut nvdrv = nvdrv();
         let mut argument = [0; 0x10];
         assert_eq!(
-            nvdrv.syncpoint_shim(&mut context, 3, &mut argument),
+            nvdrv
+                .syncpoint_shim(&mut context, 3, &mut argument)
+                .unwrap(),
             NV_NOT_SUPPORTED
         );
         let mut initialize = [0; 0x28];
         initialize[16..24].copy_from_slice(&0x10_0000_u64.to_le_bytes());
         initialize[24..32].copy_from_slice(&0x80_0000_0000_u64.to_le_bytes());
         nvdrv.initialize_address_space(3, &initialize).unwrap();
-        nvdrv.syncpoint_shim(&mut context, 3, &mut argument);
+        nvdrv
+            .syncpoint_shim(&mut context, 3, &mut argument)
+            .unwrap();
         assert_eq!(argument[0..8], 0x80_ffff_f000_u64.to_le_bytes());
         assert_eq!(argument[8..16], [4, 0, 0, 0, 192, 0, 0, 0]);
         initialize[32..40].copy_from_slice(&0x4_0000_0000_u64.to_le_bytes());
         nvdrv.initialize_address_space(4, &initialize).unwrap();
-        nvdrv.syncpoint_shim(&mut context, 4, &mut argument);
+        nvdrv
+            .syncpoint_shim(&mut context, 4, &mut argument)
+            .unwrap();
         assert_eq!(argument[0..8], 0x7f_ffff_f000_u64.to_le_bytes());
+        // An address space that ends below one page has no shim.
+        let mut small = [0; 0x28];
+        small[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        small[24..32].copy_from_slice(&0x10_u64.to_le_bytes());
+        small[32..40].copy_from_slice(&0x8_u64.to_le_bytes());
+        nvdrv.initialize_address_space(5, &small).unwrap();
+        assert!(
+            nvdrv
+                .syncpoint_shim(&mut context, 5, &mut argument)
+                .is_err()
+        );
         assert_eq!(context.warnings.len(), 2);
     }
 

@@ -522,7 +522,11 @@ impl GraphicsSupervisor {
             )));
         }
         let id = native.next_image.max(1);
-        native.next_image = id + count.max(1);
+        native.next_image = id.checked_add(count.max(1)).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 429 with {count} images, more than the IDs after {id}"
+            ))
+        })?;
         drop(native);
         undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
     }
@@ -567,7 +571,11 @@ impl GraphicsSupervisor {
     ) -> Result<Reply, Error> {
         let (preference, count) = image_preference(request, 435)?;
         let (size, _) = image_layout(&preference, 435)?;
-        let total = size * u64::from(count.max(1));
+        let total = size.checked_mul(u64::from(count.max(1))).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 435 with {count} images of {size:#x} bytes, more than 64 bits"
+            ))
+        })?;
         undocumented(
             context,
             "GraphicsSupervisor 435",
@@ -1140,18 +1148,18 @@ impl GpuSession {
                 request.data.len()
             )));
         };
-        if last < first {
+        let Some(size) = last.checked_sub(first).and_then(|size| size.checked_add(1)) else {
             return Err(Error::Unsupported(format!(
-                "GpuSession 101 with the last address {last:#x} before the first {first:#x}"
+                "GpuSession 101 with the first address {first:#x} and the last {last:#x}"
             )));
-        }
+        };
         let mut state = self.lock();
         let handle = state
             .memory
             .last_key_value()
             .map_or(1, |(handle, _)| handle + 1);
-        state.memory.insert(handle, (first, last - first + 1));
-        self.mappings.map(first, last - first + 1, first);
+        state.memory.insert(handle, (first, size));
+        self.mappings.map(first, size, first);
         drop(state);
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
@@ -1182,17 +1190,23 @@ impl GpuSession {
             )));
         };
         let state = self.lock();
-        let &(address, _) = state.memory.get(&handle).ok_or_else(|| {
+        let &(address, memory_size) = state.memory.get(&handle).ok_or_else(|| {
             Error::Unsupported(format!(
                 "GpuSession 211 with the unknown memory handle {handle}"
             ))
         })?;
-        if last < first {
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        let Some(size) = size.filter(|&size| {
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= memory_size)
+        }) else {
             return Err(Error::Unsupported(format!(
-                "GpuSession 211 with the last address {last:#x} before the first {first:#x}"
+                "GpuSession 211 of {first:#x} to {last:#x} at the offset {offset:#x} of memory \
+                 {handle}, which has {memory_size:#x} bytes"
             )));
-        }
-        self.mappings.map(first, last - first + 1, address + offset);
+        };
+        self.mappings.map(first, size, address + offset);
         drop(state);
         let event = self.event_of_id(context, slot, 211)?;
         context.signal_event(event);
@@ -2130,7 +2144,7 @@ mod tests {
         let error = Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x1000)).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unsupported: GpuSession 101 with the last address 0x1000 before the first 0x2000"
+            "unsupported: GpuSession 101 with the first address 0x2000 and the last 0x1000"
         );
     }
 
@@ -2169,6 +2183,39 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 211 with the unknown memory handle 2"
         );
+    }
+
+    /// Ranges of GPU memory that do not fit give errors.
+    #[test]
+    fn gpu_memory_ranges_that_do_not_fit_give_errors() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        assert!(Session::invoke(&mut gpu, &mut context, &create(0, u64::MAX)).is_err());
+        Session::invoke(&mut gpu, &mut context, &create(0x2000_0000, 0x2000_3fff)).unwrap();
+        let map = |offset: u64, last: u64| {
+            let mut data = vec![0; 0x48];
+            data[4..12].copy_from_slice(&0x8000_0000_u64.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[20..24].copy_from_slice(&1_u32.to_le_bytes());
+            data[24..32].copy_from_slice(&offset.to_le_bytes());
+            Request { data, ..tipc(211) }
+        };
+        // 0x4000 bytes from the offset 0 fit; from the offset 0x1000 not.
+        Session::invoke(&mut gpu, &mut context, &map(0, 0x8000_3fff)).unwrap();
+        let error = Session::invoke(&mut gpu, &mut context, &map(0x1000, 0x8000_3fff));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: GpuSession 211 of 0x80000000 to 0x80003fff at the offset 0x1000 of \
+             memory 1, which has 0x4000 bytes"
+        );
+        assert!(Session::invoke(&mut gpu, &mut context, &map(u64::MAX, 0x8000_0000)).is_err());
     }
 
     /// Graphics devices get the IDs 1 to 63, then OutOfResource.
@@ -2281,6 +2328,19 @@ mod tests {
             let reply = Session::invoke(&mut supervisor, &mut context, &size).unwrap();
             assert_eq!(reply.data, (images * 80 * 64 * 720_u64).to_le_bytes());
         }
+        // Images whose total size does not fit in 64 bits: the largest image
+        // times 0xffff_ffff images.
+        preference[2] = u32::MAX;
+        preference[4] = 8;
+        preference[5] = 4096;
+        preference[6] = 5;
+        preference[16] = u32::MAX;
+        let size = Request {
+            message_type: 16 + 435,
+            command: 435,
+            ..request(&preference)
+        };
+        assert!(Session::invoke(&mut supervisor, &mut context, &size).is_err());
     }
 
     /// Native memory gets the IDs 1, 2 and so on.
@@ -2343,6 +2403,12 @@ mod tests {
             assert_eq!(reply.data, id.to_le_bytes());
         }
         assert!(Session::invoke(&mut supervisor, &mut context, &image(1, 9)).is_err());
+        let error = Session::invoke(&mut supervisor, &mut context, &image(u32::MAX, 1));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: GraphicsSupervisor 429 with 4294967295 images, more than the IDs \
+             after 6"
+        );
         // Command 315 takes the images of command 429.
         let pool = |id: u32| Request {
             data: [id, 3].iter().flat_map(|word| word.to_le_bytes()).collect(),

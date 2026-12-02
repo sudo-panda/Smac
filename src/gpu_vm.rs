@@ -40,7 +40,11 @@ impl AddressSpace {
     /// The address space of INITIALIZE_EX, with `big_page_size` (0 for the
     /// default), and `start`, `end` and `split` (a start of 0 for the
     /// default range). `None` for a big page size that Eden rejects with
-    /// the NvResult BadValue: not a power of two, or not 64 KiB or 128 KiB.
+    /// the NvResult BadValue: not a power of two, or not 64 KiB or 128 KiB;
+    /// and for a range whose start is not below its end, whose split is not
+    /// between them, or whose end with the big pages after it does not fit
+    /// in 64 bits. Eden does not check the range, whose pages would then
+    /// make no sense.
     ///
     /// A split of 0 gives small pages from the start to the end, and big
     /// pages in the 4 GiB after the end, as Lichii does: it says that Switch
@@ -67,10 +71,10 @@ impl AddressSpace {
             space.end = end;
             if split == 0 {
                 space.split = end;
-                space.end = end + BIG_PAGES_WITHOUT_SPLIT;
+                space.end = end.checked_add(BIG_PAGES_WITHOUT_SPLIT)?;
             }
         }
-        Some(space)
+        (space.start < space.split && space.split <= space.end).then_some(space)
     }
 }
 
@@ -160,6 +164,15 @@ mod tests {
         );
         let space = AddressSpace::new(0x10000, 0, 0, 0).unwrap();
         assert_eq!((space.big_page_size, space.start), (0x10000, 0x400_0000));
+    }
+
+    #[test]
+    fn a_range_holds_its_split() {
+        assert!(AddressSpace::new(0, 0x10_0000, 0, 0).is_none());
+        assert!(AddressSpace::new(0, 0x10_0000, 0x20_0000, 0x30_0000).is_none());
+        assert!(AddressSpace::new(0, 0x10_0000, 0x20_0000, 0x8_0000).is_none());
+        assert!(AddressSpace::new(0, 0x10_0000, u64::MAX, 0).is_none());
+        assert!(AddressSpace::new(0, 0x10_0000, 0x20_0000, 0x20_0000).is_some());
     }
 
     #[test]
