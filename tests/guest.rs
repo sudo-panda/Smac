@@ -547,6 +547,7 @@ mod needs_vm {
             syndrome,
             address,
             pc,
+            ..
         } = error
         else {
             panic!("unexpected result: {error}");

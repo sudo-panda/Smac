@@ -1131,6 +1131,22 @@ guest_program!(
     "3:  nop",
 );
 
+// A read of address 0 in a frame chain: X29 points to a frame record whose
+// return address is label 1, with no next record. X30 is label 2. Labels 1
+// and 2 follow the read, 4 bytes apart.
+guest_program!(
+    fault_in_a_frame_chain,
+    "    sub  sp, sp, #0x20",
+    "    adr  x10, 1f",
+    "    stp  xzr, x10, [sp]",
+    "    mov  x29, sp",
+    "    adr  x30, 2f",
+    "    mov  x9, #0",
+    "    ldr  x0, [x9]",
+    "1:  nop",
+    "2:  nop",
+);
+
 // svcBreak with X30 equal to the return address of the first frame
 // record (label 1), as after a function saved X30 in its record.
 guest_program!(
@@ -2886,6 +2902,27 @@ mod needs_vm {
         let error = run.result.unwrap_err().to_string();
         let places = error.split("; at ").nth(1).unwrap();
         assert_eq!(places.split(" <- ").count(), 2, "{places}");
+    }
+
+    /// The error of a guest exception names the instruction that took it,
+    /// then the calls of X30 and of the frame record: with the read at R,
+    /// X30 gives R + 4 and the record R.
+    #[test]
+    fn an_exception_names_the_calls_of_the_frame_chain() {
+        let bytes = nro(super::fault_in_a_frame_chain());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).expect(&error);
+        let offsets: Vec<u64> = places
+            .split(" <- ")
+            .map(|place| {
+                let offset = place.strip_prefix("nro+0x").expect(place);
+                u64::from_str_radix(offset, 16).unwrap()
+            })
+            .collect();
+        let read = offsets[0];
+        assert_eq!(offsets, [read, read + 4, read]);
     }
 
     #[test]

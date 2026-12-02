@@ -36,12 +36,15 @@ pub enum Error {
     },
     /// The guest took an exception at EL1, and the vector table entry
     /// `entry` (see `crate::vectors`) made a host call. The syndrome, the
-    /// address and PC come from ESR_EL1, FAR_EL1 and ELR_EL1.
+    /// address and PC come from ESR_EL1, FAR_EL1 and ELR_EL1. `places`
+    /// names PC and the calls of the thread, if the handler knows them
+    /// (`HostCallHandler::exception_places`).
     GuestException {
         entry: u16,
         syndrome: u64,
         address: u64,
         pc: u64,
+        places: Vec<String>,
     },
     /// The vCPU stopped for a reason other than an exception.
     UnexpectedExit { exit: Exit, pc: u64 },
@@ -185,6 +188,7 @@ impl fmt::Display for Error {
                 syndrome,
                 address,
                 pc,
+                places,
             } => {
                 let offset = u64::from(*entry) * vectors::ENTRY_SIZE;
                 write!(
@@ -195,7 +199,11 @@ impl fmt::Display for Error {
                     Syndrome(*syndrome).exception_class()
                 )?;
                 // A stage 1 fault: the guest took it at EL1.
-                write_abort(f, "", Syndrome(*syndrome), *address)
+                write_abort(f, "", Syndrome(*syndrome), *address)?;
+                if !places.is_empty() {
+                    write!(f, "; at {}", places.join(" <- "))?;
+                }
+                Ok(())
             }
             Error::UnexpectedExit { exit, pc } => {
                 write!(f, "unexpected vCPU exit {exit:?} at PC {pc:#x}")
@@ -422,6 +430,7 @@ mod tests {
             syndrome: 0x9600_0007,
             address: 0x4000_3008,
             pc: 0x4000_0008,
+            places: Vec::new(),
         };
         assert_eq!(
             load.to_string(),
@@ -436,6 +445,7 @@ mod tests {
             syndrome: 0x9600_0410,
             address: 0x1234,
             pc: 0x4000_0004,
+            places: Vec::new(),
         };
         assert_eq!(
             external.to_string(),
@@ -447,11 +457,12 @@ mod tests {
             syndrome: 0xf200_0003,
             address: 0,
             pc: 0x4000_0000,
+            places: vec!["main+0x10".to_string(), "main+0x4".to_string()],
         };
         assert_eq!(
             breakpoint.to_string(),
             "guest synchronous exception at the current EL with SP_ELx (vector offset 0x200): \
-             EC 0x3c, syndrome 0xf2000003, PC 0x40000000"
+             EC 0x3c, syndrome 0xf2000003, PC 0x40000000; at main+0x10 <- main+0x4"
         );
     }
 

@@ -1478,7 +1478,8 @@ impl<M: UserMemory> Kernel<M> {
         let address = vcpu.reg(Reg::x(1))?;
         let size = vcpu.reg(Reg::x(2))?.min(BREAK_DATA_LIMIT);
         let data = read_user_bytes(&self.memory, address, size).unwrap_or_default();
-        let places = self.stop_site(vcpu)?;
+        let svc = vcpu.sys_reg(SysReg::ELR_EL1)?.wrapping_sub(4);
+        let places = self.stop_site(vcpu, svc)?;
         Err(Error::Break {
             reason,
             data,
@@ -1486,8 +1487,9 @@ impl<M: UserMemory> Kernel<M> {
         })
     }
 
-    /// The places of the thread at an SVC, by `Modules::describe`: the svc
-    /// (ELR_EL1 - 4), the call that X30 returns to, then the call of each
+    /// The places of the thread that stopped at the instruction `at`, by
+    /// `Modules::describe`: `at`, the call that X30 returns to, then the
+    /// call of each
     /// frame record of the chain from X29 (a frame record is the old X29
     /// and X30: AAPCS64, Procedure Call Standard for the Arm 64-bit
     /// Architecture). A call is 4 bytes before its return address. X30 is
@@ -1495,8 +1497,7 @@ impl<M: UserMemory> Kernel<M> {
     /// there. The chain ends at `FRAME_LIMIT` return addresses, or at a
     /// frame pointer that is 0, not aligned to 8, not above the last one,
     /// or that EL0 cannot read.
-    fn stop_site(&self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
-        let pc = vcpu.sys_reg(SysReg::ELR_EL1)?;
+    fn stop_site(&self, vcpu: &Vcpu<'_>, at: u64) -> Result<Vec<String>, Error> {
         let link = vcpu.reg(Reg::x(30))?;
         let mut returns = vec![link];
         let mut frame = vcpu.reg(Reg::x(29))?;
@@ -1514,11 +1515,20 @@ impl<M: UserMemory> Kernel<M> {
         if returns.get(1) == Some(&link) {
             returns.remove(0);
         }
-        Ok(std::iter::once(pc)
-            .chain(returns)
+        let calls = returns
+            .into_iter()
             .filter(|&address| address != 0)
-            .map(|address| self.modules.describe(address.wrapping_sub(4)))
+            .map(|address| address.wrapping_sub(4));
+        Ok(std::iter::once(at)
+            .chain(calls)
+            .map(|address| self.modules.describe(address))
             .collect())
+    }
+
+    /// The places of the thread at a guest exception: the instruction at
+    /// ELR_EL1, which took it, and the calls of `stop_site`.
+    pub fn exception_site(&self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        self.stop_site(vcpu, vcpu.sys_reg(SysReg::ELR_EL1)?)
     }
 
     /// Gives the reports of the kernel the modules of the process.
@@ -2698,6 +2708,10 @@ fn read_user_bytes(memory: &impl UserMemory, address: u64, size: u64) -> Result<
 impl<M: UserMemory> HostCallHandler for Kernel<M> {
     fn host_call(&mut self, _vcpu: &mut Vcpu<'_>, immediate: u16) -> Result<Control, Error> {
         Err(Error::UnimplementedHostCall { immediate })
+    }
+
+    fn exception_places(&mut self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        self.exception_site(vcpu)
     }
 
     /// The SVCs of a process that runs on one vCPU, as the main thread on
