@@ -207,6 +207,35 @@ fn get_characteristics(
     Ok(NV_SUCCESS)
 }
 
+/// NVGPU_GPU_IOCTL_GET_TPC_MASKS of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services): 0x18 bytes, read and write.
+const GET_TPC_MASKS_3: u32 = 0xc018_4706;
+
+/// The TPC mask that Eden and Lichii give: two TPCs, those of the Switch 1
+/// (nvhost_ctrl_gpu.cpp, GetTPCMasks3).
+const TPC_MASK: u32 = 3;
+
+/// GetTpcMasks of /dev/nvhost-ctrl-gpu through Ioctl3. The argument is
+/// the u32 size and the u64 address of the mask buffer of the client, then
+/// the u32 mask (Eden nvhost_ctrl_gpu.h, IoctlGpuGetTpcMasksArgs). As Eden
+/// and Lichii, Smac gives the mask 3 if the size is not 0, and the mask in
+/// the first u32 of the second output. The mask of the Switch 2 GPU has no
+/// public documentation, so it gives a warning.
+fn get_tpc_masks(context: &mut dyn Context, argument: &mut [u8], inline: &mut [u8]) -> u32 {
+    context.warn(
+        "nvdrv /dev/nvhost-ctrl-gpu GetTpcMasks: the Switch 2 GPU has no public \
+         documentation; Smac gives the mask of Eden and Lichii"
+            .to_string(),
+    );
+    if argument[0..4] != [0; 4] {
+        argument[0x10..0x14].copy_from_slice(&TPC_MASK.to_le_bytes());
+    }
+    if let Some(first) = inline.get_mut(0..4) {
+        first.copy_from_slice(&argument[0x10..0x14]);
+    }
+    NV_SUCCESS
+}
+
 /// A reply with `values` (u32 each) as its output.
 fn reply(values: &[u32]) -> Reply {
     Reply {
@@ -343,6 +372,9 @@ impl NvDrv {
             (Device::Nvmap, None) => self.nvmap_ioctl(number, &mut argument)?,
             (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_CHARACTERISTICS_3 => {
                 get_characteristics(context, &mut argument, bytes)?
+            }
+            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_TPC_MASKS_3 => {
+                get_tpc_masks(context, &mut argument, bytes)
             }
             _ => return unimplemented(),
         };
@@ -666,6 +698,38 @@ mod tests {
         assert_eq!(block[0xb4..0xb8], 64_u32.to_le_bytes());
         assert!(block[0xa0..0xb4].iter().all(|&byte| byte == 0));
         assert_eq!(context.warnings.len(), 1);
+    }
+
+    /// GetTpcMasks through Ioctl3 gives the mask 3 for a mask buffer.
+    #[test]
+    fn get_tpc_masks_gives_two_tpcs() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(GET_TPC_MASKS_3.to_le_bytes());
+        let ioctl3 = Request {
+            message_type: 4,
+            command: 12,
+            data,
+            sends: vec![buffer(0x2000, 0x18)],
+            receives: vec![buffer(0x3000, 0x18), buffer(0x4000, 4)],
+            ..Request::default()
+        };
+        for (size, mask) in [(0, 0), (4, 3)] {
+            let mut input = vec![0; 0x18];
+            input[0..4].copy_from_slice(&u32::to_le_bytes(size));
+            context.regions.truncate(1);
+            context.regions.push((0x2000, input));
+            context.regions.push((0x3000, vec![0xee; 0x18]));
+            context.regions.push((0x4000, vec![0xee; 4]));
+            let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl3).unwrap();
+            assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+            assert_eq!(context.regions[2].1[0x10..0x14], u32::to_le_bytes(mask));
+            assert_eq!(context.regions[3].1, u32::to_le_bytes(mask));
+        }
     }
 
     #[test]
