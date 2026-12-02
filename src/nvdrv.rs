@@ -24,11 +24,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::event::EventId;
-use crate::gpu_vm::{AddressSpace, SMALL_PAGE_SIZE};
+use crate::gpu_vm::{AddressSpace, GpuMappings, SMALL_PAGE_SIZE};
 use crate::gsv::Graphics;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
+use crate::null_gpu::{self, GpuMemory};
 use crate::service::{Command, Context, Registry, Service};
 use crate::syncpoint::SyncPoints;
 
@@ -83,6 +84,24 @@ impl Nvmap {
     }
 }
 
+/// The guest memory of the null GPU, through a service context: it reads
+/// as the client and writes through the mapping of the service.
+struct ContextMemory<'a>(&'a mut dyn Context);
+
+impl GpuMemory for ContextMemory<'_> {
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        self.0.read(address, bytes)
+    }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.0.write_mapped(address, bytes)
+    }
+
+    fn warn(&mut self, text: String) {
+        self.0.warn(text);
+    }
+}
+
 /// The commands that send an ioctl: Ioctl, Ioctl2 with a second input
 /// buffer, and Ioctl3 with a second output buffer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +139,11 @@ impl Device {
 pub struct NvDrv {
     nvmap: Nvmap,
     syncpoints: SyncPoints,
+    /// The mappings of GPU addresses, through which the null GPU reads and
+    /// writes memory.
+    gpu_mappings: GpuMappings,
+    /// The null GPU state of each channel file.
+    channel_gpus: BTreeMap<u32, null_gpu::Channel>,
     /// The sync point of each file of /dev/nvhost-gpu, which Open
     /// allocates, as Eden does when it opens a channel (nvhost_gpu.cpp).
     channel_syncpoints: BTreeMap<u32, u32>,
@@ -158,6 +182,8 @@ pub fn session(graphics: &Graphics) -> NvDrv {
     NvDrv {
         nvmap: graphics.nvmap.clone(),
         syncpoints: graphics.syncpoints.clone(),
+        gpu_mappings: graphics.gpu_mappings.clone(),
+        channel_gpus: BTreeMap::new(),
         channel_syncpoints: BTreeMap::new(),
         allocated_gpfifos: BTreeSet::new(),
         channel_objects: BTreeMap::new(),
@@ -645,7 +671,7 @@ impl NvDrv {
         let result = if let Some(input) = &inline_input {
             match device {
                 Device::NvhostGpu if number == SUBMIT_GPFIFO2 => {
-                    self.submit_gpfifo(fd, &mut argument, input)?
+                    self.submit_gpfifo(context, fd, &mut argument, input)?
                 }
                 _ => return unimplemented(),
             }
@@ -837,12 +863,13 @@ impl NvDrv {
     /// whose maximum grows by 2 for FENCE_INCREMENT (bit 1) and by the value
     /// of the fence for INCREMENT_VALUE; the flags become 0.
     ///
-    /// The GPU of Smac does not run the entries: the work completes at
-    /// once, and the value of the sync point is its maximum. So a wait for
-    /// a fence of a channel is already over. A wait for another sync point
-    /// gives an error.
+    /// The null GPU runs the entries for their semaphores, and the work
+    /// completes at once: the value of the sync point is its maximum. So a
+    /// wait for a fence of a channel is already over. A wait for another
+    /// sync point gives an error.
     fn submit_gpfifo(
         &mut self,
+        context: &mut dyn Context,
         fd: u32,
         argument: &mut [u8],
         entries: &[u8],
@@ -870,6 +897,12 @@ impl NvDrv {
                 )));
             }
         }
+        let gpu = self.channel_gpus.entry(fd).or_default();
+        gpu.run(
+            &entries[..count * GPFIFO_ENTRY_SIZE],
+            &self.gpu_mappings,
+            &mut ContextMemory(context),
+        )?;
         let syncpoint = self.channel_syncpoints[&fd];
         let mut increment = 0;
         if flags & SUBMIT_FENCE_INCREMENT != 0 {
@@ -1648,7 +1681,9 @@ mod tests {
         // FENCE_INCREMENT on channel 1, whose sync point is 2.
         let mut argument = submit(2, (0, 0));
         assert_eq!(
-            nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap(),
+            nvdrv
+                .submit_gpfifo(&mut context, 1, &mut argument, &entries)
+                .unwrap(),
             NV_SUCCESS
         );
         assert_eq!(argument[12..24], [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
@@ -1656,26 +1691,61 @@ mod tests {
         // INCREMENT_VALUE of 3.
         let mut argument = submit(0x103, (1, 0));
         assert_eq!(
-            nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap(),
+            nvdrv
+                .submit_gpfifo(&mut context, 1, &mut argument, &entries)
+                .unwrap(),
             NV_INVALID_PARAMETER
         );
         let mut argument = submit(0x102, (1, 3));
-        nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap();
+        nvdrv
+            .submit_gpfifo(&mut context, 1, &mut argument, &entries)
+            .unwrap();
         assert_eq!(argument[20..24], 7_u32.to_le_bytes());
         let mut argument = submit(1, (1, 0));
         assert_eq!(
-            nvdrv.submit_gpfifo(0, &mut argument, &entries).unwrap(),
+            nvdrv
+                .submit_gpfifo(&mut context, 0, &mut argument, &entries)
+                .unwrap(),
             NV_SUCCESS
         );
         assert_eq!(argument[16..24], [1, 0, 0, 0, 0, 0, 0, 0]);
         let mut argument = submit(1, (26, 0));
-        assert!(nvdrv.submit_gpfifo(0, &mut argument, &entries).is_err());
+        assert!(
+            nvdrv
+                .submit_gpfifo(&mut context, 0, &mut argument, &entries)
+                .is_err()
+        );
         let mut argument = submit(0, (0, 0));
         assert!(
             nvdrv
-                .submit_gpfifo(0, &mut argument, &entries[..8])
+                .submit_gpfifo(&mut context, 0, &mut argument, &entries[..8])
                 .is_err()
         );
+    }
+
+    /// The null GPU runs the entries of a submission: a semaphore release
+    /// reaches the guest memory.
+    #[test]
+    fn a_submission_runs_its_semaphores() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        // A pushbuffer at GPU 0x8000_0000 (guest 0x2000) that releases 3
+        // at GPU 0x8000_1000 (guest 0x3000): SEMAPHOREA to D, INC_METHOD on
+        // subchannel 6.
+        nvdrv.gpu_mappings.map(0x8000_0000, 0x2000, 0x2000);
+        let words: [u32; 5] = [0x2004_c004, 0, 0x8000_1000, 3, 0x0110_0002];
+        let pushbuffer = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        context.regions.push((0x2000, pushbuffer));
+        context.regions.push((0x3000, vec![0; 4]));
+        let mut entry = 0x8000_0000_u32.to_le_bytes().to_vec();
+        entry.extend((5_u32 << 10).to_le_bytes());
+        let mut argument = [0; 24];
+        argument[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        let result = nvdrv.submit_gpfifo(&mut context, 0, &mut argument, &entry);
+        assert_eq!(result.unwrap(), NV_SUCCESS);
+        assert_eq!(context.regions[2].1, 3_u32.to_le_bytes());
     }
 
     /// A channel has one object of each class of the GPU.

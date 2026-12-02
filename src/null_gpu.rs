@@ -1,0 +1,724 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The null GPU: it runs the GPFIFO entries of a channel for their
+//! semaphores only, and draws nothing. The work completes when it is
+//! submitted.
+//!
+//! The formats are those of the NVIDIA class headers in open-gpu-doc (MIT
+//! licence): the GPFIFO entries, the method headers and the host
+//! semaphores of AMPERE_CHANNEL_GPFIFO_A (classes/host/clc56f.h), the report
+//! semaphores of AMPERE_B (classes/3d/clc797.h) and AMPERE_COMPUTE_B
+//! (classes/compute/clc7c0.h), and the semaphore of AMPERE_DMA_COPY_B
+//! (classes/dma-copy/clc7b5.h).
+//!
+//! The null GPU runs SET_OBJECT, the semaphore releases and the semaphore
+//! acquires that hold already. A write to GPU addresses that are not mapped
+//! goes nowhere, with a warning, as in Eden (video_core/memory_manager.cpp,
+//! WriteBlockImpl moves on for pages that are not mapped). A release with a timestamp, a reduction, a
+//! report and an acquire that does not hold give an error that names them.
+//! It ignores all other methods: they set state, draw, compute or copy, and
+//! the null GPU does none of that, so memory that they write keeps its old
+//! bytes.
+
+use std::collections::HashMap;
+
+use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
+use crate::hv::Error;
+
+/// The guest memory of the null GPU, at guest virtual addresses, and its
+/// warnings.
+pub trait GpuMemory {
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+    fn warn(&mut self, text: String);
+}
+
+/// The method address of SET_OBJECT, in words.
+const SET_OBJECT: u32 = 0;
+/// The host methods are below this method address, in words, on every
+/// subchannel.
+const HOST_METHODS: u32 = 0x40;
+
+/// Host methods, in words (clc56f.h).
+const SEMAPHORE_A: u32 = 0x10 / 4;
+const SEMAPHORE_B: u32 = 0x14 / 4;
+const SEMAPHORE_C: u32 = 0x18 / 4;
+const SEMAPHORE_D: u32 = 0x1c / 4;
+const SEM_ADDR_LO: u32 = 0x5c / 4;
+const SEM_ADDR_HI: u32 = 0x60 / 4;
+const SEM_PAYLOAD_LO: u32 = 0x64 / 4;
+const SEM_PAYLOAD_HI: u32 = 0x68 / 4;
+const SEM_EXECUTE: u32 = 0x6c / 4;
+
+/// The classes of the engines (clc797.h, clc7c0.h and clc7b5.h).
+const AMPERE_B: u32 = 0xc797;
+const AMPERE_COMPUTE_B: u32 = 0xc7c0;
+const AMPERE_DMA_COPY_B: u32 = 0xc7b5;
+
+/// SET_REPORT_SEMAPHORE_A to _D of AMPERE_B and AMPERE_COMPUTE_B, in words.
+const REPORT_SEMAPHORE_A: u32 = 0x1b00 / 4;
+const REPORT_SEMAPHORE_B: u32 = 0x1b04 / 4;
+const REPORT_SEMAPHORE_C: u32 = 0x1b08 / 4;
+const REPORT_SEMAPHORE_D: u32 = 0x1b0c / 4;
+
+/// The semaphore methods of AMPERE_DMA_COPY_B, in words.
+const DMA_SEMAPHORE_A: u32 = 0x240 / 4;
+const DMA_SEMAPHORE_B: u32 = 0x244 / 4;
+const DMA_SEMAPHORE_PAYLOAD: u32 = 0x248 / 4;
+const DMA_LAUNCH: u32 = 0x300 / 4;
+
+/// How the arguments of a method header go to the methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Each argument to the next method.
+    Increasing,
+    /// All arguments to the same method.
+    NonIncreasing,
+    /// The first argument to the method, the others to the next one.
+    IncreaseOnce,
+}
+
+/// A method header whose arguments have not all come.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    subchannel: usize,
+    method: u32,
+    count: u32,
+    mode: Mode,
+    /// The number of arguments that came.
+    done: u32,
+}
+
+/// The state of the null GPU for one channel: the method header that waits
+/// for arguments, the class of each subchannel and the values of the
+/// methods.
+#[derive(Debug, Default)]
+pub struct Channel {
+    pending: Option<Pending>,
+    classes: [u32; 8],
+    /// The value of each host method.
+    host: HashMap<u32, u32>,
+    /// The value of each engine method, by subchannel and method.
+    engine: HashMap<(usize, u32), u32>,
+}
+
+impl Channel {
+    /// Runs the GPFIFO `entries`, 8 bytes each, whose pushbuffers are at
+    /// GPU addresses of `mappings` in `memory`.
+    pub fn run(
+        &mut self,
+        entries: &[u8],
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        for entry in entries.as_chunks::<8>().0 {
+            let entry0 = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+            let entry1 = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            // GP_ENTRY1_LENGTH 30:10; a length of 0 is a control entry
+            // with GP_ENTRY1_OPCODE 7:0, of which NOP is 0.
+            let length = (entry1 >> 10) & 0x1f_ffff;
+            if length == 0 {
+                if entry1 & 0xff != 0 {
+                    return Err(Error::Unsupported(format!(
+                        "GPU control entry with the opcode {:#x}",
+                        entry1 & 0xff
+                    )));
+                }
+                continue;
+            }
+            // GP_ENTRY0_GET 31:2 and GP_ENTRY1_GET_HI 7:0.
+            let address = u64::from(entry0 & !3) | u64::from(entry1 & 0xff) << 32;
+            let words = read_gpu(mappings, memory, address, length as usize * 4)?;
+            for word in words.as_chunks::<4>().0 {
+                self.push(u32::from_le_bytes(*word), mappings, memory)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the next word of a pushbuffer: an argument of the pending
+    /// method header, or a new method header (clc56f.h, NVC56F_DMA_*).
+    fn push(
+        &mut self,
+        word: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        if let Some(mut pending) = self.pending.take() {
+            let method = match pending.mode {
+                Mode::Increasing => pending.method + pending.done,
+                Mode::NonIncreasing => pending.method,
+                Mode::IncreaseOnce => pending.method + pending.done.min(1),
+            };
+            pending.done += 1;
+            if pending.done < pending.count {
+                self.pending = Some(pending);
+            }
+            return self.call(pending.subchannel, method, word, mappings, memory);
+        }
+        // SEC_OP 31:29, METHOD_ADDRESS 11:0, SUBCHANNEL 15:13 and
+        // METHOD_COUNT or IMMD_DATA 28:16.
+        let subchannel = ((word >> 13) & 7) as usize;
+        let method = word & 0xfff;
+        let count = (word >> 16) & 0x1fff;
+        let mode = match word >> 29 {
+            // GRP0_USE_TERT and GRP2_USE_TERT, with TERT_OP 17:16: 0 is the
+            // old increasing or non-increasing header, with
+            // METHOD_ADDRESS_OLD 12:2 and METHOD_COUNT_OLD 28:18. The other
+            // TERT_OP values set the mask of the subdevices, and the GPU is
+            // one device.
+            operation @ (0 | 2) => {
+                if (word >> 16) & 3 != 0 {
+                    return Ok(());
+                }
+                let mode = if operation == 0 {
+                    Mode::Increasing
+                } else {
+                    Mode::NonIncreasing
+                };
+                let old = Pending {
+                    subchannel,
+                    method: (word >> 2) & 0x7ff,
+                    count: (word >> 18) & 0x7ff,
+                    mode,
+                    done: 0,
+                };
+                self.pending = (old.count > 0).then_some(old);
+                return Ok(());
+            }
+            1 => Mode::Increasing,
+            3 => Mode::NonIncreasing,
+            // IMMD_DATA_METHOD: the data is in the header.
+            4 => return self.call(subchannel, method, count, mappings, memory),
+            5 => Mode::IncreaseOnce,
+            // END_PB_SEGMENT.
+            7 => return Ok(()),
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "GPU method header {word:#010x} with a reserved operation"
+                )));
+            }
+        };
+        self.pending = (count > 0).then_some(Pending {
+            subchannel,
+            method,
+            count,
+            mode,
+            done: 0,
+        });
+        Ok(())
+    }
+
+    /// Writes `value` to the method `method` (in words) of `subchannel`.
+    fn call(
+        &mut self,
+        subchannel: usize,
+        method: u32,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        if method == SET_OBJECT {
+            // SET_OBJECT_NVCLASS 15:0.
+            self.classes[subchannel] = value & 0xffff;
+            return Ok(());
+        }
+        if method < HOST_METHODS {
+            self.host.insert(method, value);
+            return match method {
+                SEMAPHORE_D => self.host_semaphore(value, mappings, memory),
+                SEM_EXECUTE => self.sem_execute(value, mappings, memory),
+                _ => Ok(()),
+            };
+        }
+        self.engine.insert((subchannel, method), value);
+        match (self.classes[subchannel], method) {
+            (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_D) => {
+                self.report_semaphore(subchannel, value, mappings, memory)
+            }
+            (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
+                self.dma_semaphore(subchannel, value, mappings, memory)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn host_value(&self, method: u32) -> u32 {
+        self.host.get(&method).copied().unwrap_or(0)
+    }
+
+    fn engine_value(&self, subchannel: usize, method: u32) -> u32 {
+        self.engine.get(&(subchannel, method)).copied().unwrap_or(0)
+    }
+
+    /// SEMAPHORED: OPERATION 4:0 (1 ACQUIRE, 2 RELEASE, 4 ACQ_GEQ, 8
+    /// ACQ_AND, 0x10 REDUCTION) and RELEASE_SIZE 24:24 (0 16 bytes, 1 4
+    /// bytes), with the address from SEMAPHOREA (OFFSET_UPPER 7:0) and
+    /// SEMAPHOREB (OFFSET_LOWER 31:2), and the payload of SEMAPHOREC.
+    fn host_semaphore(
+        &self,
+        operation: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.host_value(SEMAPHORE_A) & 0xff) << 32
+            | u64::from(self.host_value(SEMAPHORE_B) & !3);
+        let payload = self.host_value(SEMAPHORE_C);
+        match operation & 0x1f {
+            2 if operation >> 24 & 1 == 1 => {
+                write_gpu(mappings, memory, address, &payload.to_le_bytes())
+            }
+            1 | 4 | 8 => {
+                let value = read_u32(mappings, memory, address)?;
+                let holds = match operation & 0x1f {
+                    1 => value == payload,
+                    4 => value >= payload,
+                    _ => value & payload != 0,
+                };
+                acquired(holds, "SEMAPHORED", address, value.into(), payload.into())
+            }
+            _ => Err(Error::Unsupported(format!(
+                "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases of 4 bytes and \
+                 acquires"
+            ))),
+        }
+    }
+
+    /// SEM_EXECUTE: OPERATION 2:0 (0 ACQUIRE, 1 RELEASE, 2 ACQ_STRICT_GEQ,
+    /// 3 ACQ_CIRC_GEQ, 4 ACQ_AND, 5 ACQ_NOR, 6 REDUCTION), PAYLOAD_SIZE
+    /// 24:24 (0 32 bits, 1 64 bits) and RELEASE_TIMESTAMP 25:25, with the
+    /// address from SEM_ADDR_HI (7:0) and SEM_ADDR_LO (31:2), and the
+    /// payload from SEM_PAYLOAD_LO and SEM_PAYLOAD_HI.
+    fn sem_execute(
+        &self,
+        execute: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.host_value(SEM_ADDR_HI) & 0xff) << 32
+            | u64::from(self.host_value(SEM_ADDR_LO) & !3);
+        let wide = execute >> 24 & 1 == 1;
+        let payload = u64::from(self.host_value(SEM_PAYLOAD_LO))
+            | if wide {
+                u64::from(self.host_value(SEM_PAYLOAD_HI)) << 32
+            } else {
+                0
+            };
+        let size = if wide { 8 } else { 4 };
+        match execute & 7 {
+            1 if execute >> 25 & 1 == 0 => {
+                write_gpu(mappings, memory, address, &payload.to_le_bytes()[..size])
+            }
+            operation @ (0 | 2 | 3 | 4 | 5) => {
+                let mut bytes = [0; 8];
+                read_gpu_into(mappings, memory, address, &mut bytes[..size])?;
+                let value = u64::from_le_bytes(bytes);
+                let holds = match operation {
+                    0 => value == payload,
+                    2 => value >= payload,
+                    // The difference as a signed number of the payload
+                    // size is not negative.
+                    3 if wide => value.wrapping_sub(payload) as i64 >= 0,
+                    3 => (value as u32).wrapping_sub(payload as u32) as i32 >= 0,
+                    4 => value & payload != 0,
+                    _ => value & payload == 0,
+                };
+                acquired(holds, "SEM_EXECUTE", address, value, payload)
+            }
+            _ => Err(Error::Unsupported(format!(
+                "GPU SEM_EXECUTE {execute:#x} at {address:#x}: only releases without a \
+                 timestamp and acquires"
+            ))),
+        }
+    }
+
+    /// SET_REPORT_SEMAPHORE_D of AMPERE_B and AMPERE_COMPUTE_B: OPERATION
+    /// 1:0 (0 RELEASE, 1 ACQUIRE of AMPERE_B), REDUCTION_ENABLE 3:3,
+    /// COMPARISON 16:16 (0 EQ, 1 GE) and STRUCTURE_SIZE 28:28 (0 four words,
+    /// 1 one word), with the address from _A (OFFSET_UPPER 7:0) and _B, and
+    /// the payload of _C.
+    fn report_semaphore(
+        &self,
+        subchannel: usize,
+        operation: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.engine_value(subchannel, REPORT_SEMAPHORE_A) & 0xff) << 32
+            | u64::from(self.engine_value(subchannel, REPORT_SEMAPHORE_B));
+        let payload = self.engine_value(subchannel, REPORT_SEMAPHORE_C);
+        let one_word = operation >> 28 & 1 == 1;
+        let reduction = operation >> 3 & 1 == 1;
+        let class = self.classes[subchannel];
+        match operation & 3 {
+            0 if one_word && !reduction => {
+                write_gpu(mappings, memory, address, &payload.to_le_bytes())
+            }
+            1 if class == AMPERE_B => {
+                let value = read_u32(mappings, memory, address)?;
+                let holds = if operation >> 16 & 1 == 1 {
+                    value >= payload
+                } else {
+                    value == payload
+                };
+                acquired(
+                    holds,
+                    "SET_REPORT_SEMAPHORE_D",
+                    address,
+                    value.into(),
+                    payload.into(),
+                )
+            }
+            _ => Err(Error::Unsupported(format!(
+                "GPU SET_REPORT_SEMAPHORE_D {operation:#x} of class {class:#x} at \
+                 {address:#x}: only releases of one word without reduction and acquires"
+            ))),
+        }
+    }
+
+    /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
+    /// word, 2 four words, 3 conditional interrupt), with the address from
+    /// SET_SEMAPHORE_A (UPPER 16:0) and _B, and the payload of
+    /// SET_SEMAPHORE_PAYLOAD. The null GPU does not copy.
+    fn dma_semaphore(
+        &self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_A) & 0x1_ffff) << 32
+            | u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_B));
+        let payload = self.engine_value(subchannel, DMA_SEMAPHORE_PAYLOAD);
+        match launch >> 3 & 3 {
+            0 => Ok(()),
+            1 => write_gpu(mappings, memory, address, &payload.to_le_bytes()),
+            semaphore => Err(Error::Unsupported(format!(
+                "GPU LAUNCH_DMA {launch:#x} with the semaphore type {semaphore} at \
+                 {address:#x}: only none and one word"
+            ))),
+        }
+    }
+}
+
+/// Ok if the acquire holds. The work of the null GPU completes when it is
+/// submitted, so an acquire that does not hold would wait for ever.
+fn acquired(
+    holds: bool,
+    method: &str,
+    address: u64,
+    value: u64,
+    payload: u64,
+) -> Result<(), Error> {
+    if holds {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "GPU {method} acquire at {address:#x}, which holds {value:#x}, for {payload:#x}: \
+             no work changes it"
+        )))
+    }
+}
+
+fn read_u32(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+) -> Result<u32, Error> {
+    let mut bytes = [0; 4];
+    read_gpu_into(mappings, memory, address, &mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// `size` bytes at the GPU address `address`.
+fn read_gpu(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    size: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; size];
+    read_gpu_into(mappings, memory, address, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads `bytes` at the GPU address `address`, through the mappings that
+/// hold each part.
+fn read_gpu_into(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    bytes: &mut [u8],
+) -> Result<(), Error> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let gpu = address + done as u64;
+        let (guest, available) = translate(mappings, gpu)?;
+        let piece = (bytes.len() - done).min(available as usize);
+        memory.read(guest, &mut bytes[done..done + piece])?;
+        done += piece;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` at the GPU address `address`, through the mappings that
+/// hold each part. The parts in pages that are not mapped go nowhere, with
+/// a warning.
+fn write_gpu(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let gpu = address + done as u64;
+        let Some((guest, available)) = mappings.translate(gpu) else {
+            let to_page_end = SMALL_PAGE_SIZE - gpu % SMALL_PAGE_SIZE;
+            let piece = (bytes.len() - done).min(to_page_end as usize);
+            memory.warn(format!(
+                "the GPU writes {piece:#x} bytes at {gpu:#x}, which is not mapped; Smac drops \
+                 them, as Eden does"
+            ));
+            done += piece;
+            continue;
+        };
+        let piece = (bytes.len() - done).min(available as usize);
+        memory.write(guest, &bytes[done..done + piece])?;
+        done += piece;
+    }
+    Ok(())
+}
+
+fn translate(mappings: &GpuMappings, gpu: u64) -> Result<(u64, u64), Error> {
+    mappings
+        .translate(gpu)
+        .ok_or_else(|| Error::Unsupported(format!("GPU access to {gpu:#x}, which is not mapped")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guest memory of plain bytes from address 0, and its warnings.
+    struct Bytes(Vec<u8>, Vec<String>);
+
+    impl GpuMemory for Bytes {
+        fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            let start = address as usize;
+            bytes.copy_from_slice(&self.0[start..start + bytes.len()]);
+            Ok(())
+        }
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            let start = address as usize;
+            self.0[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn warn(&mut self, text: String) {
+            self.1.push(text);
+        }
+    }
+
+    /// A method header: SEC_OP `operation`, `count` and `method` in words.
+    fn header(operation: u32, subchannel: u32, method: u32, count: u32) -> u32 {
+        operation << 29 | count << 16 | subchannel << 13 | method
+    }
+
+    /// GPU memory at 0x1_0000_0000, mapped to guest 0, with the pushbuffer
+    /// `words` at GPU 0x1_0000_0000, and the GPFIFO entry for it.
+    fn setup(words: &[u32]) -> (GpuMappings, Bytes, [u8; 8]) {
+        let mappings = GpuMappings::default();
+        mappings.map(0x1_0000_0000, 0x2000, 0);
+        let mut memory = Bytes(vec![0; 0x2000], Vec::new());
+        for (index, word) in words.iter().enumerate() {
+            memory.0[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let entry0 = 0_u32;
+        let entry1 = 1 | (words.len() as u32) << 10;
+        let mut entry = [0; 8];
+        entry[0..4].copy_from_slice(&entry0.to_le_bytes());
+        entry[4..8].copy_from_slice(&entry1.to_le_bytes());
+        (mappings, memory, entry)
+    }
+
+    fn u32_at(memory: &Bytes, address: usize) -> u32 {
+        u32::from_le_bytes(memory.0[address..address + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_host_semaphore_releases_its_payload() {
+        // SEMAPHOREA to D: GPU 0x1_0000_1000, payload 3, a release of 4
+        // bytes.
+        let (mappings, mut memory, entry) =
+            setup(&[header(1, 6, SEMAPHORE_A, 4), 1, 0x1000, 3, 0x0110_0002]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 3);
+    }
+
+    #[test]
+    fn a_report_semaphore_releases_on_its_class() {
+        let words = [
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, REPORT_SEMAPHORE_A, 4),
+            1,
+            0x1004,
+            7,
+            0x1000_f010,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1004), 7);
+        // On a subchannel without the class, the method does nothing.
+        let (mappings, mut memory, entry) = setup(&words[2..]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1004), 0);
+    }
+
+    /// Immediate data, non-increasing, increase-once and old headers give
+    /// their arguments to the right methods, and a header continues in the
+    /// next entry.
+    #[test]
+    fn headers_give_their_arguments_to_their_methods() {
+        let words = [
+            header(4, 6, SEMAPHORE_A, 1),
+            header(5, 6, SEMAPHORE_B, 3),
+            0x1008,
+            9,
+            9,
+            header(3, 6, SEM_ADDR_LO, 2),
+            0x100c,
+            0x1010,
+            // The old increasing header: METHOD_ADDRESS_OLD 12:2 and
+            // METHOD_COUNT_OLD 28:18.
+            2 << 18 | SEMAPHORE_C << 2,
+            5,
+            0x0110_0002,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.host_value(SEMAPHORE_A), 1);
+        assert_eq!(channel.host_value(SEMAPHORE_C), 5);
+        assert_eq!(channel.host_value(SEM_ADDR_LO), 0x1010);
+        assert_eq!(u32_at(&memory, 0x1008), 5);
+        // A header in one entry with its argument in the next one.
+        let (mappings, mut memory, _) = setup(&[header(1, 6, SEMAPHORE_C, 1), 11]);
+        let mut channel = Channel::default();
+        let entry = |address: u32, words: u32| {
+            let mut entry = [0; 8];
+            entry[0..4].copy_from_slice(&address.to_le_bytes());
+            entry[4..8].copy_from_slice(&(1 | words << 10).to_le_bytes());
+            entry
+        };
+        channel.run(&entry(0, 1), &mappings, &mut memory).unwrap();
+        channel.run(&entry(4, 1), &mappings, &mut memory).unwrap();
+        assert_eq!(channel.host_value(SEMAPHORE_C), 11);
+    }
+
+    #[test]
+    fn sem_execute_releases_and_acquires() {
+        let release = [
+            header(1, 6, SEM_ADDR_LO, 5),
+            0x1000,
+            1,
+            0x1234,
+            0x5678,
+            1 << 24 | 1,
+        ];
+        let (mappings, mut memory, entry) = setup(&release);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 0x1234);
+        assert_eq!(u32_at(&memory, 0x1004), 0x5678);
+        // ACQ_STRICT_GEQ of 0x1000 holds; of 0x2000 it does not.
+        let acquire = |payload: u32| {
+            [
+                header(1, 6, SEM_ADDR_LO, 3),
+                0x1000,
+                1,
+                payload,
+                header(1, 6, SEM_EXECUTE, 1),
+                2,
+            ]
+        };
+        let (mappings, mut memory, entry) = setup(&acquire(0x1000));
+        memory.0[0x1000..0x1004].copy_from_slice(&0x1234_u32.to_le_bytes());
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        let (mappings, mut memory, entry) = setup(&acquire(0x2000));
+        let error = Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GPU SEM_EXECUTE acquire at 0x100001000, which holds 0x0, for \
+             0x2000: no work changes it"
+        );
+    }
+
+    /// A release to GPU addresses that are not mapped goes nowhere, with a
+    /// warning.
+    #[test]
+    fn a_release_to_unmapped_addresses_goes_nowhere() {
+        let (mappings, mut memory, entry) =
+            setup(&[header(1, 6, SEMAPHORE_A, 4), 0, 0, 3, 0x0110_0002]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(
+            memory.1,
+            ["the GPU writes 0x4 bytes at 0x0, which is not mapped; Smac drops them, as Eden does"]
+        );
+    }
+
+    #[test]
+    fn timestamps_and_unmapped_pushbuffers_give_errors() {
+        // A release of 16 bytes, with a timestamp.
+        let (mappings, mut memory, entry) = setup(&[header(1, 6, SEMAPHORE_A, 4), 1, 0x1000, 3, 2]);
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+        let (mappings, mut memory, mut entry) = setup(&[header(4, 6, SEMAPHORE_A, 0)]);
+        entry[4] = 2;
+        let error = Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GPU access to 0x200000000, which is not mapped"
+        );
+    }
+
+    #[test]
+    fn a_dma_launch_releases_its_semaphore() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 4, SET_OBJECT, 1),
+            AMPERE_DMA_COPY_B,
+            header(1, 4, DMA_SEMAPHORE_A, 3),
+            1,
+            0x1010,
+            8,
+            header(1, 4, DMA_LAUNCH, 1),
+            1 << 3,
+        ]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1010), 8);
+    }
+}
