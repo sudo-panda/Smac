@@ -638,11 +638,12 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, hid with its update task, nfp:user with the
-    /// task of its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, hid with its update task, nfp:user with
+    /// the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
+        registry.register::<crate::lm::Lm>();
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
@@ -1599,6 +1600,7 @@ impl<M: UserMemory> Kernel<M> {
         } else {
             None
         };
+        let mut debug_texts = Vec::new();
         let server = Server {
             memory: &self.memory,
             handles: &mut self.handles,
@@ -1606,10 +1608,14 @@ impl<M: UserMemory> Kernel<M> {
             shared_memories: &mut self.shared_memories,
             clock: self.clock,
             events: &mut self.events,
+            debug_texts: &mut debug_texts,
         };
         let outcome = self
             .sessions
             .request(id, &message, PROCESS_ID, server, trace)?;
+        for text in debug_texts {
+            self.record_debug_text(text);
+        }
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));
         }

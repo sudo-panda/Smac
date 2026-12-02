@@ -298,6 +298,7 @@ impl Sessions {
             shared_memories,
             clock,
             events,
+            debug_texts,
         } = server;
         let mut service = self
             .objects
@@ -322,6 +323,7 @@ impl Sessions {
                 shared_memories,
                 clock,
                 events,
+                debug_texts: &mut *debug_texts,
                 objects: Vec::new(),
             };
             service
@@ -488,6 +490,9 @@ pub struct Server<'a> {
     /// The system counter of the process.
     pub clock: Clock,
     pub events: &'a mut Events,
+    /// The debug texts of the services, in order, which the kernel adds to
+    /// the debug output of the process.
+    pub debug_texts: &'a mut Vec<String>,
 }
 
 /// The kernel as services see it.
@@ -499,6 +504,7 @@ struct ServiceContext<'a> {
     shared_memories: &'a mut SharedMemories,
     clock: Clock,
     events: &'a mut Events,
+    debug_texts: &'a mut Vec<String>,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -570,6 +576,10 @@ impl Context for ServiceContext<'_> {
                     handle_table::SIZE
                 ))
             })
+    }
+
+    fn debug_text(&mut self, text: String) {
+        self.debug_texts.push(text);
     }
 }
 
@@ -782,6 +792,7 @@ mod tests {
                 shared_memories: &mut self.shared_memories,
                 clock: Clock::new(19_200_000),
                 events: &mut self.events,
+                debug_texts: &mut Vec::new(),
             };
             self.sessions.request(id, message, 0x51, server, None)
         }

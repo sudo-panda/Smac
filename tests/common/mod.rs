@@ -384,7 +384,8 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// copy handle to its shared memory: `TEST_SHARED_MEMORY_SIZE` bytes that
 /// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
 /// Command 3 (Event) gives a copy handle to the event of the session, and
-/// command 4 (Signal) signals it. It has no other command.
+/// command 4 (Signal) signals it. Command 5 (Say) takes a u32 and adds
+/// "smac:t says <u32>" to the debug output. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -427,6 +428,12 @@ impl AddOne {
         })
     }
 
+    fn say(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
+        context.debug_text(format!("smac:t says {input}"));
+        Ok(Reply::default())
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -458,6 +465,11 @@ impl Service for AddOne {
             id: 4,
             name: "Signal",
             handler: AddOne::signal,
+        },
+        Command {
+            id: 5,
+            name: "Say",
+            handler: AddOne::say,
         },
     ];
 }

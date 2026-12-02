@@ -194,6 +194,10 @@ mod tests {
             self.shared = Some((name, size, permission, contents()));
             Ok(0x55)
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     fn u32_of(reply: &Reply) -> u32 {

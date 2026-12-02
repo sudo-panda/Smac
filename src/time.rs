@@ -422,6 +422,10 @@ mod tests {
             self.shared.push((name, size, permission, contents()));
             Ok(0x77)
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     fn request(command: u32, data: &[u8]) -> Request {

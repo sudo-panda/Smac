@@ -148,6 +148,10 @@ pub trait Context {
         permission: Permission,
         contents: &dyn Fn() -> Vec<u8>,
     ) -> Result<u32, Error>;
+
+    /// Adds `text` to the debug output of the process, as
+    /// svcOutputDebugString does.
+    fn debug_text(&mut self, text: String);
 }
 
 /// The services that sessions can open, by name.
@@ -177,6 +181,100 @@ impl Registry {
     /// the name.
     pub fn open(&self, name: &str) -> Option<Box<dyn Session>> {
         self.services.get(name).map(|new| new())
+    }
+}
+
+/// A context for unit tests of services.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A context with guest memory in regions, which keeps the output
+    /// objects and the debug texts. It has no services, no clock, no
+    /// events and no shared memory.
+    #[derive(Default)]
+    pub struct TestContext {
+        /// The guest memory: each region is its address and its bytes.
+        pub regions: Vec<(u64, Vec<u8>)>,
+        pub objects: Vec<Box<dyn Session>>,
+        pub texts: Vec<String>,
+    }
+
+    impl TestContext {
+        /// A context with `bytes` at `address`.
+        pub fn with_region(address: u64, bytes: Vec<u8>) -> TestContext {
+            TestContext {
+                regions: vec![(address, bytes)],
+                ..TestContext::default()
+            }
+        }
+
+        /// The `len` bytes at `address`, which must be in one region.
+        fn bytes(&mut self, address: u64, len: usize) -> Result<&mut [u8], Error> {
+            self.regions
+                .iter_mut()
+                .find_map(|(start, bytes)| {
+                    let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
+                    bytes.get_mut(offset..offset.checked_add(len)?)
+                })
+                .ok_or_else(|| {
+                    Error::Unsupported(format!("no test memory: {len:#x} bytes at {address:#x}"))
+                })
+        }
+    }
+
+    impl Context for TestContext {
+        fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
+            Ok(None)
+        }
+
+        fn output_object(&mut self, object: Box<dyn Session>) {
+            self.objects.push(object);
+        }
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.bytes(address, bytes.len())?.copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            bytes.copy_from_slice(self.bytes(address, bytes.len())?);
+            Ok(())
+        }
+
+        fn uptime(&self) -> Duration {
+            unreachable!("the test context has no clock")
+        }
+
+        fn create_event(&mut self) -> crate::event::EventId {
+            unreachable!("the test context has no events")
+        }
+
+        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the test context has no events")
+        }
+
+        fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the test context has no events")
+        }
+
+        fn clear_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the test context has no events")
+        }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("the test context has no shared memory")
+        }
+
+        fn debug_text(&mut self, text: String) {
+            self.texts.push(text);
+        }
     }
 }
 
@@ -254,6 +352,10 @@ mod tests {
             _: &dyn Fn() -> Vec<u8>,
         ) -> Result<u32, Error> {
             unreachable!("the services of the tests have no shared memory")
+        }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
         }
     }
 
