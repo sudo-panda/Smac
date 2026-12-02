@@ -169,17 +169,29 @@ impl GraphicsSupervisor {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        if request.bytes::<8>(0).is_none() {
-            return Err(Error::Unsupported(format!(
-                "GraphicsSupervisor 497 with {} bytes of input, not 8",
-                request.data.len()
-            )));
-        }
+        u64_input(request, "GraphicsSupervisor 497")?;
         give_session(
             context,
             "GraphicsSupervisor 497",
             "a GPU session",
             Box::new(GpuSession::default()),
+        )
+    }
+
+    /// Command 305 (OpenViSession in Lichii): takes a u64 and gives a copy
+    /// handle to a new TIPC session of vi2, the display service of the
+    /// Switch 2 (nx2_gsv.h, INx2Vi2Session).
+    fn command_305(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        u64_input(request, "GraphicsSupervisor 305")?;
+        give_session(
+            context,
+            "GraphicsSupervisor 305",
+            "a vi2 session",
+            Box::new(Vi2Session),
         )
     }
 
@@ -288,6 +300,11 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::command_204,
         },
         Command {
+            id: 305,
+            name: "OpenViSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_305,
+        },
+        Command {
             id: 497,
             name: "OpenGpuSession (Lichii's name)",
             handler: GraphicsSupervisor::command_497,
@@ -359,6 +376,19 @@ impl Service for GraphicsSupervisor {
         },
     ];
     const TIPC: bool = true;
+}
+
+/// The u64 at the start of the input of `request`, a request of `call`.
+fn u64_input(request: &Request, call: &str) -> Result<u64, Error> {
+    request
+        .bytes::<8>(0)
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{call} with {} bytes of input, not 8",
+                request.data.len()
+            ))
+        })
 }
 
 /// A reply with a copy handle to a new session to `object`, for `call`,
@@ -587,6 +617,27 @@ impl Service for GpuSession {
     const TIPC: bool = true;
 }
 
+/// The TIPC session of vi2, the display service of the Switch 2, from
+/// GraphicsSupervisor 305. Its commands have no public documentation;
+/// Lichii describes them (nx2_gsv.h, INx2Vi2Session).
+pub struct Vi2Session;
+
+impl Vi2Session {
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "Vi2Session")
+    }
+}
+
+impl Service for Vi2Session {
+    const NAME: &'static str = "Vi2Session";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 0,
+        name: "Handshake (Lichii's name)",
+        handler: Vi2Session::handshake,
+    }];
+    const TIPC: bool = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +823,33 @@ mod tests {
             0x77_u64.to_le_bytes()
         );
         assert!(Session::invoke(&mut supervisor, &mut context, &tipc(497)).is_err());
+    }
+
+    #[test]
+    fn command_305_gives_a_vi2_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let open = Request {
+            data: 1_u64.to_le_bytes().to_vec(),
+            ..tipc(305)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &open).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut vi2 = context.objects.pop().unwrap();
+        assert_eq!(vi2.service_name(), "Vi2Session");
+        let token = Request {
+            data: 0x99_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        assert_eq!(
+            vi2.invoke(&mut context, &token).unwrap().data,
+            0x99_u64.to_le_bytes()
+        );
+        let error = Session::invoke(&mut supervisor, &mut context, &tipc(305)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 305 with 0 bytes of input, not 8"
+        );
     }
 
     #[test]
