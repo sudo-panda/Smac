@@ -29,6 +29,9 @@ pub const RESULT_INVALID_COMBINATION: u32 = 0xe801;
 /// InvalidMemRange (module 1, description 110), from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs.
 pub const RESULT_INVALID_MEMORY_REGION: u32 = 0xdc01;
+/// LimitReached (module 1, description 132): the 0x10801 "Memory resource
+/// limit reached" of svcSetHeapSize on the Switchbrew SVC page.
+pub const RESULT_LIMIT_REACHED: u32 = 132 << 9 | 1;
 
 /// MemoryAttribute bits. Bits 5 and 6 are [S2] GPU attributes.
 pub const ATTRIBUTE_LOCKED: u32 = 1 << 0;
@@ -217,6 +220,8 @@ pub struct MemoryMap {
     blocks: BTreeMap<u64, Block>,
     /// The size of the heap, at the start of the heap region.
     heap_size: u64,
+    /// The size of the memory that svcMapPhysicalMemory mapped.
+    physical_size: u64,
 }
 
 /// What a change of the heap size changes: the pages that the kernel must
@@ -235,7 +240,77 @@ impl MemoryMap {
             regions,
             blocks: BTreeMap::new(),
             heap_size: 0,
+            physical_size: 0,
         }
+    }
+
+    /// The size of the memory that svcMapPhysicalMemory mapped.
+    pub fn physical_size(&self) -> u64 {
+        self.physical_size
+    }
+
+    /// The memory map part of svcMapPhysicalMemory, after the argument
+    /// checks of the kernel: `size` bytes at `address`, in the alias
+    /// region (else InvalidMemoryRegion). The free pages of the range
+    /// become Normal memory with read and write permission, and the other
+    /// pages stay as they are, as in Eden (k_page_table_base.cpp,
+    /// MapPhysicalMemory). New memory of more than `available` bytes gives
+    /// LimitReached. Gives the free ranges, which need new memory.
+    ///
+    /// The new memory joins the memory before it, unless it starts at the
+    /// start of the alias region, as the DisableMergeAttribute of Eden.
+    pub fn map_physical_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+        available: u64,
+    ) -> Result<Vec<Region>, u32> {
+        let end = address + size;
+        let alias = self.regions.alias;
+        if !self.contains(address, end) || address < alias.start || end > alias.end() {
+            return Err(RESULT_INVALID_MEMORY_REGION);
+        }
+        let first = self
+            .blocks
+            .range(..=address)
+            .next_back()
+            .map_or(address, |(start, _)| *start);
+        let mut free = Vec::new();
+        let mut next = address;
+        for (&start, block) in self.blocks.range(first..end) {
+            if start > next {
+                free.push(Region {
+                    start: next,
+                    size: start - next,
+                });
+            }
+            next = next.max(start + block.size);
+        }
+        if next < end {
+            free.push(Region {
+                start: next,
+                size: end - next,
+            });
+        }
+        let new_size: u64 = free.iter().map(|region| region.size).sum();
+        if new_size > available {
+            return Err(RESULT_LIMIT_REACHED);
+        }
+        for region in &free {
+            self.blocks.insert(
+                region.start,
+                Block {
+                    size: region.size,
+                    state: MemoryState::NORMAL,
+                    permission: Permission::READ_WRITE,
+                    attribute: 0,
+                    head: region.start == alias.start,
+                },
+            );
+            self.change(region.start, region.end(), |_| {});
+        }
+        self.physical_size += new_size;
+        Ok(free)
     }
 
     /// The size of the heap.
@@ -1614,5 +1689,62 @@ mod tests {
             .unwrap();
         assert_eq!(map.set_heap_size(0x20_0000), Err(0xd401));
         assert_eq!(map.heap_size(), 0x40_0000);
+    }
+
+    /// The free pages become Normal read-write memory, and the mapped
+    /// pages stay. The new memory joins the physical memory before it.
+    #[test]
+    fn map_physical_memory_maps_the_free_pages() {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        let alias = REGIONS.alias.start;
+        let first = map.map_physical_memory(alias, 0x1000, u64::MAX).unwrap();
+        assert_eq!(
+            first,
+            [Region {
+                start: alias,
+                size: 0x1000
+            }]
+        );
+        map.map(alias + 0x2000, 0x1000, MemoryState::STACK, Permission::READ);
+        let free = map.map_physical_memory(alias, 0x4000, u64::MAX).unwrap();
+        let region = |offset, size| Region {
+            start: alias + offset,
+            size,
+        };
+        assert_eq!(free, [region(0x1000, 0x1000), region(0x3000, 0x1000)]);
+        assert_eq!(map.physical_size(), 0x3000);
+        let normal = map.query(alias);
+        assert_eq!(
+            (normal.size, normal.state, normal.permission),
+            (0x2000, MemoryState::NORMAL, Permission::READ_WRITE)
+        );
+        assert_eq!(map.query(alias + 0x2000).state, MemoryState::STACK);
+        assert_eq!(map.query(alias + 0x3000).size, 0x1000);
+        // A range that is all mapped needs no new memory.
+        assert_eq!(map.map_physical_memory(alias, 0x4000, 0), Ok(vec![]));
+    }
+
+    /// InvalidMemoryRegion for a range outside the alias region, and
+    /// LimitReached for more new memory than is available.
+    #[test]
+    fn map_physical_memory_errors() {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        let alias = REGIONS.alias;
+        for (address, size) in [
+            (alias.start - 0x1000, 0x2000),
+            (alias.end() - 0x1000, 0x2000),
+            (REGIONS.heap.start, 0x1000),
+        ] {
+            assert_eq!(
+                map.map_physical_memory(address, size, u64::MAX),
+                Err(0xdc01)
+            );
+        }
+        assert_eq!(
+            map.map_physical_memory(alias.start, 0x2000, 0x1000),
+            Err(0x10801)
+        );
+        assert_eq!(map.physical_size(), 0);
+        assert_eq!(map.block_count(), 0);
     }
 }

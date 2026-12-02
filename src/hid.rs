@@ -1810,6 +1810,10 @@ mod tests {
         ) -> Result<u32, Error> {
             unreachable!()
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     fn request(command: u32, data: &[u8], players: Option<usize>) -> Request {

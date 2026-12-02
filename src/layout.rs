@@ -13,8 +13,8 @@
 //!
 //! Horizon puts the regions at random addresses. Smac puts them at fixed
 //! addresses, so that each run is the same: the program at the start of
-//! the address space, then the alias, heap, stack and kernel map regions,
-//! with no overlap.
+//! the address space, then the alias, heap, stack, remote and kernel map
+//! regions, with no overlap.
 
 /// A range of virtual addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,21 @@ pub const STACK_REGION: Region = Region {
     size: 2 * GIB,
 };
 
+/// The remote region of a Switch 2 process (svcGetInfo RemoteRegionAddress
+/// and RemoteRegionSize, `[S2]` on the Switchbrew SVC page), where
+/// svcMapRemoteMemory maps memory of another process. Switchbrew does not
+/// give its size. Lichii and Eglantine give 32 GiB, half of the alias
+/// region (src/core/hle/kernel/svc/svc_info.cpp, GetInfo); Smac gives the
+/// same size in a region of its own. Lichii puts the region in the alias
+/// region, so that svcMapPhysicalMemory, which works only in the alias
+/// region, can map memory there. Smac keeps the regions apart: a program
+/// that maps physical memory in the remote region gets
+/// InvalidMemoryRegion.
+pub const REMOTE_REGION: Region = Region {
+    start: STACK_REGION.end(),
+    size: 32 * GIB,
+};
+
 /// The region for thread-local storage and I/O mappings.
 pub const KERNEL_MAP_REGION: Region = Region {
     start: 192 * GIB,
@@ -81,7 +96,13 @@ mod tests {
 
     #[test]
     fn regions_are_in_the_address_space_and_do_not_overlap() {
-        let regions = [ALIAS_REGION, HEAP_REGION, STACK_REGION, KERNEL_MAP_REGION];
+        let regions = [
+            ALIAS_REGION,
+            HEAP_REGION,
+            STACK_REGION,
+            REMOTE_REGION,
+            KERNEL_MAP_REGION,
+        ];
         for region in regions {
             assert!(region.start > CODE_START, "{region:x?}");
             assert!(region.end() <= ASLR_REGION.end(), "{region:x?}");

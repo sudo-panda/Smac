@@ -21,7 +21,7 @@ use crate::handle_table::{HandleTable, Object};
 use crate::hid;
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::MESSAGE_SIZE;
-use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
+use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, REMOTE_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
@@ -46,10 +46,25 @@ pub const SVC_EXIT_PROCESS: u16 = 0x07;
 /// Result code, and X1 the address of the heap.
 pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
 
+/// svcGetInfo CoreMask and PriorityMask (Switchbrew SVC page, InfoType).
+const INFO_TYPE_CORE_MASK: u32 = 0;
+const INFO_TYPE_PRIORITY_MASK: u32 = 1;
+
 /// svcGetInfo TotalMemorySize and UsedMemorySize (Switchbrew SVC page,
 /// InfoType).
 const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
 const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
+
+/// svcGetInfo SystemResourceSizeTotal and SystemResourceSizeUsed
+/// ([3.0.0+], Switchbrew SVC page, InfoType).
+const INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL: u32 = 16;
+const INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED: u32 = 17;
+
+/// svcGetInfo TotalNonSystemMemorySize and UsedNonSystemMemorySize
+/// ([6.0.0+], Switchbrew SVC page, InfoType): the total and used memory
+/// without the system resource.
+const INFO_TYPE_TOTAL_NON_SYSTEM_MEMORY_SIZE: u32 = 21;
+const INFO_TYPE_USED_NON_SYSTEM_MEMORY_SIZE: u32 = 22;
 
 /// The size of svcSetHeapSize is a multiple of 2 MiB (Switchbrew SVC page),
 /// and less than 8 GiB: SetHeapSize in Eden
@@ -100,6 +115,10 @@ pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// (kernel.cpp, Kernel::queryMemory) give 0.
 const PAGE_INFO: u64 = 0;
 
+/// svcMapPhysicalMemory (`svc 0x2c` in libnx svc.s). X0 is the address and
+/// X1 the size. W0 returns a Result code.
+pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
+
 /// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
 /// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
 /// info.
@@ -124,6 +143,14 @@ pub const SVC_CREATE_THREAD: u16 = 0x08;
 /// svcStartThread (`svc 0x9` in libnx svc.s). W0 is the thread handle. W0
 /// returns a Result code.
 pub const SVC_START_THREAD: u16 = 0x09;
+
+/// svcGetThreadPriority (`svc 0xc` in libnx svc.s). W1 is the thread
+/// handle. W0 returns a Result code, and W1 the priority.
+pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
+
+/// svcGetThreadId (`svc 0x25` in libnx svc.s). W1 is the thread handle. W0
+/// returns a Result code, and X1 the thread ID.
+pub const SVC_GET_THREAD_ID: u16 = 0x25;
 
 /// svcExitThread (`svc 0xa` in libnx svc.s). No arguments, and no return.
 pub const SVC_EXIT_THREAD: u16 = 0x0a;
@@ -186,9 +213,7 @@ pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
 pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
 pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
-/// LimitReached (module 1, description 132): the 0x10801 "Memory resource
-/// limit reached" of svcSetHeapSize on the Switchbrew SVC page.
-pub const RESULT_LIMIT_REACHED: u32 = 132 << 9 | 1;
+pub use crate::memory_map::RESULT_LIMIT_REACHED;
 
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
@@ -317,6 +342,14 @@ pub trait UserMemory {
     /// Unlocks the memory of a transfer memory that closed, and gives the
     /// Result code.
     fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
+
+    /// The memory part of svcMapPhysicalMemory: maps new zero memory at the
+    /// free pages of `size` bytes at `va`, at most `available` bytes, and
+    /// gives the Result code. The kernel checked the arguments.
+    fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error>;
+
+    /// The size of the memory that svcMapPhysicalMemory mapped.
+    fn physical_memory_size(&self) -> u64;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -404,6 +437,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
         (**self).unlock_transfer_memory(va, size)
     }
+
+    fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error> {
+        (**self).map_physical_memory(va, size, available)
+    }
+
+    fn physical_memory_size(&self) -> u64 {
+        (**self).physical_memory_size()
+    }
 }
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
@@ -458,6 +499,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
+        SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
+        SVC_GET_THREAD_ID => "GetThreadId",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
@@ -466,6 +509,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
         SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
         SVC_GET_INFO => "GetInfo",
+        SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
     })
@@ -622,11 +666,12 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, hid with its update task, nfp:user with the
-    /// task of its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, hid with its update task, nfp:user with
+    /// the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
+        registry.register::<crate::lm::Lm>();
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
@@ -806,7 +851,10 @@ impl<M: UserMemory> Kernel<M> {
     /// heap, the code, the main thread stack and the system resource, as
     /// in Eden (k_process.cpp, GetUsedUserPhysicalMemorySize).
     fn used_memory(&self) -> u64 {
-        self.memory.heap_size() + self.settings.startup_memory + self.settings.system_resource_size
+        self.memory.heap_size()
+            + self.memory.physical_memory_size()
+            + self.settings.startup_memory
+            + self.settings.system_resource_size
     }
 
     /// The largest heap: the memory that the process can use, less the
@@ -841,6 +889,36 @@ impl<M: UserMemory> Kernel<M> {
         let result = self.memory.set_heap_size(size)?;
         if result == RESULT_SUCCESS {
             vcpu.set_reg(Reg::x(1), HEAP_REGION.start)?;
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
+    }
+
+    /// svcMapPhysicalMemory, with the checks of Eden in their order
+    /// (svc_physical_memory.cpp, MapPhysicalMemory): an aligned address
+    /// (InvalidAddress), an aligned size that is not zero (InvalidSize), a
+    /// range that does not wrap (InvalidMemoryRegion), and a process with a
+    /// system resource (InvalidState). The memory map checks the region,
+    /// and the new memory must fit in the application pool (the memory
+    /// reservation of Eden k_page_table_base.cpp, MapPhysicalMemory).
+    fn map_physical_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let result = if !address.is_multiple_of(mmu::GRANULE) {
+            RESULT_INVALID_ADDRESS
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            RESULT_INVALID_SIZE
+        } else if address.checked_add(size).is_none() {
+            RESULT_INVALID_MEMORY_REGION
+        } else if self.settings.system_resource_size == 0 {
+            RESULT_INVALID_STATE
+        } else {
+            let pool = self.settings.console.application_pool_size();
+            let available = pool.saturating_sub(self.used_memory());
+            self.memory.map_physical_memory(address, size, available)?
+        };
+        if result == RESULT_SUCCESS {
             // The page tables changed: return through the TLB flush stub.
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
@@ -993,8 +1071,28 @@ impl<M: UserMemory> Kernel<M> {
             return self.random_entropy(vcpu, handle, sub_type);
         }
         let info = match info_type {
+            INFO_TYPE_CORE_MASK => Some(self.settings.core_mask),
+            INFO_TYPE_PRIORITY_MASK => Some(self.settings.priority_mask),
             INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
+            // The system resource of the NPDM, as in Eden (k_process.h,
+            // GetTotalSystemResourceSize). The kernel of Smac keeps its
+            // page tables and its other data in host memory, so it uses
+            // none of the resource.
+            INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL => Some(self.settings.system_resource_size),
+            INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED => Some(0),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
+            // and GetUsedNonSystemUserPhysicalMemorySize) takes the system
+            // resource away from both.
+            INFO_TYPE_TOTAL_NON_SYSTEM_MEMORY_SIZE => Some(
+                self.settings
+                    .console
+                    .total_memory()
+                    .saturating_sub(self.settings.system_resource_size),
+            ),
+            INFO_TYPE_USED_NON_SYSTEM_MEMORY_SIZE => {
+                Some(self.used_memory() - self.settings.system_resource_size)
+            }
             _ => process_info(info_type),
         };
         let Some(info) = info else {
@@ -1041,10 +1139,10 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Next::Switch)
     }
 
-    /// Creates a thread that is not started. The process allows every core
-    /// and priority: an NRO has no NPDM that limits them. The checks and
-    /// their order are those of Ryujinx (Syscall.cs, CreateThread): the
-    /// core, then the priority.
+    /// Creates a thread that is not started. The checks and their order are
+    /// those of Eden (svc_thread.cpp, CreateThread): a core of the core
+    /// mask of the process (InvalidCoreId), then a priority of its priority
+    /// mask (InvalidPriority).
     fn create_thread(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let entry = vcpu.reg(Reg::x(1))?;
         let argument = vcpu.reg(Reg::x(2))?;
@@ -1054,10 +1152,11 @@ impl<M: UserMemory> Kernel<M> {
             DEFAULT_PROCESSOR => self.settings.main_thread_core,
             core => core as u32 as usize,
         };
-        if core >= CORE_COUNT {
+        if core >= CORE_COUNT || self.settings.core_mask & 1 << core == 0 {
             return reply(vcpu, RESULT_INVALID_CPU_CORE);
         }
-        if priority > u32::from(LOWEST_PRIORITY) {
+        if priority > u32::from(LOWEST_PRIORITY) || self.settings.priority_mask & 1 << priority == 0
+        {
             return reply(vcpu, RESULT_INVALID_PRIORITY);
         }
         let tls = self.free_tls()?;
@@ -1110,6 +1209,32 @@ impl<M: UserMemory> Kernel<M> {
             _ => RESULT_INVALID_STATE,
         };
         reply(vcpu, result)
+    }
+
+    /// The priority of a thread. Ryujinx (Syscall.cs, GetThreadPriority)
+    /// gives InvalidHandle for a handle that is not a thread.
+    fn get_thread_priority(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(1))? as u32;
+        let Some(priority) = self
+            .thread_of(handle, core)
+            .and_then(|id| self.scheduler.priority(id))
+        else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        vcpu.set_reg(Reg::x(1), priority.into())?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
+    /// The ID of a thread: its `ThreadId`, which is unique in the process.
+    /// Ryujinx (Syscall.cs, GetThreadId) gives InvalidHandle for a handle
+    /// that is not a thread.
+    fn get_thread_id(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(1))? as u32;
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        vcpu.set_reg(Reg::x(1), id.0)?;
+        reply(vcpu, RESULT_SUCCESS)
     }
 
     /// The thread of `handle` for an SVC from `core`. The pseudo-handle
@@ -1431,8 +1556,11 @@ impl<M: UserMemory> Kernel<M> {
             SVC_RESET_SIGNAL => self.reset_signal(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
+            SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
+            SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
+            SVC_GET_THREAD_ID => self.get_thread_id(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
@@ -1543,6 +1671,7 @@ impl<M: UserMemory> Kernel<M> {
         } else {
             None
         };
+        let mut debug_texts = Vec::new();
         let server = Server {
             memory: &self.memory,
             handles: &mut self.handles,
@@ -1550,10 +1679,14 @@ impl<M: UserMemory> Kernel<M> {
             shared_memories: &mut self.shared_memories,
             clock: self.clock,
             events: &mut self.events,
+            debug_texts: &mut debug_texts,
         };
         let outcome = self
             .sessions
             .request(id, &message, PROCESS_ID, server, trace)?;
+        for text in debug_texts {
+            self.record_debug_text(text);
+        }
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));
         }
@@ -1639,6 +1772,14 @@ fn process_info(info_type: u32) -> Option<u64> {
         // CreateProcess flag bit 13 (EnableAliasRegionExtraSize), so it is
         // 0, as in Ryujinx (KPageTableBase.cs, InitializeForProcess).
         28 => 0,
+        // The [S2] types: RemoteRegionAddress and RemoteRegionSize.
+        29 => REMOTE_REGION.start,
+        30 => REMOTE_REGION.size,
+        // RemoteMemoryUsage and RemoteMemoryUsagePeak: Smac does not
+        // implement svcMapRemoteMemory, so no remote memory is mapped.
+        31 | 32 => 0,
+        // ProcessPageSize: the guest page tables use the 4 KiB granule.
+        33 => mmu::GRANULE,
         _ => return None,
     })
 }
@@ -1865,6 +2006,14 @@ mod tests {
         fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
+
+        fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn physical_memory_size(&self) -> u64 {
+            0
+        }
     }
 
     /// A task runs when it is due, then each period; it writes to a shared
@@ -1943,8 +2092,7 @@ mod tests {
             console: Console::Switch2,
             main_thread_priority: 0x31,
             main_thread_core: 3,
-            startup_memory: 0,
-            system_resource_size: 0,
+            ..NRO_SETTINGS
         };
         let mut kernel = Kernel::new(FakeMemory::new(0, 0), settings);
         assert_eq!(kernel.scheduler.running(3), Some(MAIN_THREAD));
@@ -2095,7 +2243,7 @@ mod tests {
     #[test]
     fn process_info_gives_the_regions_of_the_layout() {
         // InfoType values from the Switchbrew SVC page.
-        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28]
+        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28, 29, 30, 31, 32, 33]
             .into_iter()
             .map(|info_type| process_info(info_type).unwrap())
             .collect();
@@ -2111,6 +2259,11 @@ mod tests {
                 STACK_REGION.start,
                 STACK_REGION.size,
                 0,
+                REMOTE_REGION.start,
+                REMOTE_REGION.size,
+                0,
+                0,
+                0x1000,
             ]
         );
         // TotalMemorySize is not implemented.

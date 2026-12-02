@@ -60,7 +60,7 @@ guest_program!(
     "    svc  #0x07",
 );
 
-// A thread created with processor ID -2 and priority 0x3f sets a flag in
+// A thread created with processor ID -2 and priority 0x3b sets a flag in
 // the data page of the module, with the BSS as its stack. It cannot run on
 // the core of the main thread while the main thread spins there, and it
 // runs while the main thread waits for it.
@@ -73,7 +73,7 @@ guest_program!(
     "    mov  x2, x19",
     "    add  x3, x19, #0x2, lsl #12",
     "    add  x3, x3, #0x800     // the end of the BSS",
-    "    mov  w4, #0x3f",
+    "    mov  w4, #0x3b",
     "    mov  w5, #-2",
     "    svc  #0x08",
     "    mov  x22, x1",
@@ -176,6 +176,128 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// Reads TotalMemorySize (6), UsedMemorySize (7), TotalNonSystemMemorySize
+// (21), UsedNonSystemMemorySize (22), SystemResourceSizeTotal (16) and
+// SystemResourceSizeUsed (17) with svcGetInfo.
+guest_program!(
+    non_system_memory,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #6",
+    "    svc  #0x29",
+    "    mov  x19, x1",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x20, x1",
+    "    mov  x1, #21",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #22",
+    "    svc  #0x29",
+    "    mov  x22, x1",
+    "    mov  x1, #16",
+    "    svc  #0x29",
+    "    mov  x23, x1",
+    "    mov  x1, #17",
+    "    svc  #0x29",
+    "    mov  x24, x1",
+    "    svc  #0x07",
+);
+
+// svcGetInfo CoreMask (0) and PriorityMask (1) of the current process.
+guest_program!(
+    get_core_and_priority_masks,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #1",
+    "    svc  #0x29",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    svc  #0x07",
+);
+
+// svcMapPhysicalMemory (0x2c): X0 the address, X1 the size. Maps a page at
+// the start of the alias region and writes to it, then maps three pages
+// from there. Reads both pages, UsedMemorySize (7), then gives an
+// unaligned address, a size of 0, a range in the heap region and a range
+// that wraps. Then svcQueryMemory of the alias region.
+guest_program!(
+    map_physical_memory,
+    "    movz x9, #0x10, lsl #32  // the alias region",
+    "    mov  x0, x9",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x19, x0",
+    "    mov  x10, #0x1234",
+    "    str  x10, [x9]",
+    "    mov  x0, x9",
+    "    mov  x1, #0x3000",
+    "    svc  #0x2c",
+    "    mov  x20, x0",
+    "    ldr  x21, [x9]",
+    "    ldr  x22, [x9, #0x2000]",
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x23, x1",
+    "    add  x0, x9, #0x800",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x24, x0",
+    "    mov  x0, x9",
+    "    mov  x1, #0",
+    "    svc  #0x2c",
+    "    mov  x25, x0",
+    "    movz x0, #0x20, lsl #32  // the heap region",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x26, x0",
+    "    movn x0, #0xfff          // 0xffff_ffff_ffff_f000",
+    "    mov  x1, #0x2000",
+    "    svc  #0x2c",
+    "    mov  x27, x0",
+    "    sub  sp, sp, #0x40",
+    "    mov  x0, sp",
+    "    mov  x2, x9",
+    "    svc  #0x06",
+    "    ldr  x28, [sp, #8]       // the size of the range",
+    "    ldr  w18, [sp, #16]      // the memory type",
+    "    svc  #0x07",
+);
+
+// svcCreateThread (0x8) on core 1 with priority 0x1b and 0x3c, outside
+// the priorities 28 to 59 of the NPDM, then with 0x1c and 0x3b, the ends
+// of the range. The threads are not started.
+guest_program!(
+    create_threads_at_the_ends_of_the_priorities,
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, sp",
+    "    mov  w5, #1",
+    "    mov  w4, #0x1b",
+    "    svc  #0x08",
+    "    mov  x19, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x3c",
+    "    svc  #0x08",
+    "    mov  x20, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x1c",
+    "    svc  #0x08",
+    "    mov  x21, x0",
+    "    adr  x1, 1f",
+    "    mov  w4, #0x3b",
+    "    svc  #0x08",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+    "1:  brk  #0",
+);
+
 // Asks for a heap of 8 GiB - 2 MiB.
 guest_program!(
     heap_of_8_gib_minus_2_mib,
@@ -194,6 +316,7 @@ mod needs_vm {
     use smac::hv::Error;
     use smac::layout::{CODE_START, HEAP_REGION, STACK_REGION};
     use smac::loader::{MAIN_THREAD_HANDLE, MAIN_THREAD_TLS};
+    use smac::memory_map::MemoryState;
     use smac::syndrome::{FaultStatus, Syndrome};
 
     /// The size of a module from `common::nso` in memory: three pages and
@@ -333,6 +456,86 @@ mod needs_vm {
             assert_eq!(x[19..22], [total, startup, startup + 0x40_0000]);
             assert_eq!(x[22], result, "switch_2: {switch_2}");
         }
+    }
+
+    /// The non-system memory sizes do not count the system resource of the
+    /// NPDM (SystemResourceSize at 0x14). The kernel uses none of the
+    /// resource.
+    #[test]
+    fn non_system_memory_leaves_out_the_system_resource() {
+        let mut npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let system_resource = 0x20_0000;
+        npdm[0x14..0x18].copy_from_slice(&u32::to_le_bytes(system_resource));
+        let run = run_exefs(&[nso(non_system_memory())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        let [total, used, total_non_system, used_non_system] = x[19..23] else {
+            unreachable!();
+        };
+        // One module of five pages, and a 4 MiB stack.
+        let startup = 0x5000 + 0x40_0000;
+        let system_resource = u64::from(system_resource);
+        assert_eq!([total, used], [0x2_6510_0000, startup + system_resource]);
+        assert_eq!(
+            [total_non_system, used_non_system],
+            [total - system_resource, startup]
+        );
+        assert_eq!(x[23..25], [system_resource, 0]);
+    }
+
+    /// The masks come from the ThreadInfo kernel capability of the NPDM:
+    /// the cores 0 to 5 and the priorities 28 to 59.
+    #[test]
+    fn get_info_gives_the_masks_of_the_npdm() {
+        let npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let run = run_exefs(&[nso(get_core_and_priority_masks())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0, 0x3f, 0, 0x0fff_ffff_f000_0000]);
+    }
+
+    /// svcMapPhysicalMemory maps new zero memory at the free pages of the
+    /// alias region and keeps the pages that are mapped; the memory counts
+    /// as used. The errors, in the order of Eden: InvalidAddress (0xcc01),
+    /// InvalidSize (0xca01), InvalidMemoryRegion (0xdc01) outside the alias
+    /// region and for a range that wraps.
+    #[test]
+    fn map_physical_memory_maps_the_alias_region() {
+        let mut npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let system_resource = 0x20_0000;
+        npdm[0x14..0x18].copy_from_slice(&u32::to_le_bytes(system_resource));
+        let run = run_exefs(&[nso(map_physical_memory())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        // One module of five pages, and a 4 MiB stack.
+        let used = 0x5000 + 0x40_0000 + u64::from(system_resource) + 0x3000;
+        assert_eq!(x[19..24], [0, 0, 0x1234, 0, used]);
+        assert_eq!(x[24..28], [0xcc01, 0xca01, 0xdc01, 0xdc01]);
+        assert_eq!(x[28], 0x3000);
+        assert_eq!(x[18] as u32, MemoryState::NORMAL.memory_type());
+    }
+
+    /// A new thread must have a priority of the priority mask of the NPDM:
+    /// InvalidPriority (0xe001) outside it.
+    #[test]
+    fn create_thread_takes_the_priorities_of_the_npdm() {
+        let npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let run = run_exefs(
+            &[nso(create_threads_at_the_ends_of_the_priorities())],
+            &npdm,
+        )
+        .unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0xe001, 0xe001, 0, 0]);
     }
 
     /// A heap must leave room for the code and the main thread stack in

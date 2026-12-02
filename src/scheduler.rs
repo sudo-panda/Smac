@@ -81,6 +81,10 @@ impl Scheduler {
         self.threads.get(&id).map(|thread| thread.state)
     }
 
+    pub fn priority(&self, id: ThreadId) -> Option<u8> {
+        self.threads.get(&id).map(|thread| thread.priority)
+    }
+
     pub fn core(&self, id: ThreadId) -> Option<usize> {
         self.threads.get(&id).map(|thread| thread.core)
     }

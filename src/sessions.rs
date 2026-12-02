@@ -23,7 +23,7 @@ use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::Error;
 use crate::ipc::{
     DOMAIN_RELEASE, MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL,
-    TYPE_CONTROL_WITH_CONTEXT, parse_request, reply_message,
+    TYPE_CONTROL_WITH_CONTEXT, TYPE_TIPC_CLOSE, parse_request, reply_message, tipc_reply_message,
 };
 use crate::kernel::UserMemory;
 use crate::memory_map::Permission;
@@ -218,7 +218,7 @@ impl Sessions {
         let request = parse_request(message, pid, domain.is_some())
             .map_err(|error| Error::Unsupported(format!("{error} to {name}")))?;
         match request.message_type {
-            TYPE_CLOSE => {
+            TYPE_CLOSE | TYPE_TIPC_CLOSE => {
                 if let Some(trace) = trace.as_mut() {
                     trace(&format!("ipc {name} close"));
                 }
@@ -298,6 +298,7 @@ impl Sessions {
             shared_memories,
             clock,
             events,
+            debug_texts,
         } = server;
         let mut service = self
             .objects
@@ -322,6 +323,7 @@ impl Sessions {
                 shared_memories,
                 clock,
                 events,
+                debug_texts: &mut *debug_texts,
                 objects: Vec::new(),
             };
             service
@@ -343,7 +345,11 @@ impl Sessions {
                 }
                 moved.append(&mut reply.move_handles);
                 reply.move_handles = moved;
-                reply_outcome(&reply, /* domain_objects= */ None)
+                if request.is_tipc() {
+                    tipc_reply_outcome(&reply, request.message_type)
+                } else {
+                    reply_outcome(&reply, /* domain_objects= */ None)
+                }
             }
             Target::Domain(domain) => {
                 let ids: Vec<u32> = outputs
@@ -457,6 +463,15 @@ fn reply_outcome(reply: &Reply, domain_objects: Option<&[u32]>) -> Result<Outcom
     Ok(Outcome::Reply(Box::new(message)))
 }
 
+fn tipc_reply_outcome(reply: &Reply, message_type: u16) -> Result<Outcome, Error> {
+    let message = tipc_reply_message(reply, message_type).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "a TIPC reply that does not fit in an IPC message: {reply:?}"
+        ))
+    })?;
+    Ok(Outcome::Reply(Box::new(message)))
+}
+
 /// The trace line of a request to `service`.
 fn ipc_trace_line(service: &dyn Session, request: &Request) -> String {
     let name = service.service_name();
@@ -475,6 +490,9 @@ pub struct Server<'a> {
     /// The system counter of the process.
     pub clock: Clock,
     pub events: &'a mut Events,
+    /// The debug texts of the services, in order, which the kernel adds to
+    /// the debug output of the process.
+    pub debug_texts: &'a mut Vec<String>,
 }
 
 /// The kernel as services see it.
@@ -486,6 +504,7 @@ struct ServiceContext<'a> {
     shared_memories: &'a mut SharedMemories,
     clock: Clock,
     events: &'a mut Events,
+    debug_texts: &'a mut Vec<String>,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -557,6 +576,10 @@ impl Context for ServiceContext<'_> {
                     handle_table::SIZE
                 ))
             })
+    }
+
+    fn debug_text(&mut self, text: String) {
+        self.debug_texts.push(text);
     }
 }
 
@@ -729,6 +752,14 @@ mod tests {
         fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             unreachable!()
         }
+
+        fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn physical_memory_size(&self) -> u64 {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a
@@ -769,6 +800,7 @@ mod tests {
                 shared_memories: &mut self.shared_memories,
                 clock: Clock::new(19_200_000),
                 events: &mut self.events,
+                debug_texts: &mut Vec::new(),
             };
             self.sessions.request(id, message, 0x51, server, None)
         }

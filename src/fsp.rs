@@ -213,6 +213,10 @@ mod tests {
         ) -> Result<u32, Error> {
             unreachable!("fsp-srv has no shared memory")
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     fn storage() -> (TestFolder, Storage) {

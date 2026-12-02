@@ -39,6 +39,12 @@ pub trait Service: Sized + Send + 'static {
     /// Ryujinx (src/Ryujinx.HLE/HOS/Services/ServerBase.cs,
     /// PointerBufferSize), which it gives for each service.
     const POINTER_BUFFER_SIZE: u16 = 0x8000;
+    /// True if the service takes TIPC requests, with the IDs of
+    /// `COMMANDS`. A TIPC request to another service is an error that
+    /// names it: Ryujinx has a TIPC command table only for sm:
+    /// (src/Ryujinx.HLE/HOS/Services/IpcService.cs and
+    /// Sm/IUserInterface.cs).
+    const TIPC: bool = false;
 }
 
 /// An open session to a service, as the kernel uses it. The cores of the
@@ -74,6 +80,13 @@ impl<S: Service> Session for S {
     }
 
     fn invoke(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        if request.is_tipc() && !S::TIPC {
+            return Err(Error::Unimplemented(format!(
+                "{} TIPC command {}",
+                S::NAME,
+                request.command
+            )));
+        }
         let command = S::COMMANDS
             .iter()
             .find(|command| command.id == request.command)
@@ -135,6 +148,10 @@ pub trait Context {
         permission: Permission,
         contents: &dyn Fn() -> Vec<u8>,
     ) -> Result<u32, Error>;
+
+    /// Adds `text` to the debug output of the process, as
+    /// svcOutputDebugString does.
+    fn debug_text(&mut self, text: String);
 }
 
 /// The services that sessions can open, by name.
@@ -164,6 +181,100 @@ impl Registry {
     /// the name.
     pub fn open(&self, name: &str) -> Option<Box<dyn Session>> {
         self.services.get(name).map(|new| new())
+    }
+}
+
+/// A context for unit tests of services.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A context with guest memory in regions, which keeps the output
+    /// objects and the debug texts. It has no services, no clock, no
+    /// events and no shared memory.
+    #[derive(Default)]
+    pub struct TestContext {
+        /// The guest memory: each region is its address and its bytes.
+        pub regions: Vec<(u64, Vec<u8>)>,
+        pub objects: Vec<Box<dyn Session>>,
+        pub texts: Vec<String>,
+    }
+
+    impl TestContext {
+        /// A context with `bytes` at `address`.
+        pub fn with_region(address: u64, bytes: Vec<u8>) -> TestContext {
+            TestContext {
+                regions: vec![(address, bytes)],
+                ..TestContext::default()
+            }
+        }
+
+        /// The `len` bytes at `address`, which must be in one region.
+        fn bytes(&mut self, address: u64, len: usize) -> Result<&mut [u8], Error> {
+            self.regions
+                .iter_mut()
+                .find_map(|(start, bytes)| {
+                    let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
+                    bytes.get_mut(offset..offset.checked_add(len)?)
+                })
+                .ok_or_else(|| {
+                    Error::Unsupported(format!("no test memory: {len:#x} bytes at {address:#x}"))
+                })
+        }
+    }
+
+    impl Context for TestContext {
+        fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
+            Ok(None)
+        }
+
+        fn output_object(&mut self, object: Box<dyn Session>) {
+            self.objects.push(object);
+        }
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.bytes(address, bytes.len())?.copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            bytes.copy_from_slice(self.bytes(address, bytes.len())?);
+            Ok(())
+        }
+
+        fn uptime(&self) -> Duration {
+            unreachable!("the test context has no clock")
+        }
+
+        fn create_event(&mut self) -> crate::event::EventId {
+            unreachable!("the test context has no events")
+        }
+
+        fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the test context has no events")
+        }
+
+        fn signal_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the test context has no events")
+        }
+
+        fn clear_event(&mut self, _: crate::event::EventId) {
+            unreachable!("the test context has no events")
+        }
+
+        fn shared_memory(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: Permission,
+            _: &dyn Fn() -> Vec<u8>,
+        ) -> Result<u32, Error> {
+            unreachable!("the test context has no shared memory")
+        }
+
+        fn debug_text(&mut self, text: String) {
+            self.texts.push(text);
+        }
     }
 }
 
@@ -242,6 +353,10 @@ mod tests {
         ) -> Result<u32, Error> {
             unreachable!("the services of the tests have no shared memory")
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     fn request(command: u32) -> Request {
@@ -277,6 +392,19 @@ mod tests {
         let error = session.invoke(&mut NoServices, &request(8)).unwrap_err();
         assert_eq!(error.to_string(), "unimplemented count command 8");
         assert_eq!(session.command_name(8), None);
+    }
+
+    #[test]
+    fn a_tipc_request_to_a_cmif_service_names_the_command() {
+        let tipc = Request {
+            message_type: 16 + 7,
+            command: 7,
+            ..Request::default()
+        };
+        let error = Counter::default()
+            .invoke(&mut NoServices, &tipc)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unimplemented count TIPC command 7");
     }
 
     #[test]

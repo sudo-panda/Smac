@@ -275,6 +275,73 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo of the Switch 2 info types 29 to 33 (Switchbrew SVC page,
+// [S2]): RemoteRegionAddress, RemoteRegionSize, RemoteMemoryUsage,
+// RemoteMemoryUsagePeak and ProcessPageSize.
+guest_program!(
+    get_switch_2_info,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x24, #0",
+    "    mov  x1, #29",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x19, x1",
+    "    mov  x1, #30",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x20, x1",
+    "    mov  x1, #31",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x21, x1",
+    "    mov  x1, #32",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x22, x1",
+    "    mov  x1, #33",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x23, x1",
+    "    svc  #0x07",
+);
+
+// svcGetInfo CoreMask (0) and PriorityMask (1) of the current process.
+guest_program!(
+    get_core_and_priority_masks,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #1",
+    "    svc  #0x29",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    svc  #0x07",
+);
+
+// svcMapPhysicalMemory of a page at the start of the alias region.
+guest_program!(
+    map_a_physical_page,
+    "    movz x0, #0x10, lsl #32  // the alias region",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
 guest_program!(
     get_info_of_a_session,
     "    adr  x1, 1f",
@@ -381,6 +448,122 @@ guest_program!(
     "    mov  x22, x0             // the handle closes",
     "    svc  #0x07",
     "1:  .asciz \"sm:\"",
+);
+
+// TIPC requests to sm: (libnx tipc.h: the type is the command ID plus 16,
+// the raw data the input). GetServiceHandle (1) before RegisterClient (0),
+// RegisterClient with the process ID, then GetServiceHandle of "smac:t".
+// A CMIF AddOne request goes to the new session. Then a TIPC close
+// message (type 15) to sm:.
+guest_program!(
+    tipc_requests_to_sm,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]          // the ServiceName \"smac:t\"",
+    "    mov  w10, #17            // GetServiceHandle, 2 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #8]       // the Result",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w21, [x9, #8]       // the Result",
+    "    mov  w10, #17            // GetServiceHandle again",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w22, [x9]           // the type",
+    "    ldr  w23, [x9, #4]       // the raw words and the special header flag",
+    "    ldr  w24, [x9, #8]       // the special header",
+    "    ldr  w25, [x9, #12]      // the moved handle",
+    "    ldr  w26, [x9, #16]      // the Result",
+    "    mov  w10, #4             // CMIF AddOne(41): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // command 0",
+    "    mov  w10, #41",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x25",
+    "    svc  #0x21",
+    "    ldr  w27, [x9, #32]      // the output",
+    "    mov  w10, #15            // TIPC close",
+    "    str  w10, [x9]",
+    "    str  wzr, [x9, #4]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x0, x19             // the session is closed",
+    "    svc  #0x21",
+    "    mov  x28, x0",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// Gets a session to smac:t with TIPC requests to sm:, then sends it a
+// CMIF Say(7) request.
+guest_program!(
+    service_debug_text,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF Say(7): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    mov  w10, #5",
+    "    str  w10, [x9, #24]",
+    "    mov  w10, #7",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
 );
 
 guest_program!(
@@ -595,9 +778,61 @@ guest_program!(
     "    brk  #0",
 );
 
+// svcGetThreadPriority (0xc): W1 the thread handle; W1 returns the
+// priority. The main thread asks for its own priority through the
+// pseudo-handle, creates a thread of priority 0x30 and asks for its
+// priority, then asks with a handle that is not in the table.
+guest_program!(
+    get_thread_priority,
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x0c",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    movz x1, #0x40, lsl #32  // the entry: never started",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the stack top: the heap",
+    "    mov  w4, #0x30",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    svc  #0x0c",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x1, #0x1234",
+    "    svc  #0x0c",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
+// svcGetThreadId (0x25): W1 the thread handle; X1 returns the ID. The main
+// thread asks for its own ID through the pseudo-handle, creates a thread
+// and asks for its ID, then asks with a handle that is not in the table.
+guest_program!(
+    get_thread_id,
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x25",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    movz x1, #0x40, lsl #32  // the entry: never started",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the stack top: the heap",
+    "    mov  w4, #0x30",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    svc  #0x25",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x1, #0x1234",
+    "    svc  #0x25",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
-// and with the main thread, which runs.
+// and with the main thread, which runs; then svcCreateThread with the
+// kernel priority 3.
 guest_program!(
     thread_errors,
     "    movz x19, #0x20, lsl #32",
@@ -628,6 +863,13 @@ guest_program!(
     "    mov  w0, #1              // the main thread",
     "    svc  #0x09",
     "    mov  x26, x0",
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    mov  x3, x19",
+    "    mov  w4, #3",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x27, x0",
     "    svc  #0x07",
     "1:  svc  #0x0a",
 );
@@ -1144,7 +1386,9 @@ fn program_addresses_match_the_layout() {
 mod needs_vm {
     use smac::hv::Error;
     use smac::hv::Vm;
-    use smac::layout::{CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, STACK_REGION};
+    use smac::layout::{
+        CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, REMOTE_REGION, STACK_REGION,
+    };
     use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
     use smac::nro::Nro;
     use smac::process::Process;
@@ -1396,6 +1640,35 @@ mod needs_vm {
         );
     }
 
+    /// An NRO has no NPDM: its threads can use the six cores and every
+    /// priority but the kernel priorities 0 to 3.
+    #[test]
+    fn get_info_gives_all_cores_and_priorities_to_an_nro() {
+        let run = run_nro(&nro(super::get_core_and_priority_masks())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0, 0x3f, 0, !0xf]);
+    }
+
+    /// An NRO has no system resource: svcMapPhysicalMemory gives
+    /// InvalidState (0xfa01), as in Eden.
+    #[test]
+    fn map_physical_memory_needs_a_system_resource() {
+        let run = run_nro(&nro(super::map_a_physical_page())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0xfa01);
+    }
+
+    #[test]
+    fn get_info_gives_the_switch_2_info_types() {
+        let run = run_nro(&nro(super::get_switch_2_info())).unwrap();
+        let registers = run.result.unwrap();
+        // The remote region, no remote memory, 4 KiB pages, and
+        // ResultSuccess for all five.
+        assert_eq!(
+            registers.x[19..25],
+            [REMOTE_REGION.start, REMOTE_REGION.size, 0, 0, 0x1000, 0]
+        );
+    }
+
     /// A session and a thread are not processes: InvalidHandle (0xe401,
     /// Ryujinx KernelResult.cs).
     #[test]
@@ -1445,6 +1718,29 @@ mod needs_vm {
         let run = run_nro(&nro(super::close_session())).unwrap();
         let registers = run.result.unwrap();
         assert_eq!(registers.x[20..23], [0xf601, 0xf601, 0]);
+    }
+
+    /// sm: takes TIPC requests: NotInitialized (0x415) before
+    /// RegisterClient, then a reply of the type of the request, with one
+    /// move handle (special header 1 << 5), and the Result after the
+    /// handle. The handle names a working session. After a TIPC close
+    /// message, the session gives PortRemoteClosed.
+    #[test]
+    fn sm_takes_tipc_requests() {
+        let run = run_nro(&nro(super::tipc_requests_to_sm())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..25], [0x415, 0, 17, 1 | 1 << 31, 1 << 5]);
+        assert_ne!(x[25], 0);
+        assert_eq!(x[26..29], [0, 42, 0xf601]);
+    }
+
+    /// The debug text of a service goes to the debug output of the
+    /// process.
+    #[test]
+    fn a_service_writes_to_the_debug_output() {
+        let run = run_nro(&nro(super::service_debug_text())).unwrap();
+        run.result.unwrap();
+        assert_eq!(run.debug_output, ["smac:t says 7"]);
     }
 
     #[test]
@@ -1661,14 +1957,37 @@ mod needs_vm {
         assert_eq!(x[24..27], [heap, second_tls, heap + 0x10000]);
     }
 
+    /// The main thread of an NRO has priority 0x2c, a new thread the
+    /// priority it is created with, and a handle that is not in the table
+    /// gives InvalidHandle.
+    #[test]
+    fn get_thread_priority_gives_the_priority_of_a_thread() {
+        let run = run_nro(&nro(super::get_thread_priority())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..24], [0, 0x2c, 0, 0x30, 0xe401]);
+    }
+
+    /// The main thread has ID 1 and the next thread ID 2. A handle that is
+    /// not in the table gives InvalidHandle.
+    #[test]
+    fn get_thread_id_gives_the_id_of_a_thread() {
+        let run = run_nro(&nro(super::get_thread_id())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..24], [0, 1, 0, 2, 0xe401]);
+    }
+
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
     /// 0xe001, InvalidCpuCore 0xe201, InvalidHandle 0xe401 and
-    /// InvalidState 0xfa01. Processor ID -2 is the default core.
+    /// InvalidState 0xfa01. Processor ID -2 is the default core. An NRO
+    /// does not have the kernel priorities.
     #[test]
     fn thread_svcs_check_their_arguments() {
         let run = run_nro(&nro(super::thread_errors())).unwrap();
         let x = run.result.unwrap().x;
-        assert_eq!(x[20..27], [0xe001, 0xe201, 0xe201, 0, 2, 0xe401, 0xfa01]);
+        assert_eq!(
+            x[20..28],
+            [0xe001, 0xe201, 0xe201, 0, 2, 0xe401, 0xfa01, 0xe001]
+        );
     }
 
     /// svcCloseHandle frees an exited thread and its thread-local region,

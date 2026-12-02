@@ -243,6 +243,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
         vec![ram],
         map,
         HEAP_IPA,
+        /* physical_window= */ 0,
     );
     let mut kernel = Kernel::new(memory, loader::NRO_SETTINGS);
     let start = Instant::now();
@@ -352,7 +353,7 @@ pub fn npdm(switch_2: bool, priority: u8, core: u8, stack_size: u32) -> Vec<u8> 
     let keys = if switch_2 { 0x300 } else { 0x200 };
     let acid_size = keys + 0x40;
     let aci0 = 0x80 + acid_size;
-    let mut bytes = vec![0; aci0 + 0x40];
+    let mut bytes = vec![0; aci0 + 0x44];
     let put = |bytes: &mut Vec<u8>, offset: usize, value: u32| {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     };
@@ -363,13 +364,24 @@ pub fn npdm(switch_2: bool, priority: u8, core: u8, stack_size: u32) -> Vec<u8> 
     bytes[0xf] = core;
     put(&mut bytes, 0x1c, stack_size);
     put(&mut bytes, 0x70, aci0 as u32);
-    put(&mut bytes, 0x74, 0x40);
+    put(&mut bytes, 0x74, 0x44);
     put(&mut bytes, 0x78, 0x80);
     put(&mut bytes, 0x7c, acid_size as u32);
     bytes[0x80 + keys..0x80 + keys + 4].copy_from_slice(b"ACID");
     bytes[aci0..aci0 + 4].copy_from_slice(b"ACI0");
+    // The kernel capabilities after the ACI0 header: one ThreadInfo, with
+    // the cores 0 to 5 and the priorities 28 to 59 (Switchbrew NPDM page).
+    put(&mut bytes, aci0 + 0x30, 0x40);
+    put(&mut bytes, aci0 + 0x34, 4);
+    put(&mut bytes, aci0 + 0x40, NPDM_THREAD_INFO);
     bytes
 }
+
+/// The ThreadInfo kernel capability of `npdm`: the highest core (5) in
+/// bits 24 to 31, the lowest core (0) in bits 16 to 23, the highest
+/// priority (28) in bits 10 to 15, the lowest priority (59) in bits 4 to 9,
+/// and 0b0111.
+pub const NPDM_THREAD_INFO: u32 = 5 << 24 | 28 << 10 | 59 << 4 | 0b0111;
 
 /// Loads the NRO `bytes` with `smac::loader` and `smac::process`, and runs
 /// it on the cores of `smac::cores` with the HLE kernel, with `DEADLINE` as
@@ -384,7 +396,8 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// copy handle to its shared memory: `TEST_SHARED_MEMORY_SIZE` bytes that
 /// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
 /// Command 3 (Event) gives a copy handle to the event of the session, and
-/// command 4 (Signal) signals it. It has no other command.
+/// command 4 (Signal) signals it. Command 5 (Say) takes a u32 and adds
+/// "smac:t says <u32>" to the debug output. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -427,6 +440,12 @@ impl AddOne {
         })
     }
 
+    fn say(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
+        context.debug_text(format!("smac:t says {input}"));
+        Ok(Reply::default())
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -458,6 +477,11 @@ impl Service for AddOne {
             id: 4,
             name: "Signal",
             handler: AddOne::signal,
+        },
+        Command {
+            id: 5,
+            name: "Say",
+            handler: AddOne::say,
         },
     ];
 }

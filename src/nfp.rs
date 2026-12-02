@@ -1099,6 +1099,10 @@ mod tests {
         ) -> Result<u32, Error> {
             unreachable!("nfp has no shared memory")
         }
+
+        fn debug_text(&mut self, _: String) {
+            unreachable!("the service of the test writes no debug text")
+        }
     }
 
     /// A plain amiibo made in code, with an application area if `area`.
