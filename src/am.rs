@@ -459,6 +459,35 @@ impl SelfController {
         )
     }
 
+    /// SetOperationModeChangedNotification (11) and
+    /// SetPerformanceModeChangedNotification (12): a u8 bool that turns the
+    /// OperationModeChanged or PerformanceModeChanged message on or off
+    /// (Eden self_controller.cpp and lifecycle_manager.h). Smac does not
+    /// change the operation mode or the performance mode, so no such
+    /// message comes, and the settings change nothing.
+    fn set_mode_changed_notification(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController mode changed notification")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SetRestartMessageEnabled (14): a u8 bool that turns the Resume
+    /// message on or off (Eden self_controller.cpp and lifecycle_manager.h,
+    /// SetResumeNotificationEnabled). The application gets Resume after a
+    /// suspension; Smac does not suspend it, so the setting changes
+    /// nothing.
+    fn set_restart_message_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController SetRestartMessageEnabled")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
     /// chooses if the application is suspended out of focus (Eden
     /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
@@ -506,9 +535,24 @@ impl Service for SelfController {
     const NAME: &'static str = "ISelfController";
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
+            id: 11,
+            name: "SetOperationModeChangedNotification",
+            handler: SelfController::set_mode_changed_notification,
+        },
+        Command {
+            id: 12,
+            name: "SetPerformanceModeChangedNotification",
+            handler: SelfController::set_mode_changed_notification,
+        },
+        Command {
             id: 13,
             name: "SetFocusHandlingMode",
             handler: SelfController::set_focus_handling_mode,
+        },
+        Command {
+            id: 14,
+            name: "SetRestartMessageEnabled",
+            handler: SelfController::set_restart_message_enabled,
         },
         Command {
             id: 16,
@@ -725,17 +769,19 @@ mod tests {
     }
 
     #[test]
-    fn out_of_focus_suspending_takes_a_bool() {
+    fn notification_and_suspension_settings_take_a_bool() {
         let mut controller = SelfController::new(Applet::default());
-        let enable = Request {
-            data: vec![1],
-            ..request(16)
-        };
-        let reply = Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
-        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
-        assert!(
-            Session::invoke(&mut controller, &mut TestContext::default(), &request(16)).is_err()
-        );
+        for command in [11, 12, 14, 16] {
+            let enable = Request {
+                data: vec![1],
+                ..request(command)
+            };
+            let reply =
+                Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+            let empty = request(command);
+            assert!(Session::invoke(&mut controller, &mut TestContext::default(), &empty).is_err());
+        }
     }
 
     #[test]
