@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::event::EventId;
+use crate::gpu_vm::GpuMappings;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
@@ -22,13 +23,15 @@ use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
 /// objects and the sync points of nvdrv, the events of the vertical sync,
-/// and the sync point server of the graphics supervisor.
+/// the sync point server of the graphics supervisor, and the mappings of
+/// GPU addresses.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
     pub syncpoints: SyncPoints,
     pub vsync: Vsync,
     pub syncpt_server: SyncptServer,
+    pub gpu_mappings: GpuMappings,
 }
 
 /// The events that the kernel signals at each vertical sync of the
@@ -356,7 +359,7 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 497",
             "a GPU session",
-            Box::new(GpuSession::default()),
+            Box::new(GpuSession::new(self.graphics.gpu_mappings.clone())),
         )
     }
 
@@ -672,6 +675,8 @@ pub struct GpuSession {
     /// The state that the session shares with its second session (command
     /// 22).
     state: Arc<Mutex<GpuState>>,
+    /// The mappings of GPU addresses, which the GPU uses.
+    mappings: GpuMappings,
 }
 
 #[derive(Default)]
@@ -683,9 +688,6 @@ struct GpuState {
     /// The GPU accessible memory of command 101, by handle: its address
     /// and size.
     memory: BTreeMap<u32, (u64, u64)>,
-    /// The mappings of command 211, by first GPU address: the size and the
-    /// guest virtual address that the GPU addresses give.
-    mappings: BTreeMap<u64, (u64, u64)>,
 }
 
 /// The GPU virtual addresses that Lichii gives to programs for their
@@ -707,6 +709,14 @@ const GRAPHICS_DEVICE_IDS: std::ops::RangeInclusive<u32> = 1..=63;
 const GPU_IDS: u32 = 32;
 
 impl GpuSession {
+    /// A session whose memory the GPU reads through `mappings`.
+    pub fn new(mappings: GpuMappings) -> GpuSession {
+        GpuSession {
+            mappings,
+            ..GpuSession::default()
+        }
+    }
+
     fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         handshake(context, request, "GpuSession")
     }
@@ -837,7 +847,7 @@ impl GpuSession {
             .last_key_value()
             .map_or(1, |(handle, _)| handle + 1);
         state.memory.insert(handle, (first, last - first + 1));
-        state.mappings.insert(first, (last - first + 1, first));
+        self.mappings.map(first, last - first + 1, first);
         drop(state);
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
@@ -867,7 +877,7 @@ impl GpuSession {
                 request.data.len()
             )));
         };
-        let mut state = self.lock();
+        let state = self.lock();
         let &(address, _) = state.memory.get(&handle).ok_or_else(|| {
             Error::Unsupported(format!(
                 "GpuSession 211 with the unknown memory handle {handle}"
@@ -878,9 +888,7 @@ impl GpuSession {
                 "GpuSession 211 with the last address {last:#x} before the first {first:#x}"
             )));
         }
-        state
-            .mappings
-            .insert(first, (last - first + 1, address + offset));
+        self.mappings.map(first, last - first + 1, address + offset);
         drop(state);
         let event = self.event_of_id(context, slot, 211)?;
         context.signal_event(event);
@@ -1811,7 +1819,10 @@ mod tests {
             assert_eq!(reply.data, handle.to_le_bytes());
         }
         assert_eq!(gpu.lock().memory[&2], (0x3000_0000, 0x2000));
-        assert_eq!(gpu.lock().mappings[&0x3000_0000], (0x2000, 0x3000_0000));
+        assert_eq!(
+            gpu.mappings.translate(0x3000_0000),
+            Some((0x3000_0000, 0x2000))
+        );
         let error = Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x1000)).unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -1844,7 +1855,10 @@ mod tests {
         let reply =
             Session::invoke(&mut gpu, &mut context, &map(1, 0x8000_0000, 0x8000_1fff)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
-        assert_eq!(gpu.lock().mappings[&0x8000_0000], (0x2000, 0x2000_1000));
+        assert_eq!(
+            gpu.mappings.translate(0x8000_0000),
+            Some((0x2000_1000, 0x2000))
+        );
         assert_eq!(context.events, [true]);
         let error = Session::invoke(&mut gpu, &mut context, &map(2, 0, 0)).unwrap_err();
         assert_eq!(

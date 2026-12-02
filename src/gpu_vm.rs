@@ -7,6 +7,9 @@
 //! and big pages above it. The defaults and the checks are those of Eden
 //! (nvhost_as_gpu.h, VM; nvhost_as_gpu.cpp, AllocAsEx).
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
 /// The size of a small page.
 pub const SMALL_PAGE_SIZE: u64 = 0x1000;
 
@@ -95,6 +98,33 @@ impl AddressSpace {
     }
 }
 
+/// The mappings of GPU virtual addresses to guest virtual addresses, which
+/// the GPU session makes and the GPU uses. A mapping at the first address
+/// of an earlier one replaces it.
+#[derive(Clone, Debug, Default)]
+pub struct GpuMappings(Arc<Mutex<BTreeMap<u64, (u64, u64)>>>);
+
+impl GpuMappings {
+    /// Maps the `size` bytes at the GPU address `gpu` to the guest virtual
+    /// address `guest`.
+    pub fn map(&self, gpu: u64, size: u64, guest: u64) {
+        self.lock().insert(gpu, (size, guest));
+    }
+
+    /// The guest virtual address of the GPU address `gpu`, and the number
+    /// of bytes of its mapping from there, if a mapping holds `gpu`.
+    pub fn translate(&self, gpu: u64) -> Option<(u64, u64)> {
+        let mappings = self.lock();
+        let (&start, &(size, guest)) = mappings.range(..=gpu).next_back()?;
+        let offset = gpu - start;
+        (offset < size).then(|| (guest + offset, size - offset))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, (u64, u64)>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +161,26 @@ mod tests {
         );
         let space = AddressSpace::new(0, 0x10_0000, 0x80_0000_0000, 0x4_0000_0000).unwrap();
         assert_eq!(space.split, 0x4_0000_0000);
+    }
+
+    #[test]
+    fn mappings_translate_the_addresses_that_they_hold() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x8000_0000, 0x2000, 0x20_0000_1000);
+        mappings.map(0x9000_0000, 0x1000, 0x20_0000_8000);
+        assert_eq!(
+            mappings.translate(0x8000_0000),
+            Some((0x20_0000_1000, 0x2000))
+        );
+        assert_eq!(mappings.translate(0x8000_1ffc), Some((0x20_0000_2ffc, 4)));
+        assert_eq!(mappings.translate(0x8000_2000), None);
+        assert_eq!(mappings.translate(0x8000_3000), None);
+        assert_eq!(mappings.translate(0x7fff_ffff), None);
+        mappings.map(0x8000_0000, 0x1000, 0x30_0000_0000);
+        assert_eq!(
+            mappings.translate(0x8000_0010),
+            Some((0x30_0000_0010, 0xff0))
+        );
     }
 
     #[test]
