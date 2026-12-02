@@ -1160,15 +1160,49 @@ guest_program!(
     "1:  brk  #0",
 );
 
-// svcSetThreadCoreMask of the main thread with no ideal core (-1).
+// A thread S of priority 0x20 spins on core 1 until a flag at heap + 8 is
+// set. Then svcSetThreadCoreMask of the main thread (core 0) with no ideal
+// core (-1) and the cores 1 and 2: on core 1, S would never let it run.
+// Then a thread of priority 0x3f on core 0 sets a flag, while the main
+// thread spins until it sees the flag. Then it sets the flag of S.
 guest_program!(
     set_thread_core_mask_without_an_ideal_core,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x19]",
+    "    adr  x1, 3f",
+    "    add  x2, x19, #8",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
     "    movz x0, #0xffff, lsl #16",
     "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
     "    mov  w1, #-1",
-    "    mov  x2, #0b11",
+    "    mov  x2, #0b110",
     "    svc  #0x0f",
+    "    mov  x20, x0",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    mov  x9, #1",
+    "    add  x10, x19, #8",
+    "    stlr x9, [x10]",
     "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+    "3:  ldar x9, [x0]",
+    "    cbz  x9, 3b",
+    "    svc  #0x0a",
 );
 
 // The checks of svcArbitrateLock (0x1a), svcArbitrateUnlock (0x1b),
@@ -2605,13 +2639,14 @@ mod needs_vm {
         );
     }
 
+    /// With no ideal core, a thread whose core is not in the mask moves to
+    /// the highest core of the mask, as in Eden (core 2, not core 1, where
+    /// a thread of a higher priority spins), and its old core runs other
+    /// threads.
     #[test]
-    fn a_thread_without_an_ideal_core_is_unsupported() {
+    fn a_thread_without_an_ideal_core_moves_into_its_mask() {
         let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unsupported: svcSetThreadCoreMask with no ideal core (-1)"
-        );
+        assert_eq!(run.result.unwrap().x[20], 0);
     }
 
     /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,

@@ -1693,10 +1693,12 @@ impl<M: UserMemory> Kernel<M> {
 
     /// svcSetThreadCoreMask, with the checks of Eden in their order
     /// (svc_thread.cpp, SetThreadCoreMask, and k_thread.cpp,
-    /// KThread::SetCoreMask). A thread of Smac runs only on its ideal core,
-    /// so the call moves the thread to its new ideal core. The affinity
-    /// mask is checked, and Smac does not keep it. A thread with no ideal
-    /// core (-1) is an error that says so.
+    /// KThread::SetCoreMask). A thread of Smac runs only on one core, so
+    /// the call moves the thread to its new ideal core. With no ideal core
+    /// (-1), the thread stays on its core if the mask has it, else it
+    /// moves to the highest core of the mask, as in Eden; Horizon can move
+    /// such a thread between the cores of the mask later. The affinity
+    /// mask is checked, and Smac does not keep it.
     fn set_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let mut ideal = vcpu.reg(Reg::x(1))? as u32 as i32;
@@ -1728,9 +1730,12 @@ impl<M: UserMemory> Kernel<M> {
                 current
             }
             IDEAL_CORE_DONT_CARE => {
-                return Err(Error::Unsupported(
-                    "svcSetThreadCoreMask with no ideal core (-1)".to_string(),
-                ));
+                let current = self.scheduler.core(id).unwrap();
+                if mask & 1 << current != 0 {
+                    current
+                } else {
+                    63 - mask.leading_zeros() as usize
+                }
             }
             // The process core mask has only cores of Smac.
             ideal => ideal as usize,
