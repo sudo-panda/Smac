@@ -484,6 +484,15 @@ impl GpuSession {
         })
     }
 
+    /// Command 21 (Start in Lichii, a guess): takes a u32 ID, and signals
+    /// the event of the ID, as Lichii does: the work of the ID is done at
+    /// once (nx2_gsv.h). Smac has no GPU that runs the work.
+    fn start(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context, request, 21)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 21", Vec::new())
+    }
+
     /// The event of the u32 ID of `request`, a request of `command`.
     fn event_of(
         &mut self,
@@ -527,6 +536,11 @@ impl Service for GpuSession {
             id: 12,
             name: "GetIdEvent (Lichii's guess)",
             handler: GpuSession::get_id_event,
+        },
+        Command {
+            id: 21,
+            name: "Start (Lichii's guess)",
+            handler: GpuSession::start,
         },
     ];
     const TIPC: bool = true;
@@ -747,6 +761,18 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
         );
+    }
+
+    /// Start signals the event of its ID.
+    #[test]
+    fn start_completes_at_once() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 3)).unwrap();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 4)).unwrap();
+        let reply = Session::invoke(&mut gpu, &mut context, &with_id(21, 4)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [false, true]);
     }
 
     #[test]
