@@ -1354,7 +1354,8 @@ impl GpuSession {
     /// same; the null GPU is done at once. A request with an unknown
     /// handle, a range outside its memory, or a range that wraps gives an
     /// error before Smac applies any request; Lichii writes a warning and
-    /// skips the request.
+    /// skips the request. A request of size 0 changes nothing, as in
+    /// Lichii.
     fn execute_sparse_map_requests(
         &mut self,
         context: &mut dyn Context,
@@ -1386,6 +1387,10 @@ impl GpuSession {
             let (gpu, size, offset) = (u64_at(0), u64_at(8), u64_at(0x20));
             let handle = u32::from_le_bytes(entry[0x18..0x1c].try_into().unwrap());
             kinds.push(entry[0x13]);
+            // Lichii skips a request of size 0 (ApplySparseMapRequest).
+            if size == 0 {
+                continue;
+            }
             if gpu.checked_add(size).is_none() {
                 return Err(Error::Unsupported(format!(
                     "GpuSession 216 of {size:#x} bytes at {gpu:#x}, which wraps"
@@ -2602,15 +2607,31 @@ mod tests {
             Some((0x2000_3000, 0x1000))
         );
         assert_eq!(context.events, [true]);
-        // A range past the end of the memory maps nothing.
-        context.regions[0].1 = entry(0xa000_0000, 0x1000, 0, 1, 0x4000);
-        context.regions[0].1.extend(entry(0, 0, 0, 0, 0));
+        // A request of size 0 changes nothing, whatever its handle.
+        context.regions[0].1 = entry(0x9000_2000, 0, 0, 1, 0);
+        context.regions[0].1.extend(entry(0x9000_0000, 0, 0, 9, 0));
+        Session::invoke(&mut gpu, &mut context, &execute).unwrap();
+        assert_eq!(
+            gpu.mappings.translate(0x9000_2000),
+            Some((0x2000_3000, 0x1000))
+        );
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_1000, 0x1000))
+        );
+        // A range past the end of the memory gives an error, and the
+        // request before it maps nothing.
+        context.regions[0].1 = entry(0xb000_0000, 0x1000, 0, 1, 0);
+        context.regions[0]
+            .1
+            .extend(entry(0xa000_0000, 0x1000, 0, 1, 0x4000));
         let error = Session::invoke(&mut gpu, &mut context, &execute).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("GpuSession 216 of 0x1000 bytes at 0xa0000000")
         );
+        assert_eq!(gpu.mappings.translate(0xb000_0000), None);
         assert_eq!(gpu.mappings.translate(0xa000_0000), None);
     }
 

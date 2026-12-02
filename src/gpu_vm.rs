@@ -138,8 +138,11 @@ struct SemaphoreRegions {
 
 impl GpuMappings {
     /// Maps the `size` bytes at the GPU address `gpu` to the guest virtual
-    /// address `guest`.
+    /// address `guest`. A size of 0 changes nothing.
     pub fn map(&self, gpu: u64, size: u64, guest: u64) {
+        if size == 0 {
+            return;
+        }
         let mut mappings = self.lock();
         cut(&mut mappings, gpu, gpu.saturating_add(size));
         mappings.insert(gpu, (size, guest));
@@ -417,6 +420,17 @@ mod tests {
         mappings.set_shadow(0x2000_0000, 3, 1);
         mappings.note_release(0x2000_0000);
         assert_eq!(mappings.acquire_value(0x2000_0000, 1), 1);
+    }
+
+    /// A mapping of 0 bytes changes nothing.
+    #[test]
+    fn an_empty_mapping_changes_nothing() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x1000_0000, 0x3000, 0x8000);
+        mappings.map(0x1000_1000, 0, 0x2_0000);
+        mappings.map(0x1000_0000, 0, 0x2_0000);
+        assert_eq!(mappings.translate(0x1000_0000), Some((0x8000, 0x3000)));
+        assert_eq!(mappings.translate(0x1000_1000), Some((0x9000, 0x2000)));
     }
 
     /// Unmapping guest memory unmaps each GPU address that maps to it, and
