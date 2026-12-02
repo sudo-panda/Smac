@@ -1097,6 +1097,17 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64.
+guest_program!(
+    wait_for_address_if_equal_64,
+    "    movz x0, #0x20, lsl #32  // the heap",
+    "    mov  w1, #3",
+    "    mov  x2, #0",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    svc  #0x07",
+);
+
 // svcBreak with Panic and a Result code of 4 bytes.
 guest_program!(
     break_with_a_result,
@@ -2808,6 +2819,17 @@ mod needs_vm {
         assert_eq!(
             registers.x[20..25],
             [0xfa01, 0xea01, 0xea01, 0xcc01, 0xf001]
+        );
+    }
+
+    /// The ArbitrationType WaitIfEqual64 ([19.0.0+]) is unimplemented, and
+    /// the error names it.
+    #[test]
+    fn wait_for_address_names_wait_if_equal_64() {
+        let run = run_nro(&nro(super::wait_for_address_if_equal_64())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented svcWaitForAddress of the ArbitrationType 3 (WaitIfEqual64)"
         );
     }
 

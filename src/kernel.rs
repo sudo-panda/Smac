@@ -176,10 +176,18 @@ pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
 const SIGNAL: u32 = 0;
 const SIGNAL_AND_INCREMENT_IF_EQUAL: u32 = 1;
 
-/// The ArbitrationType WaitIfEqual of svcWaitForAddress (Switchbrew SVC;
-/// the types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan and 2
-/// WaitIfEqual).
+/// The ArbitrationType WaitIfEqual of svcWaitForAddress (libnx svc.h; the
+/// types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan, 2 WaitIfEqual
+/// and, [19.0.0+], 3 WaitIfEqual64).
 const ARBITRATION_WAIT_IF_EQUAL: u32 = 2;
+
+/// The names of the other ArbitrationTypes of svcWaitForAddress, which
+/// Smac does not implement, by type (libnx svc.h).
+const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 3] = [
+    (0, "WaitIfLessThan"),
+    (1, "DecrementAndWaitIfLessThan"),
+    (3, "WaitIfEqual64"),
+];
 
 /// The bit of a lock that threads wait for (HandleWaitMask in Eden
 /// src/core/hle/kernel/svc_types.h).
@@ -1256,14 +1264,16 @@ impl<M: UserMemory> Kernel<M> {
         if let Some(result) = check_lock_address(address) {
             return continue_with(vcpu, result);
         }
-        match kind {
-            ARBITRATION_WAIT_IF_EQUAL => {}
-            0 | 1 => {
-                return Err(Error::Unimplemented(format!(
-                    "svcWaitForAddress of the ArbitrationType {kind}"
-                )));
-            }
-            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        if kind != ARBITRATION_WAIT_IF_EQUAL {
+            let name = UNIMPLEMENTED_ARBITRATION_TYPES
+                .iter()
+                .find(|&&(number, _)| number == kind);
+            let Some((_, name)) = name else {
+                return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE);
+            };
+            return Err(Error::Unimplemented(format!(
+                "svcWaitForAddress of the ArbitrationType {kind} ({name})"
+            )));
         }
         let Some(current) = self.read_u32(address) else {
             return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
