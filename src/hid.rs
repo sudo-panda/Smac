@@ -1257,6 +1257,19 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// SetMouseLibraryVersion ([21.0.0+] on Switchbrew HID_services, with no
+    /// description of its arguments): Eden takes the applet resource user
+    /// ID and gives success (hid_server.cpp, SetMouseLibraryVersion). The
+    /// mouse of Smac has no version to set, so Smac does the same.
+    fn set_mouse_library_version(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input_u32("SetMouseLibraryVersion", request)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// ActivateNpadWithRevision: takes the revision and the applet resource
     /// user ID, and activates the npads.
     fn activate_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -1323,6 +1336,11 @@ impl Service for Hid {
             id: 206,
             name: "SendVibrationValues",
             handler: Hid::send_vibrations,
+        },
+        Command {
+            id: 3150,
+            name: "SetMouseLibraryVersion",
+            handler: Hid::set_mouse_library_version,
         },
     ];
 }
@@ -1956,6 +1974,22 @@ mod tests {
         assert!(!input.lock().active);
         assert!(invoke(109, &[5, 0, 0, 0], &[]).is_ok());
         assert!(input.lock().active);
+    }
+
+    /// SetMouseLibraryVersion succeeds with the applet resource user ID.
+    #[test]
+    fn set_mouse_library_version_succeeds() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let reply = hid
+            .invoke(&mut Client(Vec::new()), &request(3150, &[0; 8], None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(
+            hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
+                .is_err()
+        );
     }
 
     /// SendVibrationValues changes no value if one of its handles is
