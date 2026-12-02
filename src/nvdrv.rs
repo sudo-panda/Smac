@@ -113,6 +113,8 @@ pub struct NvDrv {
     /// The address spaces of the files of /dev/nvhost-as-gpu, after
     /// INITIALIZE_EX.
     address_spaces: BTreeMap<u32, AddressSpace>,
+    /// The runlists of the files of /dev/nvhost-gpu, after CHANNEL_OPEN.
+    channel_runlists: BTreeMap<u32, i32>,
 }
 
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
@@ -130,6 +132,7 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
         next_fd: 0,
         events: BTreeMap::new(),
         address_spaces: BTreeMap::new(),
+        channel_runlists: BTreeMap::new(),
     }
 }
 
@@ -327,6 +330,10 @@ fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut 
 /// NV_services): 0x28 bytes, write.
 const AS_INITIALIZE_EX: u32 = 0x4028_4109;
 
+/// [S2] NVGPU_IOCTL_CHANNEL_OPEN of the channel devices (Switchbrew
+/// NV_services): an s32 runlist, write.
+const CHANNEL_OPEN: u32 = 0x4004_4820;
+
 /// NVGPU_AS_IOCTL_GET_VA_REGIONS of /dev/nvhost-as-gpu (Switchbrew
 /// NV_services): 0x40 bytes, read and write.
 const AS_GET_VA_REGIONS: u32 = 0xc040_4108;
@@ -521,6 +528,9 @@ impl NvDrv {
             (Device::NvhostAsGpu, None) if number == AS_INITIALIZE_EX => {
                 self.initialize_address_space(fd, &argument)?
             }
+            (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
+                self.open_channel(fd, &argument)?
+            }
             (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
                 self.syncpoint_shim(context, fd, &mut argument)
             }
@@ -576,6 +586,25 @@ impl NvDrv {
             return Ok(NV_INVALID_VALUE);
         };
         self.address_spaces.insert(fd, space);
+        Ok(NV_SUCCESS)
+    }
+
+    /// CHANNEL_OPEN of the channel `fd`: the s32 runlist of the channel.
+    /// Smac accepts the runlists of the engines of GetEngineInfo, and gives
+    /// an error for other runlists and for a second CHANNEL_OPEN.
+    fn open_channel(&mut self, fd: u32, argument: &[u8]) -> Result<u32, Error> {
+        let runlist = i32::from_le_bytes(argument[0..4].try_into().unwrap());
+        if !ENGINES.iter().any(|engine| engine[2] as i32 == runlist) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-gpu CHANNEL_OPEN with the runlist {runlist}, \
+                 which no engine has"
+            )));
+        }
+        if self.channel_runlists.insert(fd, runlist).is_some() {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-gpu CHANNEL_OPEN a second time on the file {fd}"
+            )));
+        }
         Ok(NV_SUCCESS)
     }
 
@@ -1113,6 +1142,24 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// A channel opens once, on the runlist of an engine.
+    #[test]
+    fn a_channel_opens_on_a_runlist_of_an_engine() {
+        let mut nvdrv = nvdrv();
+        assert_eq!(
+            nvdrv.open_channel(2, &1_i32.to_le_bytes()).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(nvdrv.channel_runlists[&2], 1);
+        assert!(nvdrv.open_channel(2, &0_i32.to_le_bytes()).is_err());
+        let error = nvdrv.open_channel(3, &2_i32.to_le_bytes()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: nvdrv /dev/nvhost-gpu CHANNEL_OPEN with the runlist 2, which no \
+             engine has"
+        );
     }
 
     /// GET_VA_REGIONS gives the small and the big pages.
