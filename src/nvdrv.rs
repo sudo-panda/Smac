@@ -6,7 +6,8 @@
 //! framebuffer uses: /dev/nvmap, the memory objects that the GPU and the
 //! display read, and /dev/nvhost-ctrl, which libnx opens for its fences
 //! (nvidia/fence.c, nvFenceInit). Switch 2 programs also open
-//! /dev/nvhost-ctrl-gpu, the control device of the GPU (Switchbrew
+//! /dev/nvhost-ctrl-gpu, the control device of the GPU, and
+//! /dev/nvhost-as-gpu, the device of the GPU address spaces (Switchbrew
 //! NV_services), through nvsrv.
 //!
 //! The commands and the ioctls are those that libnx sends (services/nv.c;
@@ -80,6 +81,7 @@ enum Device {
     Nvmap,
     NvhostCtrl,
     NvhostCtrlGpu,
+    NvhostAsGpu,
 }
 
 impl Device {
@@ -88,6 +90,7 @@ impl Device {
             Device::Nvmap => "/dev/nvmap",
             Device::NvhostCtrl => "/dev/nvhost-ctrl",
             Device::NvhostCtrlGpu => "/dev/nvhost-ctrl-gpu",
+            Device::NvhostAsGpu => "/dev/nvhost-as-gpu",
         }
     }
 }
@@ -398,6 +401,7 @@ impl NvDrv {
             "/dev/nvmap" => Device::Nvmap,
             "/dev/nvhost-ctrl" => Device::NvhostCtrl,
             "/dev/nvhost-ctrl-gpu" => Device::NvhostCtrlGpu,
+            "/dev/nvhost-as-gpu" => Device::NvhostAsGpu,
             _ => return Err(Error::Unimplemented(format!("nvdrv device {path}"))),
         };
         let fd = self.next_fd;
@@ -783,27 +787,30 @@ mod tests {
         }
     }
 
-    /// The GPU control device opens, and its ioctls name it.
+    /// The GPU devices open, and their ioctls name them.
     #[test]
-    fn the_gpu_control_device_opens() {
-        let mut context = crate::service::testing::TestContext::default();
-        let mut nvdrv = nvdrv();
-        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
-        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
-        assert_eq!(reply.data, [0, 0, 0, 0, 0, 0, 0, 0]);
-        let mut data = 0_u32.to_le_bytes().to_vec();
-        data.extend(0x4701_u32.to_le_bytes());
-        let ioctl = Request {
-            message_type: 4,
-            command: 1,
-            data,
-            ..Request::default()
-        };
-        let error = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "unimplemented nvdrv /dev/nvhost-ctrl-gpu ioctl 0x4701"
-        );
+    fn the_gpu_devices_open() {
+        for path in ["/dev/nvhost-ctrl-gpu", "/dev/nvhost-as-gpu"] {
+            let mut context = crate::service::testing::TestContext::default();
+            let mut nvdrv = nvdrv();
+            let open = open_request(&mut context, path);
+            let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+            assert_eq!(reply.data, [0, 0, 0, 0, 0, 0, 0, 0]);
+            let mut data = 0_u32.to_le_bytes().to_vec();
+            data.extend(0x4701_u32.to_le_bytes());
+            let ioctl = Request {
+                message_type: 4,
+                command: 1,
+                data,
+                ..Request::default()
+            };
+            let error =
+                crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unimplemented nvdrv {path} ioctl 0x4701")
+            );
+        }
     }
 
     /// GetCharacteristics through Ioctl3 writes the size, the layout of the
