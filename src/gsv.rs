@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::event::EventId;
-use crate::gpu_vm::GpuMappings;
+use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
@@ -1229,6 +1229,43 @@ impl GpuSession {
         undocumented(context, "GpuSession 211", Vec::new())
     }
 
+    /// Command 214 (CreateSparseRegion in Lichii): makes GPU-only memory,
+    /// at GPU addresses that the program does not map, as a job of a slot.
+    /// Lichii reads the u64 first and last GPU addresses at the offsets 4
+    /// and 12 of the input, u32 flags at offset 20 (0x200 a sparse region)
+    /// and the u32 slot at offset 0x24; it backs the region with memory of
+    /// its own and signals the event of the slot at once (nx2_gsv.h,
+    /// SubCreateGpuOnlyRegion). The null GPU writes only semaphores, so
+    /// Smac backs nothing: the GPU writes there are dropped with the
+    /// warning of unmapped GPU addresses. It signals the event of the slot.
+    /// A last address before the first, or a size that is not a multiple of
+    /// 4 KiB, gives an error; Lichii writes a warning.
+    fn create_sparse_region(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x24).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 214 with {} bytes of input, less than 0x28",
+                request.data.len()
+            )));
+        };
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        if !size.is_some_and(|size| size.is_multiple_of(SMALL_PAGE_SIZE)) {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 214 of {first:#x} to {last:#x}, which is not whole 4 KiB pages"
+            )));
+        }
+        let event = self.event_of_id(context, slot, 214)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 214", Vec::new())
+    }
+
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
     /// flags and a u64 debug label, and gives a u32 ID of a new graphics
     /// device, which later calls name (nx2_gsv.h). Lichii gives the first
@@ -1375,6 +1412,11 @@ impl Service for GpuSession {
             id: 211,
             name: "NormalMapGpuMemory4K (Lichii's name)",
             handler: GpuSession::map_gpu_memory,
+        },
+        Command {
+            id: 214,
+            name: "CreateSparseRegion (Lichii's name)",
+            handler: GpuSession::create_sparse_region,
         },
         Command {
             id: 202,
@@ -2230,6 +2272,36 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 211 with the unknown memory handle 2"
         );
+    }
+
+    /// A sparse region job completes at once; a range that is not whole
+    /// pages gives an error.
+    #[test]
+    fn a_sparse_region_job_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| {
+            let mut data = vec![0; 0x30];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[0x24..0x28].copy_from_slice(&3_u32.to_le_bytes());
+            Request { data, ..tipc(214) }
+        };
+        let reply = Session::invoke(
+            &mut gpu,
+            &mut context,
+            &create(0x81_0000_0000, 0x81_0000_ffff),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [true]);
+        assert_eq!(context.warnings.len(), 1);
+        let error = Session::invoke(&mut gpu, &mut context, &create(0x1000, 0x1800)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 214 of 0x1000 to 0x1800, which is not whole 4 KiB pages"
+        );
+        assert!(Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x0fff)).is_err());
     }
 
     /// Ranges of GPU memory that do not fit give errors.
