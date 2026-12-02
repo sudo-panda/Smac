@@ -23,8 +23,8 @@ use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
 /// objects and the sync points of nvdrv, the events of the vertical sync,
-/// the sync point server of the graphics supervisor, and the mappings of
-/// GPU addresses.
+/// the sync point server and the native objects of the graphics
+/// supervisor, and the mappings of GPU addresses.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
@@ -32,6 +32,27 @@ pub struct Graphics {
     pub vsync: Vsync,
     pub syncpt_server: SyncptServer,
     pub gpu_mappings: GpuMappings,
+    pub native: NativeObjects,
+}
+
+/// The native objects of the graphics supervisor, which its vi2 sessions
+/// also use, as in Lichii (nx2_gsv.h, Nx2NativeObjects): the native
+/// memory of GraphicsSupervisor 111.
+#[derive(Clone, Default)]
+pub struct NativeObjects(Arc<Mutex<NativeState>>);
+
+#[derive(Default)]
+struct NativeState {
+    /// The size of each native memory, by ID.
+    memories: BTreeMap<u32, u64>,
+    /// The last ID of a native memory.
+    last_memory: u32,
+}
+
+impl NativeObjects {
+    fn lock(&self) -> MutexGuard<'_, NativeState> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// The events that the kernel signals at each vertical sync of the
@@ -390,6 +411,33 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 1510", data)
     }
 
+    /// Command 111 (CreateNativeMemory in Lichii): takes a u8 mode, whose
+    /// meaning Lichii does not know, and a u64 size at offset 4, and gives
+    /// the u32 ID of a new native memory of the size. The IDs are 1, 2 and
+    /// so on, as Lichii gives (nx2_gsv.h). Smac gives the same, with a
+    /// warning.
+    fn create_native_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(_mode), Some(size)) = (
+            request.bytes::<1>(0),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 111 with {} bytes of input, not 12",
+                request.data.len()
+            )));
+        };
+        let mut native = self.graphics.native.lock();
+        native.last_memory += 1;
+        let id = native.last_memory;
+        native.memories.insert(id, size);
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 111", id.to_le_bytes().to_vec())
+    }
+
     /// Command 435 (CalculateNativeImageSize in Lichii): takes the
     /// preference of an image and a u32 count, as command 1510, and gives
     /// the u64 size of the count of images, with a count of 0 as 1
@@ -556,6 +604,11 @@ impl Service for GraphicsSupervisor {
             id: 434,
             name: "AttachGpuAddressSpace (Lichii's name)",
             handler: GraphicsSupervisor::command_434,
+        },
+        Command {
+            id: 111,
+            name: "CreateNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::create_native_memory,
         },
         Command {
             id: 435,
@@ -2095,6 +2148,22 @@ mod tests {
             let reply = Session::invoke(&mut supervisor, &mut context, &size).unwrap();
             assert_eq!(reply.data, (images * 80 * 64 * 720_u64).to_le_bytes());
         }
+    }
+
+    /// Native memory gets the IDs 1, 2 and so on.
+    #[test]
+    fn native_memory_gets_ids() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        for (id, size) in [(1_u32, 0xf0_0000_u64), (2, 0x1000)] {
+            let mut data = vec![1, 0, 0, 0];
+            data.extend(size.to_le_bytes());
+            let request = Request { data, ..tipc(111) };
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        assert_eq!(supervisor.graphics.native.lock().memories[&1], 0xf0_0000);
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(111)).is_err());
     }
 
     #[test]
