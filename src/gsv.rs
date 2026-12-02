@@ -182,7 +182,7 @@ impl GraphicsSupervisor {
              Smac gives a GPU session, as Lichii does"
                 .to_string(),
         );
-        let handle = context.open_session(Box::new(GpuSession))?;
+        let handle = context.open_session(Box::new(GpuSession::default()))?;
         Ok(Reply {
             copy_handles: vec![handle],
             ..Reply::default()
@@ -440,7 +440,11 @@ impl Service for SyncptSession {
 /// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
 /// have no public documentation; Lichii describes them (nx2_gsv.h,
 /// INx2GpuSession).
-pub struct GpuSession;
+#[derive(Default)]
+pub struct GpuSession {
+    /// The event of each ID, which the first use creates.
+    events: [Option<EventId>; GPU_IDS as usize],
+}
 
 /// The number of IDs of the GPU session, each with an event: Lichii's
 /// `NumIds` (nx2_gsv.h, INx2GpuSession).
@@ -459,6 +463,51 @@ impl GpuSession {
             .flat_map(|id: &u32| id.to_le_bytes());
         undocumented(context, "GpuSession 11", data.collect())
     }
+
+    /// Command 12 (GetIdEvent in Lichii, a guess): takes a u32 ID and gives
+    /// a copy handle to the event of the ID (nx2_gsv.h). Lichii takes the
+    /// ID modulo 32; Smac rejects an ID outside the range of command 11.
+    fn get_id_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let event = self.event_of(context, request, 12)?;
+        context.warn(
+            "GpuSession 12 has no public documentation of its arguments and output; \
+             Smac gives the event of the ID, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// The event of the u32 ID of `request`, a request of `command`.
+    fn event_of(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+        command: u32,
+    ) -> Result<EventId, Error> {
+        let id = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GpuSession {command} with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        let slot = self.events.get_mut(id as usize).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession {command} with ID {id}, outside 0 to {}",
+                GPU_IDS - 1
+            ))
+        })?;
+        Ok(*slot.get_or_insert_with(|| context.create_event()))
+    }
 }
 
 impl Service for GpuSession {
@@ -473,6 +522,11 @@ impl Service for GpuSession {
             id: 11,
             name: "GetIdRange (Lichii's guess)",
             handler: GpuSession::get_id_range,
+        },
+        Command {
+            id: 12,
+            name: "GetIdEvent (Lichii's guess)",
+            handler: GpuSession::get_id_event,
         },
     ];
     const TIPC: bool = true;
@@ -668,8 +722,31 @@ mod tests {
     #[test]
     fn the_gpu_ids_are_0_to_31() {
         let mut context = TestContext::default();
-        let reply = Session::invoke(&mut GpuSession, &mut context, &tipc(11)).unwrap();
+        let reply = Session::invoke(&mut GpuSession::default(), &mut context, &tipc(11)).unwrap();
         assert_eq!(reply.data, [0, 0, 0, 0, 31, 0, 0, 0]);
+    }
+
+    fn with_id(command: u32, id: u32) -> Request {
+        Request {
+            data: id.to_le_bytes().to_vec(),
+            ..tipc(command)
+        }
+    }
+
+    /// Each ID has one event.
+    #[test]
+    fn each_gpu_id_has_an_event() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        for (id, event) in [(3, 0), (31, 1), (3, 0)] {
+            let reply = Session::invoke(&mut gpu, &mut context, &with_id(12, id)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        let error = Session::invoke(&mut gpu, &mut context, &with_id(12, 32)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
+        );
     }
 
     #[test]
