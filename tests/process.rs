@@ -1334,6 +1334,22 @@ guest_program!(
     "    svc  #0x0a",
 );
 
+// svcGetCurrentProcessorNumber (0x10) on core 0, then after a move of the
+// main thread to core 2.
+guest_program!(
+    get_current_processor_number,
+    "    svc  #0x10",
+    "    mov  x19, x0",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #2",
+    "    mov  x2, #0b100",
+    "    svc  #0x0f",
+    "    svc  #0x10",
+    "    mov  x20, x0",
+    "    svc  #0x07",
+);
+
 // The main thread (core 0) raises a runnable thread of core 1 above the
 // thread that core 1 runs. A (priority 0x2c, core 1) marks that it runs,
 // then spins until a flag is set. B (priority 0x3f, core 1) sets the flag.
@@ -2683,6 +2699,12 @@ mod needs_vm {
         let run = run_nro(&nro(super::set_thread_priority())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[20..26], [0, 1, 0x2e, 0xe001, 0xe001, 0xe401]);
+    }
+
+    #[test]
+    fn get_current_processor_number_gives_the_core_of_the_thread() {
+        let run = run_nro(&nro(super::get_current_processor_number())).unwrap();
+        assert_eq!(run.result.unwrap().x[19..21], [0, 2]);
     }
 
     /// A runnable thread that gets a higher priority than the running

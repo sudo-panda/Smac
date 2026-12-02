@@ -211,6 +211,10 @@ pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
 /// handle and W1 the priority. W0 returns a Result code.
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
 
+/// svcGetCurrentProcessorNumber (`svc 0x10` in libnx svc.s). No input. W0
+/// returns the core of the thread.
+pub const SVC_GET_CURRENT_PROCESSOR_NUMBER: u16 = 0x10;
+
 /// svcGetThreadId (`svc 0x25` in libnx svc.s). W1 is the thread handle. W0
 /// returns a Result code, and X1 the thread ID.
 pub const SVC_GET_THREAD_ID: u16 = 0x25;
@@ -589,6 +593,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
         SVC_GET_THREAD_ID => "GetThreadId",
         SVC_SET_THREAD_PRIORITY => "SetThreadPriority",
+        SVC_GET_CURRENT_PROCESSOR_NUMBER => "GetCurrentProcessorNumber",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
@@ -2122,6 +2127,9 @@ impl<M: UserMemory> Kernel<M> {
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
             SVC_GET_THREAD_ID => self.get_thread_id(vcpu, core)?,
             SVC_SET_THREAD_PRIORITY => self.set_thread_priority(vcpu, core)?,
+            // The index of the core, as in Eden (svc_processor.cpp). Smac
+            // numbers its cores as the cores of the NPDM.
+            SVC_GET_CURRENT_PROCESSOR_NUMBER => reply(vcpu, core as u32)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
