@@ -114,6 +114,12 @@ pub const THREAD_LOCAL_AREA: Region = Region {
     size: 256 * TLS_SIZE,
 };
 
+/// The offset in a thread-local region where the kernel writes the handle
+/// of the thread (current_thread_handle of ThreadLocalRegion in Eden
+/// src/core/hle/kernel/k_thread.cpp, which writes it in KProcess::Run and
+/// svcCreateThread).
+pub const TLS_THREAD_HANDLE_OFFSET: u64 = 0x110;
+
 /// The thread-local region of the main thread: the first one after the
 /// reserved one. TPIDRRO_EL0 points to it.
 pub const MAIN_THREAD_TLS: u64 = THREAD_LOCAL_AREA.start + TLS_SIZE;
@@ -357,14 +363,18 @@ fn stack_mapping(size: u64) -> Mapping {
     }
 }
 
-/// The thread-local regions of the process.
+/// The thread-local regions of the process. The region of the main thread
+/// holds its handle.
 fn thread_local_mapping() -> Mapping {
+    let handle_at = (MAIN_THREAD_TLS - THREAD_LOCAL_AREA.start + TLS_THREAD_HANDLE_OFFSET) as usize;
+    let mut bytes = vec![0; handle_at + 4];
+    bytes[handle_at..].copy_from_slice(&(MAIN_THREAD_HANDLE as u32).to_le_bytes());
     Mapping {
         va: THREAD_LOCAL_AREA.start,
         size: THREAD_LOCAL_AREA.size,
         access: Access::UserReadWrite,
         state: MemoryState::THREAD_LOCAL,
-        bytes: Vec::new(),
+        bytes,
     }
 }
 
@@ -555,11 +565,15 @@ mod tests {
                     0x2_0000,
                     Access::UserReadWrite,
                     0x0440_200c,
-                    0
+                    // Up to the handle of the main thread, in the region
+                    // after the reserved one.
+                    0x200 + 0x110 + 4
                 ),
             ]
         );
         assert_eq!(image.heap_size, HEAP_SIZE);
+        let tls = &image.mappings.last().unwrap().bytes;
+        assert_eq!(tls[0x310..0x314], 1_u32.to_le_bytes());
     }
 
     #[test]

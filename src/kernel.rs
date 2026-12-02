@@ -24,6 +24,7 @@ use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, REMOTE_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+    TLS_THREAD_HANDLE_OFFSET,
 };
 use crate::memory_map::{
     MemoryInfo, Permission, RESULT_INVALID_ADDRESS, RESULT_INVALID_CURRENT_MEMORY,
@@ -1586,8 +1587,12 @@ impl<M: UserMemory> Kernel<M> {
         };
         self.next_thread += 1;
         // A new thread gets a zeroed thread-local region (Ryujinx
-        // KThread.Initialize).
-        self.memory.write(tls, &[0; TLS_SIZE as usize])?;
+        // KThread.Initialize), with its handle (Eden svc_thread.cpp,
+        // CreateThread).
+        let mut region = [0; TLS_SIZE as usize];
+        let handle_at = TLS_THREAD_HANDLE_OFFSET as usize;
+        region[handle_at..handle_at + 4].copy_from_slice(&handle.to_le_bytes());
+        self.memory.write(tls, &region)?;
         let thread = Thread {
             context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
             deadline: None,

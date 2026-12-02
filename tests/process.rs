@@ -1222,6 +1222,36 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// The main thread reads the word at 0x110 of its thread-local region,
+// then starts a thread on core 1 that writes the same word of its own
+// region to the heap and sets a flag.
+guest_program!(
+    read_the_thread_handles,
+    "    mrs  x9, tpidrro_el0",
+    "    ldr  w19, [x9, #0x110]",
+    "    movz x20, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x20]",
+    "    adr  x1, 2f",
+    "    mov  x2, x20",
+    "    add  x3, x20, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x21, x1             // the handle of the new thread",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "1:  ldar x9, [x20]",
+    "    cbz  x9, 1b",
+    "    ldr  w22, [x20, #8]",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    ldr  w10, [x9, #0x110]",
+    "    str  w10, [x0, #8]",
+    "    mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs; then svcCreateThread with the
@@ -2500,6 +2530,18 @@ mod needs_vm {
         let x = run.result.unwrap().x;
         assert_eq!(x[19..23], [0xcc01, 0xd401, 0, 0xe401]);
         assert_eq!(x[23..29], [0xcc01, 0, 0xea01, 0, 1, 0]);
+    }
+
+    /// Each thread finds its handle at 0x110 of its thread-local region, as
+    /// in Eden: 1 for the main thread, and the handle of svcCreateThread
+    /// for a new thread.
+    #[test]
+    fn a_thread_finds_its_handle_in_its_thread_local_region() {
+        let run = run_nro(&nro(super::read_the_thread_handles())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19], 1);
+        assert_eq!(x[22], x[21]);
+        assert_ne!(x[21], 0);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
