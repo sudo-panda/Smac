@@ -679,7 +679,10 @@ impl GpuSession {
     /// does not use, and gives a u32 handle of the memory, which later
     /// commands name (nx2_gsv.h, SubRegisterMemory). The handles are 1, 2
     /// and so on, as Lichii gives. Smac keeps the address and the size of
-    /// the memory, and rejects a last address before the first.
+    /// the memory, and maps the memory at the GPU addresses equal to its
+    /// own, as Lichii does (nvdrv/devices/nx2_stub_device.h,
+    /// Nx2GpuMemoryRegistry::Register). It rejects a last address before
+    /// the first.
     fn create_gpu_accessible_memory(
         &mut self,
         context: &mut dyn Context,
@@ -705,6 +708,7 @@ impl GpuSession {
             .last_key_value()
             .map_or(1, |(handle, _)| handle + 1);
         state.memory.insert(handle, (first, last - first + 1));
+        state.mappings.insert(first, (last - first + 1, first));
         drop(state);
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
@@ -1624,6 +1628,7 @@ mod tests {
             assert_eq!(reply.data, handle.to_le_bytes());
         }
         assert_eq!(gpu.lock().memory[&2], (0x3000_0000, 0x2000));
+        assert_eq!(gpu.lock().mappings[&0x3000_0000], (0x2000, 0x3000_0000));
         let error = Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x1000)).unwrap_err();
         assert_eq!(
             error.to_string(),
