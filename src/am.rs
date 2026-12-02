@@ -398,6 +398,19 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
+    /// chooses if the application is suspended out of focus (Eden
+    /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
+    /// not suspend the application, so it changes nothing.
+    fn set_out_of_focus_suspending_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController SetOutOfFocusSuspendingEnabled")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetFocusHandlingMode (13): three u8 bools. The first turns the
     /// FocusStateChanged message on or off, as in Eden (self_controller.cpp
     /// and lifecycle_manager.h, SetFocusStateChangedNotificationEnabled).
@@ -435,6 +448,11 @@ impl Service for SelfController {
             id: 13,
             name: "SetFocusHandlingMode",
             handler: SelfController::set_focus_handling_mode,
+        },
+        Command {
+            id: 16,
+            name: "SetOutOfFocusSuspendingEnabled",
+            handler: SelfController::set_out_of_focus_suspending_enabled,
         },
         Command {
             id: 91,
@@ -610,6 +628,20 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported: ISelfController SetFocusHandlingMode with 0 bytes of input, not 3"
+        );
+    }
+
+    #[test]
+    fn out_of_focus_suspending_takes_a_bool() {
+        let mut controller = SelfController::new(Applet::default());
+        let enable = Request {
+            data: vec![1],
+            ..request(16)
+        };
+        let reply = Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(
+            Session::invoke(&mut controller, &mut TestContext::default(), &request(16)).is_err()
         );
     }
 
