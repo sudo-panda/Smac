@@ -157,6 +157,8 @@ pub mod config;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nvdrv;
 
+pub mod gpu_vm;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
 

@@ -1,0 +1,111 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The GPU address spaces of /dev/nvhost-as-gpu (Switchbrew NV_services):
+//! ranges of GPU virtual addresses, with small pages of 4 KiB below a split
+//! and big pages above it. The defaults and the checks are those of Eden
+//! (nvhost_as_gpu.h, VM; nvhost_as_gpu.cpp, AllocAsEx).
+
+/// The size of a small page.
+pub const SMALL_PAGE_SIZE: u64 = 0x1000;
+
+/// The big page sizes that Eden accepts: 64 KiB and 128 KiB.
+const SUPPORTED_BIG_PAGE_SIZES: u32 = 0x30000;
+const DEFAULT_BIG_PAGE_SIZE: u32 = 0x20000;
+
+/// The start of the range is the big page size shifted left by this.
+const VA_START_SHIFT: u32 = 10;
+const DEFAULT_VA_SPLIT: u64 = 1 << 34;
+const DEFAULT_VA_END: u64 = 1 << 37;
+
+/// The size of the big page range after the end, for a range without a
+/// split: Lichii's (nvhost_as_gpu.cpp, AllocAsEx).
+const BIG_PAGES_WITHOUT_SPLIT: u64 = 4 << 30;
+
+/// A GPU address space: small pages from `start` to `split`, and big pages
+/// of `big_page_size` bytes from `split` to `end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressSpace {
+    pub big_page_size: u32,
+    pub start: u64,
+    pub split: u64,
+    pub end: u64,
+}
+
+impl AddressSpace {
+    /// The address space of INITIALIZE_EX, with `big_page_size` (0 for the
+    /// default), and `start`, `end` and `split` (a start of 0 for the
+    /// default range). `None` for a big page size that Eden rejects with
+    /// the NvResult BadValue: not a power of two, or not 64 KiB or 128 KiB.
+    ///
+    /// A split of 0 gives small pages from the start to the end, and big
+    /// pages in the 4 GiB after the end, as Lichii does: it says that Switch
+    /// 2 programs give no split and ask for small pages over the whole
+    /// range, and it keeps big pages after the end so that both page sizes
+    /// have a range (nvhost_as_gpu.cpp, AllocAsEx).
+    pub fn new(big_page_size: u32, start: u64, end: u64, split: u64) -> Option<AddressSpace> {
+        let mut space = AddressSpace {
+            big_page_size: DEFAULT_BIG_PAGE_SIZE,
+            start: u64::from(DEFAULT_BIG_PAGE_SIZE) << VA_START_SHIFT,
+            split: DEFAULT_VA_SPLIT,
+            end: DEFAULT_VA_END,
+        };
+        if big_page_size != 0 {
+            if !big_page_size.is_power_of_two() || big_page_size & SUPPORTED_BIG_PAGE_SIZES == 0 {
+                return None;
+            }
+            space.big_page_size = big_page_size;
+            space.start = u64::from(big_page_size) << VA_START_SHIFT;
+        }
+        if start != 0 {
+            space.start = start;
+            space.split = split;
+            space.end = end;
+            if split == 0 {
+                space.split = end;
+                space.end = end + BIG_PAGES_WITHOUT_SPLIT;
+            }
+        }
+        Some(space)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_space_is_that_of_eden() {
+        let space = AddressSpace::new(0, 0, 0, 0).unwrap();
+        assert_eq!(
+            space,
+            AddressSpace {
+                big_page_size: 0x20000,
+                start: 0x800_0000,
+                split: 1 << 34,
+                end: 1 << 37,
+            }
+        );
+        let space = AddressSpace::new(0x10000, 0, 0, 0).unwrap();
+        assert_eq!((space.big_page_size, space.start), (0x10000, 0x400_0000));
+    }
+
+    #[test]
+    fn big_pages_are_64_or_128_kib() {
+        assert!(AddressSpace::new(0x30000, 0, 0, 0).is_none());
+        assert!(AddressSpace::new(0x40000, 0, 0, 0).is_none());
+        assert!(AddressSpace::new(0x1000, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn a_range_without_a_split_has_only_small_pages() {
+        let space = AddressSpace::new(0, 0x10_0000, 0x80_0000_0000, 0).unwrap();
+        assert_eq!(
+            (space.start, space.split, space.end),
+            (0x10_0000, 0x80_0000_0000, 0x81_0000_0000)
+        );
+        let space = AddressSpace::new(0, 0x10_0000, 0x80_0000_0000, 0x4_0000_0000).unwrap();
+        assert_eq!(space.split, 0x4_0000_0000);
+    }
+}

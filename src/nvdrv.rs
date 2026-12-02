@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::event::EventId;
+use crate::gpu_vm::AddressSpace;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
@@ -102,6 +103,9 @@ pub struct NvDrv {
     next_fd: u32,
     /// The events of QueryEvent, by file and event ID.
     events: BTreeMap<(u32, u32), EventId>,
+    /// The address spaces of the files of /dev/nvhost-as-gpu, after
+    /// INITIALIZE_EX.
+    address_spaces: BTreeMap<u32, AddressSpace>,
 }
 
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
@@ -118,6 +122,7 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
         devices: BTreeMap::new(),
         next_fd: 0,
         events: BTreeMap::new(),
+        address_spaces: BTreeMap::new(),
     }
 }
 
@@ -311,6 +316,10 @@ fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut 
     NV_SUCCESS
 }
 
+/// NVGPU_AS_IOCTL_INITIALIZE_EX of /dev/nvhost-as-gpu (Switchbrew
+/// NV_services): 0x28 bytes, write.
+const AS_INITIALIZE_EX: u32 = 0x4028_4109;
+
 /// NVGPU_GPU_IOCTL_ZCULL_GET_CTX_SIZE of /dev/nvhost-ctrl-gpu (Switchbrew
 /// NV_services): gives a u32 size.
 const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
@@ -484,6 +493,9 @@ impl NvDrv {
             (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_ENGINE_INFO_3 => {
                 get_engine_info(context, &mut argument, bytes)
             }
+            (Device::NvhostAsGpu, None) if number == AS_INITIALIZE_EX => {
+                self.initialize_address_space(fd, &argument)?
+            }
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
                 gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                 argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
@@ -509,6 +521,28 @@ impl NvDrv {
             context.write(buffer.address, &argument)?;
         }
         Ok(reply(&[result]))
+    }
+
+    /// INITIALIZE_EX of /dev/nvhost-as-gpu: u32 flags, an s32 file, the
+    /// u32 big page size, a u32, and the u64 start, end and split of the
+    /// range (Eden nvhost_as_gpu.h, IoctlAllocAsEx). Gives the NvResult
+    /// BadValue for a big page size that Eden rejects. A second call on a
+    /// file gives an error, as Eden asserts.
+    fn initialize_address_space(&mut self, fd: u32, argument: &[u8]) -> Result<u32, Error> {
+        let u32_at =
+            |offset: usize| u32::from_le_bytes(argument[offset..offset + 4].try_into().unwrap());
+        let u64_at =
+            |offset: usize| u64::from_le_bytes(argument[offset..offset + 8].try_into().unwrap());
+        if self.address_spaces.contains_key(&fd) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-as-gpu INITIALIZE_EX a second time on the file {fd}"
+            )));
+        }
+        let Some(space) = AddressSpace::new(u32_at(8), u64_at(16), u64_at(24), u64_at(32)) else {
+            return Ok(NV_INVALID_VALUE);
+        };
+        self.address_spaces.insert(fd, space);
+        Ok(NV_SUCCESS)
     }
 
     /// An ioctl of /dev/nvmap: the type is 1, and the number gives the
@@ -969,6 +1003,27 @@ mod tests {
             let result = crate::service::Session::invoke(&mut nvdrv, &mut context, &query(fd, id));
             assert_eq!(result.unwrap_err().to_string(), error);
         }
+    }
+
+    /// INITIALIZE_EX sets the address space of its file once.
+    #[test]
+    fn an_address_space_initializes_once() {
+        let mut nvdrv = nvdrv();
+        let mut argument = [0; 0x28];
+        argument[8..12].copy_from_slice(&0x30000_u32.to_le_bytes());
+        assert_eq!(
+            nvdrv.initialize_address_space(3, &argument).unwrap(),
+            NV_INVALID_VALUE
+        );
+        argument[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        argument[16..24].copy_from_slice(&0x10_0000_u64.to_le_bytes());
+        argument[24..32].copy_from_slice(&0x80_0000_0000_u64.to_le_bytes());
+        assert_eq!(
+            nvdrv.initialize_address_space(3, &argument).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
+        assert!(nvdrv.initialize_address_space(3, &argument).is_err());
     }
 
     /// GetEngineInfo gives the size that the engines need, then the
