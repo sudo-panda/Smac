@@ -842,7 +842,6 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
-        registry.register::<crate::acc::AccountServiceForApplication>();
         registry.register::<crate::ectx::WriterForApplication>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<0>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
@@ -853,6 +852,7 @@ impl<M: UserMemory> Kernel<M> {
         let vsync_task = graphics.vsync.task();
         let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
         let applet = crate::am::Applet::new(graphics);
+        crate::acc::register(&mut registry, applet.account());
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
