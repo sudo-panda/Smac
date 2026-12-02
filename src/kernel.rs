@@ -21,7 +21,7 @@ use crate::handle_table::{HandleTable, Object};
 use crate::hid;
 use crate::hv::{Control, Error, HostCallHandler, Reg, SysReg, Vcpu};
 use crate::ipc::MESSAGE_SIZE;
-use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, STACK_REGION};
+use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, REMOTE_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
 };
@@ -1639,6 +1639,14 @@ fn process_info(info_type: u32) -> Option<u64> {
         // CreateProcess flag bit 13 (EnableAliasRegionExtraSize), so it is
         // 0, as in Ryujinx (KPageTableBase.cs, InitializeForProcess).
         28 => 0,
+        // The [S2] types: RemoteRegionAddress and RemoteRegionSize.
+        29 => REMOTE_REGION.start,
+        30 => REMOTE_REGION.size,
+        // RemoteMemoryUsage and RemoteMemoryUsagePeak: Smac does not
+        // implement svcMapRemoteMemory, so no remote memory is mapped.
+        31 | 32 => 0,
+        // ProcessPageSize: the guest page tables use the 4 KiB granule.
+        33 => mmu::GRANULE,
         _ => return None,
     })
 }
@@ -2095,7 +2103,7 @@ mod tests {
     #[test]
     fn process_info_gives_the_regions_of_the_layout() {
         // InfoType values from the Switchbrew SVC page.
-        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28]
+        let info: Vec<_> = [2, 3, 4, 5, 12, 13, 14, 15, 28, 29, 30, 31, 32, 33]
             .into_iter()
             .map(|info_type| process_info(info_type).unwrap())
             .collect();
@@ -2111,6 +2119,11 @@ mod tests {
                 STACK_REGION.start,
                 STACK_REGION.size,
                 0,
+                REMOTE_REGION.start,
+                REMOTE_REGION.size,
+                0,
+                0,
+                0x1000,
             ]
         );
         // TotalMemorySize is not implemented.

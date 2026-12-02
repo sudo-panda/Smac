@@ -275,6 +275,47 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo of the Switch 2 info types 29 to 33 (Switchbrew SVC page,
+// [S2]): RemoteRegionAddress, RemoteRegionSize, RemoteMemoryUsage,
+// RemoteMemoryUsagePeak and ProcessPageSize.
+guest_program!(
+    get_switch_2_info,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x24, #0",
+    "    mov  x1, #29",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x19, x1",
+    "    mov  x1, #30",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x20, x1",
+    "    mov  x1, #31",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x21, x1",
+    "    mov  x1, #32",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x22, x1",
+    "    mov  x1, #33",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    orr  x24, x24, x0        // the results",
+    "    mov  x23, x1",
+    "    svc  #0x07",
+);
+
 guest_program!(
     get_info_of_a_session,
     "    adr  x1, 1f",
@@ -1144,7 +1185,9 @@ fn program_addresses_match_the_layout() {
 mod needs_vm {
     use smac::hv::Error;
     use smac::hv::Vm;
-    use smac::layout::{CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, STACK_REGION};
+    use smac::layout::{
+        CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, REMOTE_REGION, STACK_REGION,
+    };
     use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
     use smac::nro::Nro;
     use smac::process::Process;
@@ -1393,6 +1436,18 @@ mod needs_vm {
         assert_eq!(
             registers.x[19..23],
             [0, HEAP_REGION.start, STACK_REGION.size, 0xe801]
+        );
+    }
+
+    #[test]
+    fn get_info_gives_the_switch_2_info_types() {
+        let run = run_nro(&nro(super::get_switch_2_info())).unwrap();
+        let registers = run.result.unwrap();
+        // The remote region, no remote memory, 4 KiB pages, and
+        // ResultSuccess for all five.
+        assert_eq!(
+            registers.x[19..25],
+            [REMOTE_REGION.start, REMOTE_REGION.size, 0, 0, 0x1000, 0]
         );
     }
 
