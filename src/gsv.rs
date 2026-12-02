@@ -43,10 +43,18 @@ pub struct NativeObjects(Arc<Mutex<NativeState>>);
 
 #[derive(Default)]
 struct NativeState {
-    /// The size of each native memory, by ID.
-    memories: BTreeMap<u32, u64>,
+    /// Each native memory, by ID.
+    memories: BTreeMap<u32, NativeMemory>,
     /// The last ID of a native memory.
     last_memory: u32,
+}
+
+/// A native memory: its size, and its address after a bind (command 423),
+/// both a guest and a GPU address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeMemory {
+    size: u64,
+    address: Option<u64>,
 }
 
 impl NativeObjects {
@@ -433,9 +441,54 @@ impl GraphicsSupervisor {
         let mut native = self.graphics.native.lock();
         native.last_memory += 1;
         let id = native.last_memory;
-        native.memories.insert(id, size);
+        native.memories.insert(
+            id,
+            NativeMemory {
+                size,
+                address: None,
+            },
+        );
         drop(native);
         undocumented(context, "GraphicsSupervisor 111", id.to_le_bytes().to_vec())
+    }
+
+    /// Command 423 (BindNativeGpuMemory in Lichii): takes the u32 ID of a
+    /// native memory, a u64 address and a u64 size at offset 4, the u32
+    /// handle of the GPU accessible memory (GpuSession 101) that holds them
+    /// at offset 0x14, and a u64 offset in it at offset 0x18. It binds the
+    /// native memory to the address; a memory of size 0 gets the size
+    /// (nx2_gsv.h, BindNativeGpuMemory and BindMemory). Smac does the same,
+    /// with a warning. Lichii makes a native memory for an unknown ID; Smac
+    /// gives an error.
+    fn bind_native_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(address), Some(size), Some(_), Some(_)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x14),
+            request.bytes::<8>(0x18),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                request.data.len()
+            )));
+        };
+        let mut native = self.graphics.native.lock();
+        let memory = native.memories.get_mut(&id).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with the unknown native memory {id}"
+            ))
+        })?;
+        memory.address = Some(address);
+        if memory.size == 0 {
+            memory.size = size;
+        }
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 423", Vec::new())
     }
 
     /// Command 435 (CalculateNativeImageSize in Lichii): takes the
@@ -609,6 +662,11 @@ impl Service for GraphicsSupervisor {
             id: 111,
             name: "CreateNativeMemory (Lichii's name)",
             handler: GraphicsSupervisor::create_native_memory,
+        },
+        Command {
+            id: 423,
+            name: "BindNativeGpuMemory (Lichii's name)",
+            handler: GraphicsSupervisor::bind_native_gpu_memory,
         },
         Command {
             id: 435,
@@ -2162,8 +2220,33 @@ mod tests {
             let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
             assert_eq!(reply.data, id.to_le_bytes());
         }
-        assert_eq!(supervisor.graphics.native.lock().memories[&1], 0xf0_0000);
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&1].size,
+            0xf0_0000
+        );
         assert!(Session::invoke(&mut supervisor, &mut context, &tipc(111)).is_err());
+        // Command 423 binds memory 2 to an address.
+        let bind = |id: u32| {
+            let mut data = id.to_le_bytes().to_vec();
+            data.extend(0x20_0400_0000_u64.to_le_bytes());
+            data.extend(0x2000_u64.to_le_bytes());
+            data.extend([0; 12]);
+            Request { data, ..tipc(423) }
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &bind(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&2],
+            NativeMemory {
+                size: 0x1000,
+                address: Some(0x20_0400_0000)
+            }
+        );
+        let error = Session::invoke(&mut supervisor, &mut context, &bind(3)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
+        );
     }
 
     #[test]
