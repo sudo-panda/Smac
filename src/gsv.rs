@@ -163,6 +163,32 @@ impl GraphicsSupervisor {
         })
     }
 
+    /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
+    /// handle to a new TIPC session of the GPU (nx2_gsv.h,
+    /// INx2GpuSession).
+    fn command_497(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<8>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 497 with {} bytes of input, not 8",
+                request.data.len()
+            )));
+        }
+        context.warn(
+            "GraphicsSupervisor 497 has no public documentation of its arguments and output; \
+             Smac gives a GPU session, as Lichii does"
+                .to_string(),
+        );
+        let handle = context.open_session(Box::new(GpuSession))?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
     /// Command 1402 (OpenNvsrvSession in Lichii): a copy handle to a new
     /// session of nvsrv, the NVIDIA driver server, which takes the
     /// commands of nvdrv (INvDrvServices). Lichii serves it with its nvdrv,
@@ -270,6 +296,11 @@ impl Service for GraphicsSupervisor {
             id: 204,
             name: "AttachSyncptMemory (Lichii's name)",
             handler: GraphicsSupervisor::command_204,
+        },
+        Command {
+            id: 497,
+            name: "OpenGpuSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_497,
         },
         Command {
             id: 1402,
@@ -403,6 +434,27 @@ impl Service for SyncptSession {
             handler: SyncptSession::command_21,
         },
     ];
+    const TIPC: bool = true;
+}
+
+/// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
+/// have no public documentation; Lichii describes them (nx2_gsv.h,
+/// INx2GpuSession).
+pub struct GpuSession;
+
+impl GpuSession {
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "GpuSession")
+    }
+}
+
+impl Service for GpuSession {
+    const NAME: &'static str = "GpuSession";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 0,
+        name: "Handshake (Lichii's name)",
+        handler: GpuSession::handshake,
+    }];
     const TIPC: bool = true;
 }
 
@@ -568,6 +620,29 @@ mod tests {
             "unsupported: GraphicsSupervisor 204 with copy handles [50, 52], \
              not two transfer memories"
         );
+    }
+
+    #[test]
+    fn command_497_gives_a_gpu_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let open = Request {
+            data: 5_u64.to_le_bytes().to_vec(),
+            ..tipc(497)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &open).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut gpu = context.objects.pop().unwrap();
+        assert_eq!(gpu.service_name(), "GpuSession");
+        let token = Request {
+            data: 0x77_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        assert_eq!(
+            gpu.invoke(&mut context, &token).unwrap().data,
+            0x77_u64.to_le_bytes()
+        );
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(497)).is_err());
     }
 
     #[test]
