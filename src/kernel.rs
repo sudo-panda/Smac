@@ -666,12 +666,13 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, hid with its update task, nfp:user with
-    /// the task of its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, appletOE, hid with its update task,
+    /// nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
+        registry.register::<crate::am::ApplicationProxyService>();
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
