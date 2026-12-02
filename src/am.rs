@@ -585,7 +585,24 @@ impl Interface for ApplicationFunctions {
     }
 }
 
+/// The LanguageCode of American English: the ASCII "en-US" with zeros
+/// after it, in a u64 (Switchbrew Settings_services page, LanguageCode).
+const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
+
 impl ApplicationFunctions {
+    /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
+    /// the application uses. Eden gives the system language if the NACP of
+    /// the application supports it, and allows all languages with no NACP
+    /// (application_functions.cpp). Smac reads no NACP and has no language
+    /// setting yet: it gives American English, the default system language
+    /// of Eden (settings.h, language_index).
+    fn get_desired_language(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: LANGUAGE_CODE_EN_US.to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// Command 320 ([20.0.0+]): Switchbrew gives no name and no arguments.
     /// Lichii and Eglantine give a u16 of 0 and say that the meaning is
     /// unknown (src/core/hle/service/am/service/application_functions.cpp,
@@ -617,6 +634,11 @@ impl ApplicationFunctions {
 impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
     const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 21,
+            name: "GetDesiredLanguage",
+            handler: ApplicationFunctions::get_desired_language,
+        },
         Command {
             id: 130,
             name: "GetGpuErrorDetectedSystemEvent",
@@ -954,6 +976,15 @@ mod tests {
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(context.warnings.len(), 2);
         assert!(context.warnings[1].ends_with("Smac gives no output, as Lichii and Eglantine do"));
+    }
+
+    #[test]
+    fn the_desired_language_is_american_english() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, b"en-US\0\0\0");
     }
 
     #[test]
