@@ -168,7 +168,7 @@ impl GpuMappings {
             })
             .collect();
         for (gpu, size) in parts {
-            cut(&mut mappings, gpu, gpu + size);
+            cut(&mut mappings, gpu, gpu.saturating_add(size));
         }
     }
 
@@ -448,6 +448,15 @@ mod tests {
         assert_eq!(mappings.translate(0x2000_0000), None);
         assert_eq!(mappings.translate(0x2000_1000), Some((0xa000, 0x1000)));
         assert_eq!(mappings.translate(0x3000_0000), Some((0x2_0000, 0x1000)));
+    }
+
+    /// A mapping that ends at the top of the GPU addresses unmaps too.
+    #[test]
+    fn unmapping_guest_memory_at_the_top_of_the_gpu_addresses() {
+        let mappings = GpuMappings::default();
+        mappings.map(0xffff_ffff_ffff_f000, 0x1000, 0x8000);
+        mappings.unmap_guest(0x8000, 0x1000);
+        assert_eq!(mappings.translate(0xffff_ffff_ffff_f000), None);
     }
 
     /// A removed semaphore region mirrors nothing and forgets its words.
