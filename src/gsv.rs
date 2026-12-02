@@ -8,7 +8,7 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::event::EventId;
@@ -551,6 +551,9 @@ struct GpuState {
     events: [Option<EventId>; GPU_IDS as usize],
     /// The IDs of the graphics devices of command 41.
     devices: BTreeSet<u32>,
+    /// The GPU accessible memory of command 101, by handle: its address
+    /// and size.
+    memory: BTreeMap<u32, (u64, u64)>,
 }
 
 /// The GPU virtual addresses that Lichii gives to programs for their
@@ -665,6 +668,42 @@ impl GpuSession {
         }
         let data = [u64::MAX, 0].iter().flat_map(|value| value.to_le_bytes());
         undocumented(context, "GpuSession 202", data.collect())
+    }
+
+    /// Command 101 (CreateGpuAccessibleMemory in Lichii): takes the u64
+    /// first and last addresses of memory that the program made GPU
+    /// accessible with svcSetGpuMemoryAttribute, and more words that Lichii
+    /// does not use, and gives a u32 handle of the memory, which later
+    /// commands name (nx2_gsv.h, SubRegisterMemory). The handles are 1, 2
+    /// and so on, as Lichii gives. Smac keeps the address and the size of
+    /// the memory, and rejects a last address before the first.
+    fn create_gpu_accessible_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last)) = (
+            request.bytes::<8>(0).map(u64::from_le_bytes),
+            request.bytes::<8>(8).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 101 with {} bytes of input, less than 16",
+                request.data.len()
+            )));
+        };
+        if last < first {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 101 with the last address {last:#x} before the first {first:#x}"
+            )));
+        }
+        let mut state = self.lock();
+        let handle = state
+            .memory
+            .last_key_value()
+            .map_or(1, |(handle, _)| handle + 1);
+        state.memory.insert(handle, (first, last - first + 1));
+        drop(state);
+        undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
 
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
@@ -787,6 +826,11 @@ impl Service for GpuSession {
             id: 41,
             name: "CreateGraphicsDevice (Lichii's name)",
             handler: GpuSession::create_graphics_device,
+        },
+        Command {
+            id: 101,
+            name: "CreateGpuAccessibleMemory (Lichii's name)",
+            handler: GpuSession::create_gpu_accessible_memory,
         },
         Command {
             id: 202,
@@ -1497,6 +1541,31 @@ mod tests {
         let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
         assert_eq!(reply.data, 1_u32.to_le_bytes());
         assert!(Session::invoke(&mut gpu, &mut context, &tipc(33)).is_err());
+    }
+
+    /// GPU accessible memory gets the handles 1, 2 and so on.
+    #[test]
+    fn gpu_accessible_memory_gets_handles() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        for (handle, first) in [(1_u32, 0x2000_0000), (2, 0x3000_0000)] {
+            let reply =
+                Session::invoke(&mut gpu, &mut context, &create(first, first + 0x1fff)).unwrap();
+            assert_eq!(reply.data, handle.to_le_bytes());
+        }
+        assert_eq!(gpu.lock().memory[&2], (0x3000_0000, 0x2000));
+        let error = Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x1000)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 101 with the last address 0x1000 before the first 0x2000"
+        );
     }
 
     /// Graphics devices get the IDs 1 to 63, then OutOfResource.
