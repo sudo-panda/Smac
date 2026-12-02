@@ -829,6 +829,180 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSetThreadCoreMask (0xf): W0 the thread, W1 the ideal core, X2 the
+// affinity mask. The main thread runs on core 0 and spins until a flag is
+// set. First it creates a thread of priority 0x3f on core 0 and moves it to
+// core 1, where it can run and set the flag. Then the main thread moves
+// itself to core 2, and starts a second thread of priority 0x3f on core 0,
+// which can run only if the main thread left core 0.
+guest_program!(
+    set_thread_core_mask_moves_threads,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x19]",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x1",
+    "    mov  w0, w20",
+    "    mov  w1, #1",
+    "    mov  x2, #0b10",
+    "    svc  #0x0f",
+    "    mov  x21, x0",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #2",
+    "    mov  x2, #0b100",
+    "    svc  #0x0f",
+    "    mov  x22, x0",
+    "    adr  x1, 2f",
+    "    add  x2, x19, #8",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    add  x10, x19, #8",
+    "3:  ldar x9, [x10]",
+    "    cbz  x9, 3b",
+    "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// The main thread on core 0 moves a thread between cores 2 and 1, 3000
+// times. The thread yields in a loop (svcSleepThread 0) and counts its
+// yields. After each move, the main thread spins until the count goes up by
+// two, so the thread must run on its new core after a yield.
+guest_program!(
+    move_a_thread_that_yields,
+    "    movz x19, #0x20, lsl #32 // the heap: the count",
+    "    str  xzr, [x19]",
+    "    adr  x1, 3f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x20, x1             // the thread",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    mov  x21, #3000          // the moves",
+    "    mov  x22, #1             // the core of the thread",
+    "1:  eor  x22, x22, #3        // 1 and 2 in turn",
+    "    mov  w0, w20",
+    "    mov  w1, w22",
+    "    mov  x2, #1",
+    "    lsl  x2, x2, x22",
+    "    svc  #0x0f",
+    "    ldar x9, [x19]",
+    "    add  x9, x9, #2",
+    "2:  ldar x10, [x19]",
+    "    cmp  x10, x9",
+    "    b.lo 2b",
+    "    subs x21, x21, #1",
+    "    b.ne 1b",
+    "    svc  #0x07",
+    "3:  mov  x19, x0",
+    "4:  mov  x0, #0",
+    "    svc  #0x0b",
+    "    ldr  x9, [x19]",
+    "    add  x9, x9, #1",
+    "    stlr x9, [x19]",
+    "    b    4b",
+);
+
+// The main thread moves itself between cores 1 and 0, 2000 times. Each
+// move needs the core that the thread leaves to wake its new core.
+guest_program!(
+    move_the_current_thread_back_and_forth,
+    "    mov  x21, #2000",
+    "    mov  x22, #0             // the core of the thread",
+    "1:  eor  x22, x22, #1",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, w22",
+    "    mov  x2, #1",
+    "    lsl  x2, x2, x22",
+    "    svc  #0x0f",
+    "    subs x21, x21, #1",
+    "    b.ne 1b",
+    "    svc  #0x07",
+);
+
+// svcSetThreadCoreMask errors on a created thread: a mask with core 6,
+// which the process does not have; an empty mask; ideal core 2 outside the
+// mask; ideal core 64; a handle that is not in the table. Then -3 (keep the
+// ideal core 1) with a mask without core 1, -3 with a mask with it, and -2
+// (the default core of the process).
+guest_program!(
+    set_thread_core_mask_errors,
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32",
+    "    mov  w4, #0x30",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x19, x1",
+    "    mov  w0, w19",
+    "    mov  w1, #1",
+    "    mov  x2, #0x42",
+    "    svc  #0x0f",
+    "    mov  x20, x0",
+    "    mov  w0, w19",
+    "    mov  x2, #0",
+    "    svc  #0x0f",
+    "    mov  x21, x0",
+    "    mov  w0, w19",
+    "    mov  w1, #2",
+    "    mov  x2, #0b10",
+    "    svc  #0x0f",
+    "    mov  x22, x0",
+    "    mov  w0, w19",
+    "    mov  w1, #64",
+    "    svc  #0x0f",
+    "    mov  x23, x0",
+    "    mov  w0, #0x1234",
+    "    mov  w1, #1",
+    "    svc  #0x0f",
+    "    mov  x24, x0",
+    "    mov  w0, w19",
+    "    mov  w1, #-3",
+    "    mov  x2, #0b100",
+    "    svc  #0x0f",
+    "    mov  x25, x0",
+    "    mov  w0, w19",
+    "    mov  x2, #0b110",
+    "    svc  #0x0f",
+    "    mov  x26, x0",
+    "    mov  w0, w19",
+    "    mov  w1, #-2",
+    "    mov  x2, #0",
+    "    svc  #0x0f",
+    "    mov  x27, x0",
+    "    svc  #0x07",
+    "1:  brk  #0",
+);
+
+// svcSetThreadCoreMask of the main thread with no ideal core (-1).
+guest_program!(
+    set_thread_core_mask_without_an_ideal_core,
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #-1",
+    "    mov  x2, #0b11",
+    "    svc  #0x0f",
+    "    svc  #0x07",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs; then svcCreateThread with the
@@ -1974,6 +2148,55 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_thread_id())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[19..24], [0, 1, 0, 2, 0xe401]);
+    }
+
+    /// A thread that moves runs on its new core, and the core that it left
+    /// runs the other threads. Without the moves, the threads of priority
+    /// 0x3f cannot run on core 0 while the main thread spins there.
+    #[test]
+    fn set_thread_core_mask_moves_threads_to_their_core() {
+        let run = run_nro(&nro(super::set_thread_core_mask_moves_threads())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[21..23], [0, 0]);
+    }
+
+    /// A thread that a move takes off its core in the middle of a yield runs
+    /// on its new core: the yield wakes the new core.
+    #[test]
+    fn a_thread_that_moves_while_it_yields_runs_on_its_new_core() {
+        let run = run_nro(&nro(super::move_a_thread_that_yields())).unwrap();
+        run.result.unwrap();
+    }
+
+    /// A thread that moves itself runs on its new core at once: the core
+    /// that it leaves wakes the new core, which does not wait for the next
+    /// task of the timer (4 ms). 2000 moves stay inside the time limit.
+    #[test]
+    fn a_thread_that_moves_itself_wakes_its_new_core() {
+        let run = run_nro(&nro(super::move_the_current_thread_back_and_forth())).unwrap();
+        run.result.unwrap();
+    }
+
+    /// The checks of Eden: InvalidCoreId (0xe201) for a core that the
+    /// process does not have, InvalidCombination (0xe801) for an empty mask
+    /// or an ideal core outside it, InvalidHandle (0xe401).
+    #[test]
+    fn set_thread_core_mask_checks_its_arguments() {
+        let run = run_nro(&nro(super::set_thread_core_mask_errors())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(
+            x[20..28],
+            [0xe201, 0xe801, 0xe801, 0xe201, 0xe401, 0xe801, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_thread_without_an_ideal_core_is_unsupported() {
+        let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unsupported: svcSetThreadCoreMask with no ideal core (-1)"
+        );
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority

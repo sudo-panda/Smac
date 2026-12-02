@@ -5,8 +5,9 @@
 //! The guest cores: a host thread with a vCPU for each core. The cores
 //! share the kernel, and its scheduler gives each core its threads.
 //!
-//! A core runs a thread until an SVC switches threads, or until a thread
-//! of a higher priority preempts it. Then it runs the next thread of the
+//! A core runs a thread until an SVC switches threads, until a thread of a
+//! higher priority preempts it, or until the thread moves to another core
+//! (svcSetThreadCoreMask). Then it runs the next thread of the
 //! core, or waits until a thread becomes runnable. The host thread of the
 //! run is the timer: it wakes the waiting threads at their deadlines. The
 //! run ends when the process exits, when a core has an error, when a host
@@ -289,9 +290,10 @@ impl<M: UserMemory> CoreHandler<'_, M> {
         }
     }
 
-    /// If a runnable thread of a higher priority must preempt the thread of
-    /// the core, and the core can take the thread off here, enters the
-    /// next thread. Otherwise the thread continues.
+    /// If the thread of the core must stop (`Kernel::should_preempt`), and
+    /// the core can take the thread off here, enters the next thread and
+    /// wakes the cores that the change concerns. Otherwise the thread
+    /// continues.
     fn switch_if_preempted(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let mut kernel = lock(&self.shared.kernel);
         if !kernel.should_preempt(self.core) {
@@ -301,6 +303,7 @@ impl<M: UserMemory> CoreHandler<'_, M> {
             return Ok(Control::Continue);
         };
         kernel.preempt(self.core, context);
+        signal(self.shared, &mut kernel, Some(self.core));
         drop(kernel);
         self.enter_next(vcpu)
     }

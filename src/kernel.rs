@@ -148,6 +148,11 @@ pub const SVC_START_THREAD: u16 = 0x09;
 /// handle. W0 returns a Result code, and W1 the priority.
 pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 
+/// svcSetThreadCoreMask (`svc 0xf` in libnx svc.s). W0 is the thread
+/// handle, W1 the ideal core and X2 the affinity mask. W0 returns a Result
+/// code.
+pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
+
 /// svcGetThreadId (`svc 0x25` in libnx svc.s). W1 is the thread handle. W0
 /// returns a Result code, and X1 the thread ID.
 pub const SVC_GET_THREAD_ID: u16 = 0x25;
@@ -160,8 +165,13 @@ pub const SVC_EXIT_THREAD: u16 = 0x0a;
 pub const CURRENT_THREAD_HANDLE: u32 = 0xffff_8000;
 
 /// The processor ID of svcCreateThread for the default core of the process
-/// (Switchbrew SVC page, CreateThread).
+/// (Switchbrew SVC page, CreateThread). svcSetThreadCoreMask takes it as
+/// the ideal core, and also -1 for no ideal core and -3 to keep the ideal
+/// core (IdealCoreUseProcessValue, IdealCoreDontCare and IdealCoreNoUpdate
+/// in Eden src/core/hle/kernel/svc_types.h).
 const DEFAULT_PROCESSOR: i32 = -2;
+const IDEAL_CORE_DONT_CARE: i32 = -1;
+const IDEAL_CORE_NO_UPDATE: i32 = -3;
 
 /// svcWaitSynchronization (`svc 0x18` in libnx svc.s). X1 is the address
 /// of the handles, W2 their number and X3 the timeout in nanoseconds
@@ -501,6 +511,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_START_THREAD => "StartThread",
         SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
         SVC_GET_THREAD_ID => "GetThreadId",
+        SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
@@ -1238,6 +1249,84 @@ impl<M: UserMemory> Kernel<M> {
         reply(vcpu, RESULT_SUCCESS)
     }
 
+    /// svcSetThreadCoreMask, with the checks of Eden in their order
+    /// (svc_thread.cpp, SetThreadCoreMask, and k_thread.cpp,
+    /// KThread::SetCoreMask). A thread of Smac runs only on its ideal core,
+    /// so the call moves the thread to its new ideal core. The affinity
+    /// mask is checked, and Smac does not keep it. A thread with no ideal
+    /// core (-1) is an error that says so.
+    fn set_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let mut ideal = vcpu.reg(Reg::x(1))? as u32 as i32;
+        let mut mask = vcpu.reg(Reg::x(2))?;
+        let process_mask = self.settings.core_mask;
+        if ideal == DEFAULT_PROCESSOR {
+            ideal = self.settings.main_thread_core as i32;
+            mask = 1 << ideal;
+        } else if mask | process_mask != process_mask {
+            return reply(vcpu, RESULT_INVALID_CPU_CORE);
+        } else if mask == 0 {
+            return reply(vcpu, RESULT_INVALID_COMBINATION);
+        } else if (0..64).contains(&ideal) {
+            if mask & 1 << ideal == 0 {
+                return reply(vcpu, RESULT_INVALID_COMBINATION);
+            }
+        } else if ideal != IDEAL_CORE_NO_UPDATE && ideal != IDEAL_CORE_DONT_CARE {
+            return reply(vcpu, RESULT_INVALID_CPU_CORE);
+        }
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let new_core = match ideal {
+            IDEAL_CORE_NO_UPDATE => {
+                let current = self.scheduler.core(id).unwrap();
+                if mask & 1 << current == 0 {
+                    return reply(vcpu, RESULT_INVALID_COMBINATION);
+                }
+                current
+            }
+            IDEAL_CORE_DONT_CARE => {
+                return Err(Error::Unsupported(
+                    "svcSetThreadCoreMask with no ideal core (-1)".to_string(),
+                ));
+            }
+            // The process core mask has only cores of Smac.
+            ideal => ideal as usize,
+        };
+        self.move_thread(id, new_core);
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
+    /// Makes `core` the core of thread `id`. A runnable thread that moves
+    /// can preempt the thread of its new core. A running thread leaves its
+    /// core at the next preemption check of that core
+    /// (`Scheduler::should_preempt`).
+    fn move_thread(&mut self, id: ThreadId, core: usize) {
+        let old = self.scheduler.set_core(id, core);
+        if old == core {
+            return;
+        }
+        match self.scheduler.state(id) {
+            Some(State::Runnable) => self.wake_core(core),
+            Some(State::Running) => {
+                // After two moves the thread can run on neither core.
+                let running = self.scheduler.running_core(id).unwrap();
+                self.preempt.push(running);
+            }
+            _ => {}
+        }
+    }
+
+    /// After a thread became runnable on `core`: wakes the cores that wait,
+    /// and stops the thread of `core` if the new thread has a higher
+    /// priority.
+    fn wake_core(&mut self, core: usize) {
+        self.wakeup = true;
+        if self.scheduler.should_preempt(core) {
+            self.preempt.push(core);
+        }
+    }
+
     /// The thread of `handle` for an SVC from `core`. The pseudo-handle
     /// `CURRENT_THREAD_HANDLE` names the thread that calls, as in Ryujinx
     /// (KHandleTable.GetKThread).
@@ -1403,6 +1492,12 @@ impl<M: UserMemory> Kernel<M> {
         let context = ThreadContext::save(vcpu)?;
         let id = self.scheduler.stop_running(core, state);
         self.threads.get_mut(&id).unwrap().context = Some(context);
+        // A thread that moved while it ran, and yields, runs on its new
+        // core.
+        let home = self.scheduler.core(id).unwrap();
+        if state == State::Runnable && home != core {
+            self.wake_core(home);
+        }
         Ok(id)
     }
 
@@ -1464,7 +1559,8 @@ impl<M: UserMemory> Kernel<M> {
             .min()
     }
 
-    /// True if a runnable thread of `core` must preempt its running thread.
+    /// True if the running thread of `core` must stop: a runnable thread of
+    /// a higher priority must preempt it, or it moved to another core.
     pub fn should_preempt(&self, core: usize) -> bool {
         self.scheduler.should_preempt(core)
     }
@@ -1480,11 +1576,16 @@ impl<M: UserMemory> Kernel<M> {
         std::mem::take(&mut self.wakeup)
     }
 
-    /// Takes the running thread off `core` for a thread of a higher
-    /// priority, with its context `context`.
+    /// Takes the running thread off `core`, for a thread of a higher
+    /// priority or because it moved, with its context `context`.
     pub fn preempt(&mut self, core: usize, context: ThreadContext) {
         let id = self.scheduler.preempt(core);
         self.threads.get_mut(&id).unwrap().context = Some(context);
+        // A thread that moved to another core runs there.
+        let home = self.scheduler.core(id).unwrap();
+        if home != core {
+            self.wake_core(home);
+        }
     }
 
     /// The context of the thread that ended the process, at its last SVC.
@@ -1562,6 +1663,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
             SVC_GET_THREAD_ID => self.get_thread_id(vcpu, core)?,
+            SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),

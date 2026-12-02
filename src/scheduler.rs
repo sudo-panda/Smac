@@ -85,6 +85,25 @@ impl Scheduler {
         self.threads.get(&id).map(|thread| thread.priority)
     }
 
+    /// Makes `core` the core of a thread, and gives its old core. A thread
+    /// that moves goes behind the other threads of its priority on its new
+    /// core, as in Eden (KPriorityQueue::ChangeAffinityMask). A running
+    /// thread keeps running on its old core until `preempt`.
+    pub fn set_core(&mut self, id: ThreadId, core: usize) -> usize {
+        assert!(core < CORE_COUNT);
+        let queued = self.take_queue_position();
+        let thread = self.threads.get_mut(&id).expect("a thread of the process");
+        if thread.core != core {
+            thread.queued = queued;
+        }
+        std::mem::replace(&mut thread.core, core)
+    }
+
+    /// The core that runs thread `id`, if one does.
+    pub fn running_core(&self, id: ThreadId) -> Option<usize> {
+        self.running.iter().position(|&running| running == Some(id))
+    }
+
     pub fn core(&self, id: ThreadId) -> Option<usize> {
         self.threads.get(&id).map(|thread| thread.core)
     }
@@ -111,15 +130,17 @@ impl Scheduler {
         self.should_preempt(core).then_some(core)
     }
 
-    /// True if a runnable thread of `core` has a higher priority than the
-    /// thread that the core runs.
+    /// True if the thread that `core` runs moved to another core, or if a
+    /// runnable thread of `core` has a higher priority than it.
     pub fn should_preempt(&self, core: usize) -> bool {
         let Some(running) = self.running[core] else {
             return false;
         };
-        let running = self.threads[&running].priority;
-        self.best(core)
-            .is_some_and(|best| self.threads[&best].priority < running)
+        let running = &self.threads[&running];
+        running.core != core
+            || self
+                .best(core)
+                .is_some_and(|best| self.threads[&best].priority < running.priority)
     }
 
     /// Starts the runnable thread of `core` with the highest priority, and
@@ -207,6 +228,33 @@ mod tests {
             scheduler.make_runnable(ThreadId(id));
         }
         scheduler
+    }
+
+    /// A runnable thread that moves runs on its new core. A running thread
+    /// that moves makes its old core stop it, then runs on the new core.
+    #[test]
+    fn a_thread_that_moves_runs_on_its_new_core() {
+        let mut scheduler = started(&[(1, 0x2c, 0), (2, 0x30, 0)]);
+        assert_eq!(scheduler.set_core(ThreadId(2), 1), 0);
+        assert_eq!(scheduler.take_next(1), Some(ThreadId(2)));
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
+        assert!(!scheduler.should_preempt(0));
+        scheduler.set_core(ThreadId(1), 2);
+        assert_eq!(scheduler.running_core(ThreadId(1)), Some(0));
+        assert!(scheduler.should_preempt(0));
+        assert_eq!(scheduler.preempt(0), ThreadId(1));
+        assert_eq!(scheduler.running_core(ThreadId(1)), None);
+        assert_eq!(scheduler.take_next(0), None);
+        assert_eq!(scheduler.take_next(2), Some(ThreadId(1)));
+    }
+
+    /// A thread that moves goes behind the threads of its priority that
+    /// wait on its new core.
+    #[test]
+    fn a_thread_that_moves_goes_behind_the_threads_of_its_new_core() {
+        let mut scheduler = started(&[(3, 0x2c, 0), (4, 0x2c, 2)]);
+        scheduler.set_core(ThreadId(3), 2);
+        assert_eq!(scheduler.take_next(2), Some(ThreadId(4)));
     }
 
     #[test]
