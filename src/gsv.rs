@@ -964,6 +964,8 @@ struct GpuState {
     /// The GPU accessible memory of command 101, by handle: its address
     /// and size.
     memory: BTreeMap<u32, (u64, u64)>,
+    /// The number of handles that command 101 gave.
+    memory_handles: u32,
 }
 
 /// The GPU virtual addresses that Lichii gives to programs for their
@@ -1138,7 +1140,8 @@ impl GpuSession {
     /// accessible with svcSetGpuMemoryAttribute, and more words that Lichii
     /// does not use, and gives a u32 handle of the memory, which later
     /// commands name (nx2_gsv.h, SubRegisterMemory). The handles are 1, 2
-    /// and so on, as Lichii gives. Smac keeps the address and the size of
+    /// and so on, as Lichii gives, and a handle that command 102 destroyed
+    /// does not come again. Smac keeps the address and the size of
     /// the memory, and maps the memory at the GPU addresses equal to its
     /// own, as Lichii does (nvdrv/devices/nx2_stub_device.h,
     /// Nx2GpuMemoryRegistry::Register). It rejects a last address before
@@ -1165,10 +1168,12 @@ impl GpuSession {
             )));
         };
         let mut state = self.lock();
-        let handle = state
-            .memory
-            .last_key_value()
-            .map_or(1, |(handle, _)| handle + 1);
+        let Some(handle) = state.memory_handles.checked_add(1) else {
+            return Err(Error::Unsupported(
+                "GpuSession 101 after 0xffffffff handles".to_string(),
+            ));
+        };
+        state.memory_handles = handle;
         state.memory.insert(handle, (first, size));
         self.mappings.map(first, size, first);
         drop(state);
@@ -2454,6 +2459,9 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 102 with the unknown memory handle 1"
         );
+        // New memory gets a new handle.
+        let reply = Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        assert_eq!(reply.data, 2_u32.to_le_bytes());
     }
 
     /// A map job keeps the mapping and completes at once.
