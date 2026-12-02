@@ -140,24 +140,15 @@ impl GpuMappings {
     /// Maps the `size` bytes at the GPU address `gpu` to the guest virtual
     /// address `guest`.
     pub fn map(&self, gpu: u64, size: u64, guest: u64) {
-        let end = gpu.saturating_add(size);
         let mut mappings = self.lock();
-        let covered: Vec<(u64, (u64, u64))> = mappings
-            .range(..end)
-            .filter(|&(&start, &(size, _))| start.saturating_add(size) > gpu)
-            .map(|(&start, &mapping)| (start, mapping))
-            .collect();
-        for (start, (old_size, old_guest)) in covered {
-            mappings.remove(&start);
-            if start < gpu {
-                mappings.insert(start, (gpu - start, old_guest));
-            }
-            let old_end = start.saturating_add(old_size);
-            if old_end > end {
-                mappings.insert(end, (old_end - end, old_guest + (end - start)));
-            }
-        }
+        cut(&mut mappings, gpu, gpu.saturating_add(size));
         mappings.insert(gpu, (size, guest));
+    }
+
+    /// Unmaps the `size` bytes at the GPU address `gpu`, and keeps the other
+    /// parts of the mappings that held them.
+    pub fn unmap(&self, gpu: u64, size: u64) {
+        cut(&mut self.lock(), gpu, gpu.saturating_add(size));
     }
 
     /// The guest virtual address of the GPU address `gpu`, and the number
@@ -249,6 +240,26 @@ impl GpuMappings {
         self.semaphores
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Removes the GPU addresses from `gpu` to `end` from `mappings`, and keeps
+/// the other parts of the mappings that held them.
+fn cut(mappings: &mut BTreeMap<u64, (u64, u64)>, gpu: u64, end: u64) {
+    let covered: Vec<(u64, (u64, u64))> = mappings
+        .range(..end)
+        .filter(|&(&start, &(size, _))| start.saturating_add(size) > gpu)
+        .map(|(&start, &mapping)| (start, mapping))
+        .collect();
+    for (start, (old_size, old_guest)) in covered {
+        mappings.remove(&start);
+        if start < gpu {
+            mappings.insert(start, (gpu - start, old_guest));
+        }
+        let old_end = start.saturating_add(old_size);
+        if old_end > end {
+            mappings.insert(end, (old_end - end, old_guest + (end - start)));
+        }
     }
 }
 
