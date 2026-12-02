@@ -374,6 +374,10 @@ const ALLOC_GPFIFO_EX2: u32 = 0xc020_481a;
 /// NV_services): 16 bytes, read and write.
 const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
 
+/// NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER of the channel devices
+/// (Switchbrew NV_services): 24 bytes, read and write.
+const SET_ERROR_NOTIFIER: u32 = 0xc018_480c;
+
 /// The engine object classes of the GPU characteristics: 2D, 3D
 /// (AMPERE_B), compute (AMPERE_COMPUTE_B), inline to memory, DMA copy
 /// (AMPERE_DMA_COPY_B) and GPFIFO (AMPERE_CHANNEL_GPFIFO_A).
@@ -592,6 +596,12 @@ impl NvDrv {
             (Device::NvhostGpu, None) if number == ALLOC_OBJ_CTX => {
                 self.allocate_object(fd, &mut argument)?
             }
+            // SET_ERROR_NOTIFIER: a u64 offset, a u64 size and the u32 nvmap
+            // handle of memory where the GPU writes the errors of the
+            // channel (Eden nvhost_gpu.h, IoctlSetErrorNotifier). The GPU of
+            // Smac makes no errors, so it does not keep the memory; Eden
+            // also only gives success.
+            (Device::NvhostGpu, None) if number == SET_ERROR_NOTIFIER => NV_SUCCESS,
             (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                 self.bind_channel_to_group(fd, &argument)?
             }
@@ -1349,6 +1359,31 @@ mod tests {
             nvdrv.allocate_gpfifo(1, &mut argument),
             NV_ALREADY_ALLOCATED
         );
+    }
+
+    /// SET_ERROR_NOTIFIER succeeds and leaves its argument.
+    #[test]
+    fn the_error_notifier_of_a_channel_is_set() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        context.regions.push((0x2000, vec![7; 24]));
+        context.regions.push((0x3000, vec![0; 24]));
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(SET_ERROR_NOTIFIER.to_le_bytes());
+        let ioctl = Request {
+            message_type: 4,
+            command: 1,
+            data,
+            sends: vec![buffer(0x2000, 24)],
+            receives: vec![buffer(0x3000, 24)],
+            ..Request::default()
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        assert_eq!(context.regions[2].1, [7; 24]);
     }
 
     /// A channel has one object of each class of the GPU.
