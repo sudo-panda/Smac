@@ -13,9 +13,7 @@ use crate::hv::{Error, GuestMemory, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, V
 use crate::kernel::{RESULT_SUCCESS, UserMemory};
 use crate::layout::{ADDRESS_SPACE, KERNEL_CODE};
 use crate::loader::{Entry, Image, Mapping};
-use crate::memory_map::{
-    ATTRIBUTE_UNCACHED, HeapChange, MemoryInfo, MemoryMap, MemoryState, Permission, Regions,
-};
+use crate::memory_map::{HeapChange, MemoryInfo, MemoryMap, MemoryState, Permission, Regions};
 use crate::mmu::{self, Access, GRANULE, PageTables};
 use crate::shared_memory::SharedMemoryId;
 use crate::{boot, vectors};
@@ -747,14 +745,12 @@ impl UserMemory for ProcessMemory<'_> {
         })
     }
 
+    /// Uncached changes only the memory map: the pages stay cacheable, as
+    /// in Eden, whose host memory has one kind (k_page_table_base.cpp,
+    /// Operate with ChangePermissionsAndRefreshAndFlush protects the pages
+    /// again with the same permission). The services and the GPU of Smac
+    /// run on the host CPU, coherent with the caches of the guest.
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
-        if mask & ATTRIBUTE_UNCACHED != 0 {
-            // Uncached changes the cache attributes of the stage 1 pages,
-            // and the page tables have one kind of memory.
-            return Err(Error::Unsupported(format!(
-                "svcSetMemoryAttribute with Uncached in the mask {mask:#x}"
-            )));
-        }
         let mut map = lock(&self.map);
         Ok(match map.set_attribute(va, size, mask, value) {
             Ok(()) => RESULT_SUCCESS,

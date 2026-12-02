@@ -274,14 +274,35 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSetMemoryAttribute with Uncached on the first page of the data
+// segment: X20 is the Result of the set, W21 the attribute from
+// svcQueryMemory, X22 a value that the program wrote to the page and read
+// back, and X23 the Result of the clear.
 guest_program!(
     make_uncached,
-    "    movz x0, #0x800, lsl #16",
-    "    movk x0, #0x3000         // NRO_DATA_VA",
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
     "    mov  x1, #0x1000",
     "    mov  x2, #0x8",
     "    mov  x3, #0x8",
     "    svc  #0x03",
+    "    mov  x20, x0",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w21, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x9, #0x1234",
+    "    str  x9, [x19]",
+    "    ldr  x22, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0",
+    "    svc  #0x03",
+    "    mov  x23, x0",
+    "    svc  #0x07",
 );
 
 // svcGetInfo (0x29): W1 is the info type, W2 the handle, X3 the
@@ -2294,13 +2315,13 @@ mod needs_vm {
         assert_eq!(registers.x[20..24], [0, 0x20, 0, 0xe801]);
     }
 
+    /// Uncached sets and clears, and the memory stays readable and
+    /// writable.
     #[test]
-    fn set_memory_attribute_with_uncached_is_unsupported() {
+    fn set_memory_attribute_sets_and_clears_uncached() {
         let run = run_nro(&nro(super::make_uncached())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unsupported: svcSetMemoryAttribute with Uncached in the mask 0x8"
-        );
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..24], [0, 0x8, 0x1234, 0]);
     }
 
     #[test]
