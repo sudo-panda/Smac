@@ -111,7 +111,9 @@ const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
 /// warning (the exception for undocumented Switch 2 calls in the rules of
 /// Smac).
 fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
-    let value = if data.iter().all(|&byte| byte == 0) {
+    let value = if data.is_empty() {
+        "no output".to_string()
+    } else if data.iter().all(|&byte| byte == 0) {
         let unit = if data.len() == 1 { "byte" } else { "bytes" };
         format!("{} zero {unit}", data.len())
     } else {
@@ -633,6 +635,71 @@ impl Service for ApplicationFunctions {
     ];
 }
 
+/// IGraphicsScalingParametersFunctions ([S2]). Switchbrew names its
+/// commands and gives no arguments.
+pub struct GraphicsScalingParametersFunctions {
+    _applet: Applet,
+}
+
+impl Interface for GraphicsScalingParametersFunctions {
+    fn new(applet: Applet) -> Self {
+        GraphicsScalingParametersFunctions { _applet: applet }
+    }
+}
+
+impl GraphicsScalingParametersFunctions {
+    /// GetGraphicsScalingParameters (10): Lichii and Eglantine give 12
+    /// bytes: a u32 scale of 10, then two u32 of 0 whose meaning is
+    /// unknown (graphics_scale_controller.h and
+    /// graphics_scaling_parameters_functions.h). Lichii's NX2_NOTES.md
+    /// (row 15) gives 10, 20 and 30 as the scales that programs take.
+    fn get_graphics_scaling_parameters(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let mut data = 10_u32.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        undocumented(
+            context,
+            "IGraphicsScalingParametersFunctions GetGraphicsScalingParameters (10)",
+            data,
+        )
+    }
+
+    /// SetGraphicsScaleChangedNotificationEnabled (1050): Lichii and
+    /// Eglantine take a bool, and give success with no output: the scale
+    /// never changes, so no message comes.
+    fn set_graphics_scale_changed_notification_enabled(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "IGraphicsScalingParametersFunctions SetGraphicsScaleChangedNotificationEnabled (1050)",
+            Vec::new(),
+        )
+    }
+}
+
+impl Service for GraphicsScalingParametersFunctions {
+    const NAME: &'static str = "IGraphicsScalingParametersFunctions";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 10,
+            name: "GetGraphicsScalingParameters",
+            handler: GraphicsScalingParametersFunctions::get_graphics_scaling_parameters,
+        },
+        Command {
+            id: 1050,
+            name: "SetGraphicsScaleChangedNotificationEnabled",
+            handler:
+                GraphicsScalingParametersFunctions::set_graphics_scale_changed_notification_enabled,
+        },
+    ];
+}
+
 /// Declares interfaces that have no commands yet: a command to one of them
 /// is an error that names it.
 macro_rules! interfaces {
@@ -663,8 +730,6 @@ interfaces! {
     LibraryAppletCreator = "ILibraryAppletCreator";
     /// [S2]: IsCpuOverclockEnabled and SetCpuOverclockEnabled.
     PerformanceFunctions = "IPerformanceFunctions";
-    /// [S2]: GetGraphicsScalingParameters and debug commands.
-    GraphicsScalingParametersFunctions = "IGraphicsScalingParametersFunctions";
     DebugFunctions = "IDebugFunctions";
 }
 
@@ -876,6 +941,19 @@ mod tests {
                  of its arguments and output; Smac gives 128 zero bytes, as Lichii and Eglantine do"
             ]
         );
+    }
+
+    #[test]
+    fn the_graphics_scale_is_10_as_in_lichii() {
+        let mut context = TestContext::default();
+        let mut functions = GraphicsScalingParametersFunctions::new(Applet::default());
+        let reply = Session::invoke(&mut functions, &mut context, &request(10)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let reply = Session::invoke(&mut functions, &mut context, &request(1050)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.warnings.len(), 2);
+        assert!(context.warnings[1].ends_with("Smac gives no output, as Lichii and Eglantine do"));
     }
 
     #[test]
