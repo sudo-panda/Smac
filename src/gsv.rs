@@ -726,6 +726,34 @@ impl Vi2Session {
         handshake(context, request, "Vi2Session")
     }
 
+    /// Command 261 (BindDisplayVsyncEvent in Lichii): takes a u64 display
+    /// name and a u32 slot, and makes the event of the slot fire on each
+    /// vertical sync (nx2_gsv.h, BindVsync). Lichii ignores a slot without
+    /// an event; Smac rejects it.
+    fn bind_vsync(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 261 with {} bytes of input, not 12",
+                    request.data.len()
+                ))
+            })?;
+        let event = self
+            .native_events
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 261 with slot {slot}, which has no event (command 31)"
+                ))
+            })?;
+        self.vsync.add(event);
+        undocumented(context, "Vi2Session 261", Vec::new())
+    }
+
     /// Commands 1 and 3 (GetDisplayCount in Lichii, a guess): a u32 of 1,
     /// as Lichii gives (nx2_gsv.h, ReturnOne).
     fn return_one(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -849,6 +877,11 @@ impl Service for Vi2Session {
             id: 251,
             name: "Unknown251",
             handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 261,
+            name: "BindDisplayVsyncEvent (Lichii's name)",
+            handler: Vi2Session::bind_vsync,
         },
     ];
     const TIPC: bool = true;
@@ -1116,6 +1149,34 @@ mod tests {
             error.to_string(),
             "unsupported: Vi2Session 31 with slot 8, not below 8"
         );
+    }
+
+    fn bind(slot: u32) -> Request {
+        let mut data = 0x0074_6c75_6166_6564_u64.to_le_bytes().to_vec();
+        data.extend(slot.to_le_bytes());
+        Request { data, ..tipc(261) }
+    }
+
+    /// A slot with an event binds to the vertical sync.
+    #[test]
+    fn a_native_event_binds_to_the_vertical_sync() {
+        let mut context = TestContext::default();
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        let error = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 261 with slot 2, which has no event (command 31)"
+        );
+        let acquire = Request {
+            data: 2_u32.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        Session::invoke(&mut vi2, &mut context, &acquire).unwrap();
+        vsync.lock().clear();
+        let reply = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(*vsync.lock(), [EventId(0)]);
     }
 
     #[test]
