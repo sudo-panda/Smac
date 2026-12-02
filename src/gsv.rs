@@ -638,7 +638,7 @@ impl Vi2Session {
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
 
-    /// Commands 101 and 201: Lichii gives its zeroed reply, for "firmware commands
+    /// Commands 101, 111, 201 and 251: Lichii gives its zeroed reply, for "firmware commands
     /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
@@ -707,6 +707,11 @@ impl Service for Vi2Session {
             handler: Vi2Session::zeroed,
         },
         Command {
+            id: 111,
+            name: "Unknown111",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
             id: 201,
             name: "Unknown201",
             handler: Vi2Session::zeroed,
@@ -715,6 +720,11 @@ impl Service for Vi2Session {
             id: 212,
             name: "GetLayerBufferBits (Lichii's name)",
             handler: Vi2Session::get_layer_buffer_bits,
+        },
+        Command {
+            id: 251,
+            name: "Unknown251",
+            handler: Vi2Session::zeroed,
         },
     ];
     const TIPC: bool = true;
@@ -947,7 +957,7 @@ mod tests {
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
         }
         assert_eq!(context.events, [false, false]);
-        for command in [101, 201] {
+        for command in [101, 111, 201, 251] {
             let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(command)).unwrap();
             assert_eq!(reply.data, [0; 128]);
         }
