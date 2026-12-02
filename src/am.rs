@@ -1,0 +1,741 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The applet manager services of an application: "appletOE" and the
+//! interfaces that it gives.
+//!
+//! The commands are those of the Switchbrew Applet_Manager_services page,
+//! with the [S2] rows of the Switch 2. Where the page gives no values or
+//! behavior, each command names its source, mostly Eden
+//! (src/core/hle/service/am).
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::event::EventId;
+use crate::hv::Error;
+use crate::ipc::{Reply, Request};
+use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
+use crate::service::{Command, Context, Registry, Service};
+
+/// AppletMessage FocusStateChanged (Switchbrew Applet_Manager_services
+/// page, AppletMessage; libnx AppletMessage_FocusStateChanged).
+const MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
+
+/// FocusState InFocus (libnx AppletFocusState_InFocus).
+const FOCUS_STATE_IN_FOCUS: u8 = 1;
+
+/// The Result code of ReceiveMessage when no message waits (Switchbrew
+/// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
+const RESULT_NO_MESSAGES: u32 = 0x680;
+
+/// The state of the applet of the application, which all its interfaces
+/// share, as the Applet of Eden (src/core/hle/service/am/applet.h).
+///
+/// The application is the only applet, and it stays in the foreground, so
+/// it is always in focus. Its messages follow the LifecycleManager of Eden
+/// (lifecycle_manager.cpp) for an application in focus: the focus state
+/// changes once when it starts, so its first message is FocusStateChanged.
+#[derive(Clone)]
+pub struct Applet {
+    state: Arc<Mutex<AppletState>>,
+}
+
+impl Default for Applet {
+    fn default() -> Applet {
+        Applet {
+            state: Arc::new(Mutex::new(AppletState {
+                focus_state_changed: true,
+                ..AppletState::default()
+            })),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AppletState {
+    /// The events of the applet, which their first use creates.
+    suspended_tick_changed: Option<EventId>,
+    gpu_error_detected: Option<EventId>,
+    /// The event that is signaled while a message waits.
+    message: Option<EventId>,
+    /// True until ReceiveMessage gives FocusStateChanged.
+    focus_state_changed: bool,
+    /// False if the application turned off the FocusStateChanged message.
+    focus_notification_disabled: bool,
+}
+
+impl AppletState {
+    /// The next message, which leaves the queue.
+    fn pop_message(&mut self) -> Option<u32> {
+        if !self.has_message() {
+            return None;
+        }
+        self.focus_state_changed = false;
+        Some(MESSAGE_FOCUS_STATE_CHANGED)
+    }
+
+    fn has_message(&self) -> bool {
+        self.focus_state_changed && !self.focus_notification_disabled
+    }
+
+    /// Signals the message event if a message waits, and clears it if
+    /// not, as SignalSystemEventIfNeeded of Eden.
+    fn update_message_event(&self, context: &mut dyn Context) {
+        if let Some(event) = self.message {
+            match self.has_message() {
+                true => context.signal_event(event),
+                false => context.clear_event(event),
+            }
+        }
+    }
+}
+
+/// The `N` bytes of input of `request` to `command`.
+fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Error> {
+    request.bytes::<N>(0).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{command} with {} bytes of input, not {N}",
+            request.data.len()
+        ))
+    })
+}
+
+/// A reply with a copy handle to the event in `slot`, which this call
+/// creates if the slot is empty.
+fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<Reply, Error> {
+    let event = *slot.get_or_insert_with(|| context.create_event());
+    Ok(Reply {
+        copy_handles: vec![context.event_handle(event)?],
+        ..Reply::default()
+    })
+}
+
+impl Applet {
+    fn lock(&self) -> MutexGuard<'_, AppletState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Registers appletOE with the state of the applet.
+pub fn register(registry: &mut Registry, applet: &Applet) {
+    let applet = applet.clone();
+    registry.register_with(move || ApplicationProxyService {
+        applet: applet.clone(),
+    });
+}
+
+/// An interface of the applet.
+trait Interface: Service {
+    fn new(applet: Applet) -> Self;
+}
+
+/// appletOE (IApplicationProxyService).
+pub struct ApplicationProxyService {
+    applet: Applet,
+}
+
+impl ApplicationProxyService {
+    /// OpenApplicationProxy (0): takes a reserved u64, the process ID and a
+    /// copy handle to the process, and gives an IApplicationProxy.
+    /// OpenApplicationProxy2 (10, [S2]) also takes a u32 first, whose
+    /// meaning Switchbrew does not give. The proxy needs none of them.
+    fn open_application_proxy(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        context.output_object(Box::new(ApplicationProxy {
+            applet: self.applet.clone(),
+        }));
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for ApplicationProxyService {
+    const NAME: &'static str = "appletOE";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "OpenApplicationProxy",
+            handler: ApplicationProxyService::open_application_proxy,
+        },
+        Command {
+            id: 10,
+            name: "OpenApplicationProxy2",
+            handler: ApplicationProxyService::open_application_proxy,
+        },
+    ];
+}
+
+/// IApplicationProxy. Each command gives an interface.
+pub struct ApplicationProxy {
+    applet: Applet,
+}
+
+/// A command of IApplicationProxy that gives a new `T`.
+fn give<T: Interface>(
+    proxy: &mut ApplicationProxy,
+    context: &mut dyn Context,
+    _: &Request,
+) -> Result<Reply, Error> {
+    context.output_object(Box::new(T::new(proxy.applet.clone())));
+    Ok(Reply::with_result(RESULT_SUCCESS))
+}
+
+impl Service for ApplicationProxy {
+    const NAME: &'static str = "IApplicationProxy";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "GetCommonStateGetter",
+            handler: give::<CommonStateGetter>,
+        },
+        Command {
+            id: 1,
+            name: "GetSelfController",
+            handler: give::<SelfController>,
+        },
+        Command {
+            id: 2,
+            name: "GetWindowController",
+            handler: give::<WindowController>,
+        },
+        Command {
+            id: 3,
+            name: "GetAudioController",
+            handler: give::<AudioController>,
+        },
+        Command {
+            id: 4,
+            name: "GetDisplayController",
+            handler: give::<DisplayController>,
+        },
+        Command {
+            id: 11,
+            name: "GetLibraryAppletCreator",
+            handler: give::<LibraryAppletCreator>,
+        },
+        Command {
+            id: 20,
+            name: "GetApplicationFunctions",
+            handler: give::<ApplicationFunctions>,
+        },
+        Command {
+            id: 40,
+            name: "GetPerformanceFunctions",
+            handler: give::<PerformanceFunctions>,
+        },
+        Command {
+            id: 60,
+            name: "GetGraphicsScalingParametersFunctions",
+            handler: give::<GraphicsScalingParametersFunctions>,
+        },
+        Command {
+            id: 1000,
+            name: "GetDebugFunctions",
+            handler: give::<DebugFunctions>,
+        },
+    ];
+}
+
+/// ICommonStateGetter.
+pub struct CommonStateGetter {
+    applet: Applet,
+}
+
+impl Interface for CommonStateGetter {
+    fn new(applet: Applet) -> Self {
+        CommonStateGetter { applet }
+    }
+}
+
+impl CommonStateGetter {
+    /// GetEventHandle (0): a copy handle to the event that is signaled
+    /// while a message waits.
+    fn get_event_handle(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut state = self.applet.lock();
+        let reply = event_reply(context, &mut state.message)?;
+        state.update_message_event(context);
+        Ok(reply)
+    }
+
+    /// ReceiveMessage (1): the next AppletMessage (u32), or the Result code
+    /// RESULT_NO_MESSAGES.
+    fn receive_message(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut state = self.applet.lock();
+        let message = state.pop_message();
+        state.update_message_event(context);
+        Ok(match message {
+            Some(message) => Reply {
+                data: message.to_le_bytes().to_vec(),
+                ..Reply::default()
+            },
+            None => Reply::with_result(RESULT_NO_MESSAGES),
+        })
+    }
+
+    /// GetCurrentFocusState (9): the FocusState (u8), always InFocus.
+    fn get_current_focus_state(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: vec![FOCUS_STATE_IN_FOCUS],
+            ..Reply::default()
+        })
+    }
+
+    /// SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled (900,
+    /// [11.0.0+]): no input or output. Eden keeps the setting for the next
+    /// program that the application starts (common_state_getter.cpp).
+    /// Smac starts no other program, so the setting changes nothing.
+    fn set_request_exit_to_library_applet_at_execute_next_program_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for CommonStateGetter {
+    const NAME: &'static str = "ICommonStateGetter";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "GetEventHandle",
+            handler: CommonStateGetter::get_event_handle,
+        },
+        Command {
+            id: 1,
+            name: "ReceiveMessage",
+            handler: CommonStateGetter::receive_message,
+        },
+        Command {
+            id: 9,
+            name: "GetCurrentFocusState",
+            handler: CommonStateGetter::get_current_focus_state,
+        },
+        Command {
+            id: 900,
+            name: "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
+            handler:
+                CommonStateGetter::set_request_exit_to_library_applet_at_execute_next_program_enabled,
+        },
+    ];
+}
+
+/// IWindowController.
+pub struct WindowController {
+    _applet: Applet,
+}
+
+impl Interface for WindowController {
+    fn new(applet: Applet) -> Self {
+        WindowController { _applet: applet }
+    }
+}
+
+impl WindowController {
+    /// GetAppletResourceUserId (1): the u64 ID of the applet resources of
+    /// the application, which hid and other services take. Eden gives the
+    /// process ID (src/core/hle/service/am/applet.cpp and
+    /// service/window_controller.cpp).
+    fn get_applet_resource_user_id(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: PROCESS_ID.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+}
+
+impl WindowController {
+    /// AcquireForegroundRights (10): no input or output. The application
+    /// is the only applet and stays in the foreground. Eden succeeds
+    /// (window_controller.cpp).
+    fn acquire_foreground_rights(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for WindowController {
+    const NAME: &'static str = "IWindowController";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "GetAppletResourceUserId",
+            handler: WindowController::get_applet_resource_user_id,
+        },
+        Command {
+            id: 10,
+            name: "AcquireForegroundRights",
+            handler: WindowController::acquire_foreground_rights,
+        },
+    ];
+}
+
+/// ISelfController.
+pub struct SelfController {
+    applet: Applet,
+}
+
+impl Interface for SelfController {
+    fn new(applet: Applet) -> Self {
+        SelfController { applet }
+    }
+}
+
+impl SelfController {
+    /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
+    /// chooses if the application is suspended out of focus (Eden
+    /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
+    /// not suspend the application, so it changes nothing.
+    fn set_out_of_focus_suspending_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController SetOutOfFocusSuspendingEnabled")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SetFocusHandlingMode (13): three u8 bools. The first turns the
+    /// FocusStateChanged message on or off, as in Eden (self_controller.cpp
+    /// and lifecycle_manager.h, SetFocusStateChangedNotificationEnabled).
+    /// The others choose when the application is suspended. Smac does not
+    /// suspend it, so they change nothing.
+    fn set_focus_handling_mode(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let [notify, _, _] = input::<3>(request, "ISelfController SetFocusHandlingMode")?;
+        let mut state = self.applet.lock();
+        state.focus_notification_disabled = notify == 0;
+        state.update_message_event(context);
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetAccumulatedSuspendedTickChangedEvent (91): a copy handle to the
+    /// event that the applet signals when the time that it was suspended
+    /// changes (Eden self_controller.cpp; one event for the applet). Smac
+    /// does not suspend the application, so the event stays clear.
+    fn get_accumulated_suspended_tick_changed_event(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        event_reply(context, &mut self.applet.lock().suspended_tick_changed)
+    }
+}
+
+impl Service for SelfController {
+    const NAME: &'static str = "ISelfController";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 13,
+            name: "SetFocusHandlingMode",
+            handler: SelfController::set_focus_handling_mode,
+        },
+        Command {
+            id: 16,
+            name: "SetOutOfFocusSuspendingEnabled",
+            handler: SelfController::set_out_of_focus_suspending_enabled,
+        },
+        Command {
+            id: 91,
+            name: "GetAccumulatedSuspendedTickChangedEvent",
+            handler: SelfController::get_accumulated_suspended_tick_changed_event,
+        },
+    ];
+}
+
+/// IApplicationFunctions.
+pub struct ApplicationFunctions {
+    applet: Applet,
+}
+
+impl Interface for ApplicationFunctions {
+    fn new(applet: Applet) -> Self {
+        ApplicationFunctions { applet }
+    }
+}
+
+impl ApplicationFunctions {
+    /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
+    /// event that the applet signals when the GPU finds an error (Eden
+    /// application_functions.cpp; one event for the applet). Smac does not
+    /// detect GPU errors, so the event stays clear.
+    fn get_gpu_error_detected_system_event(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        event_reply(context, &mut self.applet.lock().gpu_error_detected)
+    }
+}
+
+impl Service for ApplicationFunctions {
+    const NAME: &'static str = "IApplicationFunctions";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 130,
+        name: "GetGpuErrorDetectedSystemEvent",
+        handler: ApplicationFunctions::get_gpu_error_detected_system_event,
+    }];
+}
+
+/// Declares interfaces that have no commands yet: a command to one of them
+/// is an error that names it.
+macro_rules! interfaces {
+    ($($(#[$doc:meta])* $name:ident = $text:literal;)*) => {
+        $(
+            $(#[$doc])*
+            pub struct $name {
+                _applet: Applet,
+            }
+
+            impl Interface for $name {
+                fn new(applet: Applet) -> Self {
+                    $name { _applet: applet }
+                }
+            }
+
+            impl Service for $name {
+                const NAME: &'static str = $text;
+                const COMMANDS: &'static [Command<Self>] = &[];
+            }
+        )*
+    };
+}
+
+interfaces! {
+    AudioController = "IAudioController";
+    DisplayController = "IDisplayController";
+    LibraryAppletCreator = "ILibraryAppletCreator";
+    /// [S2]: IsCpuOverclockEnabled and SetCpuOverclockEnabled.
+    PerformanceFunctions = "IPerformanceFunctions";
+    /// [S2]: GetGraphicsScalingParameters and debug commands.
+    GraphicsScalingParametersFunctions = "IGraphicsScalingParametersFunctions";
+    DebugFunctions = "IDebugFunctions";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::Session;
+    use crate::service::testing::{self, TestContext};
+
+    fn proxy() -> ApplicationProxy {
+        ApplicationProxy {
+            applet: Applet::default(),
+        }
+    }
+
+    fn request(command: u32) -> Request {
+        Request {
+            message_type: 4,
+            command,
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn both_open_commands_give_an_application_proxy() {
+        for command in [0, 10] {
+            let mut context = TestContext::default();
+            let reply = Session::invoke(
+                &mut ApplicationProxyService {
+                    applet: Applet::default(),
+                },
+                &mut context,
+                &request(command),
+            )
+            .unwrap();
+            assert_eq!(reply.result, RESULT_SUCCESS);
+            assert_eq!(context.objects.len(), 1);
+            assert_eq!(context.objects[0].service_name(), "IApplicationProxy");
+        }
+    }
+
+    /// The first message is FocusStateChanged. The event is signaled
+    /// while it waits, and clear after it.
+    #[test]
+    fn the_first_message_is_the_change_of_the_focus_state() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let reply = Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        assert_eq!(context.events, [true]);
+        let mut other = CommonStateGetter::new(applet);
+        let reply = Session::invoke(&mut other, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 15_u32.to_le_bytes());
+        assert_eq!(context.events, [false]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(0x680));
+        let reply = Session::invoke(&mut getter, &mut context, &request(9)).unwrap();
+        assert_eq!(reply.data, [1]);
+    }
+
+    /// A message that waits before the event exists signals the event when
+    /// it is created; no message leaves it clear.
+    #[test]
+    fn a_new_message_event_shows_the_queue() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet);
+        Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        assert_eq!(context.events, [false]);
+    }
+
+    /// SetFocusHandlingMode with notify false holds back FocusStateChanged
+    /// and clears the event; notify true gives it again.
+    #[test]
+    fn the_focus_handling_mode_turns_the_focus_message_off_and_on() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let mut controller = SelfController::new(applet);
+        Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        let mode = |notify: u8| Request {
+            data: vec![notify, 0, 1],
+            ..request(13)
+        };
+        let reply = Session::invoke(&mut controller, &mut context, &mode(0)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [false]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.result, 0x680);
+        Session::invoke(&mut controller, &mut context, &mode(1)).unwrap();
+        assert_eq!(context.events, [true]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.data, 15_u32.to_le_bytes());
+        let error = Session::invoke(&mut controller, &mut context, &request(13)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: ISelfController SetFocusHandlingMode with 0 bytes of input, not 3"
+        );
+    }
+
+    #[test]
+    fn out_of_focus_suspending_takes_a_bool() {
+        let mut controller = SelfController::new(Applet::default());
+        let enable = Request {
+            data: vec![1],
+            ..request(16)
+        };
+        let reply = Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(
+            Session::invoke(&mut controller, &mut TestContext::default(), &request(16)).is_err()
+        );
+    }
+
+    #[test]
+    fn exit_to_library_applet_at_the_next_program_succeeds() {
+        let reply = Session::invoke(
+            &mut CommonStateGetter::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(900),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+    }
+
+    /// The interfaces of one applet give one event.
+    #[test]
+    fn the_suspended_tick_event_belongs_to_the_applet() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let mut controller = SelfController::new(applet.clone());
+            let reply = Session::invoke(&mut controller, &mut context, &request(91)).unwrap();
+            assert_eq!(reply.result, RESULT_SUCCESS);
+            handles.extend(reply.copy_handles);
+        }
+        // One event, not signaled.
+        assert_eq!(context.events, [false]);
+        let handle = testing::event_handle(EventId(0));
+        assert_eq!(handles, [handle, handle]);
+    }
+
+    /// Each event of the applet is its own event.
+    #[test]
+    fn the_gpu_error_event_is_another_event_of_the_applet() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut controller = SelfController::new(applet.clone());
+        Session::invoke(&mut controller, &mut context, &request(91)).unwrap();
+        let mut functions = ApplicationFunctions::new(applet);
+        for _ in 0..2 {
+            let reply = Session::invoke(&mut functions, &mut context, &request(130)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
+        }
+        assert_eq!(context.events, [false, false]);
+    }
+
+    #[test]
+    fn the_applet_resource_user_id_is_the_process_id() {
+        let reply = Session::invoke(
+            &mut WindowController::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(1),
+        )
+        .unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 0x51_u64.to_le_bytes());
+    }
+
+    #[test]
+    fn the_application_acquires_the_foreground() {
+        let reply = Session::invoke(
+            &mut WindowController::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(10),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+    }
+
+    #[test]
+    fn the_proxy_gives_the_interfaces_of_the_switchbrew_page() {
+        let names = [
+            (0, "ICommonStateGetter"),
+            (1, "ISelfController"),
+            (2, "IWindowController"),
+            (3, "IAudioController"),
+            (4, "IDisplayController"),
+            (11, "ILibraryAppletCreator"),
+            (20, "IApplicationFunctions"),
+            (40, "IPerformanceFunctions"),
+            (60, "IGraphicsScalingParametersFunctions"),
+            (1000, "IDebugFunctions"),
+        ];
+        for (command, name) in names {
+            let mut context = TestContext::default();
+            Session::invoke(&mut proxy(), &mut context, &request(command)).unwrap();
+            assert_eq!(context.objects[0].service_name(), name);
+        }
+        let error =
+            Session::invoke(&mut proxy(), &mut TestContext::default(), &request(10)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unimplemented IApplicationProxy command 10"
+        );
+    }
+}
