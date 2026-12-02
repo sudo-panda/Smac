@@ -442,19 +442,39 @@ impl Service for SyncptSession {
 /// INx2GpuSession).
 pub struct GpuSession;
 
+/// The number of IDs of the GPU session, each with an event: Lichii's
+/// `NumIds` (nx2_gsv.h, INx2GpuSession).
+const GPU_IDS: u32 = 32;
+
 impl GpuSession {
     fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         handshake(context, request, "GpuSession")
+    }
+
+    /// Command 11 (GetIdRange in Lichii, a guess): two u32, the first and
+    /// the last ID. Lichii gives 0 and 31.
+    fn get_id_range(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let data = [0, GPU_IDS - 1]
+            .iter()
+            .flat_map(|id: &u32| id.to_le_bytes());
+        undocumented(context, "GpuSession 11", data.collect())
     }
 }
 
 impl Service for GpuSession {
     const NAME: &'static str = "GpuSession";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 0,
-        name: "Handshake (Lichii's name)",
-        handler: GpuSession::handshake,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: GpuSession::handshake,
+        },
+        Command {
+            id: 11,
+            name: "GetIdRange (Lichii's guess)",
+            handler: GpuSession::get_id_range,
+        },
+    ];
     const TIPC: bool = true;
 }
 
@@ -643,6 +663,13 @@ mod tests {
             0x77_u64.to_le_bytes()
         );
         assert!(Session::invoke(&mut supervisor, &mut context, &tipc(497)).is_err());
+    }
+
+    #[test]
+    fn the_gpu_ids_are_0_to_31() {
+        let mut context = TestContext::default();
+        let reply = Session::invoke(&mut GpuSession, &mut context, &tipc(11)).unwrap();
+        assert_eq!(reply.data, [0, 0, 0, 0, 31, 0, 0, 0]);
     }
 
     #[test]
