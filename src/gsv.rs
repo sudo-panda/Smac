@@ -1184,6 +1184,42 @@ impl GpuSession {
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
 
+    /// Command 102 (DestroyGpuAccessibleMemory, Lichii's guess): takes the
+    /// u32 handle of GPU accessible memory (command 101) and the u32 slot of
+    /// a job. Lichii says that the program uses the memory as heap again
+    /// right after, so it unmaps every GPU address that maps to the memory,
+    /// ends the semaphore region of memory of two pages, forgets the handle
+    /// and signals the event of the slot when the GPU is done (nx2_gsv.h,
+    /// SubDestroyMemory). Smac does the same; the null GPU is done at once.
+    /// An unknown handle gives an error; Lichii writes a warning.
+    fn destroy_gpu_accessible_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(handle), Some(slot)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<4>(4).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 102 with {} bytes of input, less than 8",
+                request.data.len()
+            )));
+        };
+        let (address, size) = self.lock().memory.remove(&handle).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession 102 with the unknown memory handle {handle}"
+            ))
+        })?;
+        self.mappings.unmap_guest(address, size);
+        if size == SEMAPHORE_REGION_SIZE {
+            self.mappings.remove_semaphore_region(address, address);
+        }
+        let event = self.event_of_id(context, slot, 102)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 102", Vec::new())
+    }
+
     /// Command 211 (NormalMapGpuMemory4K in Lichii): maps GPU addresses to
     /// GPU accessible memory, as a job of a slot. Lichii reads the words
     /// of the input as a u32, the u64 first and last GPU addresses, the u32
@@ -1501,6 +1537,11 @@ impl Service for GpuSession {
             id: 101,
             name: "CreateGpuAccessibleMemory (Lichii's name)",
             handler: GpuSession::create_gpu_accessible_memory,
+        },
+        Command {
+            id: 102,
+            name: "DestroyGpuAccessibleMemory (Lichii's guess)",
+            handler: GpuSession::destroy_gpu_accessible_memory,
         },
         Command {
             id: 211,
@@ -2334,6 +2375,42 @@ mod tests {
         Session::invoke(&mut gpu, &mut context, &create(0x3000_0000, 0x3000_2fff)).unwrap();
         assert_eq!(context.warnings.len(), 3);
         assert_eq!(gpu.mappings.semaphore_mirror(0x3000_1008), None);
+    }
+
+    /// Destroyed memory leaves the GPU addresses, its semaphore region and
+    /// its handle.
+    #[test]
+    fn destroyed_gpu_accessible_memory_is_unmapped() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = Request {
+            data: [0x2000_0000_u64, 0x2000_1fff]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        gpu.mappings.map(0x9000_0000, 0x1000, 0x2000_1000);
+        let destroy = |handle: u32| Request {
+            data: [handle, 6]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(102)
+        };
+        let reply = Session::invoke(&mut gpu, &mut context, &destroy(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(gpu.mappings.translate(0x2000_0000), None);
+        assert_eq!(gpu.mappings.translate(0x9000_0000), None);
+        assert_eq!(gpu.mappings.semaphore_mirror(0x2000_1000), None);
+        assert!(gpu.lock().memory.is_empty());
+        assert_eq!(context.events, [true]);
+        let error = Session::invoke(&mut gpu, &mut context, &destroy(1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 102 with the unknown memory handle 1"
+        );
     }
 
     /// A map job keeps the mapping and completes at once.

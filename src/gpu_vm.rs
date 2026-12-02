@@ -151,6 +151,24 @@ impl GpuMappings {
         cut(&mut self.lock(), gpu, gpu.saturating_add(size));
     }
 
+    /// Unmaps every GPU address that maps to the `size` bytes at the guest
+    /// virtual address `guest`.
+    pub fn unmap_guest(&self, guest: u64, size: u64) {
+        let end = guest.saturating_add(size);
+        let mut mappings = self.lock();
+        let parts: Vec<(u64, u64)> = mappings
+            .iter()
+            .filter_map(|(&gpu, &(mapping_size, mapping_guest))| {
+                let first = mapping_guest.max(guest);
+                let last = mapping_guest.saturating_add(mapping_size).min(end);
+                (first < last).then(|| (gpu + (first - mapping_guest), last - first))
+            })
+            .collect();
+        for (gpu, size) in parts {
+            cut(&mut mappings, gpu, gpu + size);
+        }
+    }
+
     /// The guest virtual address of the GPU address `gpu`, and the number
     /// of bytes of its mapping from there, if a mapping holds `gpu`.
     pub fn translate(&self, gpu: u64) -> Option<(u64, u64)> {
@@ -164,6 +182,19 @@ impl GpuMappings {
     /// semaphores.
     pub fn add_semaphore_region(&self, start: u64) {
         self.semaphores().starts.insert(start);
+    }
+
+    /// Ends the semaphore region at the GPU address `start`, which maps to
+    /// the guest virtual address `guest`, and forgets the words of its
+    /// first page.
+    pub fn remove_semaphore_region(&self, start: u64, guest: u64) {
+        let mut semaphores = self.semaphores();
+        semaphores.starts.remove(&start);
+        let first_page = guest..guest.saturating_add(SMALL_PAGE_SIZE);
+        semaphores.direct.retain(|word| !first_page.contains(word));
+        semaphores
+            .shadow
+            .retain(|word, _| !first_page.contains(word));
     }
 
     /// The GPU address of the first page that mirrors a release at the GPU
@@ -385,6 +416,37 @@ mod tests {
         // So does a release.
         mappings.set_shadow(0x2000_0000, 3, 1);
         mappings.note_release(0x2000_0000);
+        assert_eq!(mappings.acquire_value(0x2000_0000, 1), 1);
+    }
+
+    /// Unmapping guest memory unmaps each GPU address that maps to it, and
+    /// keeps the other parts of the mappings.
+    #[test]
+    fn unmapping_guest_memory_unmaps_its_gpu_addresses() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x1000_0000, 0x4000, 0x8000);
+        mappings.map(0x2000_0000, 0x2000, 0x9000);
+        mappings.map(0x3000_0000, 0x1000, 0x2_0000);
+        mappings.unmap_guest(0x9000, 0x1000);
+        assert_eq!(mappings.translate(0x1000_0000), Some((0x8000, 0x1000)));
+        assert_eq!(mappings.translate(0x1000_1000), None);
+        assert_eq!(mappings.translate(0x1000_2000), Some((0xa000, 0x2000)));
+        assert_eq!(mappings.translate(0x2000_0000), None);
+        assert_eq!(mappings.translate(0x2000_1000), Some((0xa000, 0x1000)));
+        assert_eq!(mappings.translate(0x3000_0000), Some((0x2_0000, 0x1000)));
+    }
+
+    /// A removed semaphore region mirrors nothing and forgets its words.
+    #[test]
+    fn a_removed_semaphore_region_forgets_its_words() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x2000_0000, 0x2000, 0x5000);
+        mappings.add_semaphore_region(0x2000_0000);
+        mappings.note_release(0x2000_0000);
+        mappings.set_shadow(0x2000_0000, 3, 1);
+        mappings.remove_semaphore_region(0x2000_0000, 0x5000);
+        assert_eq!(mappings.semaphore_mirror(0x2000_1000), None);
+        assert!(!mappings.diverts(0x2000_0000));
         assert_eq!(mappings.acquire_value(0x2000_0000, 1), 1);
     }
 
