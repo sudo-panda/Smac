@@ -236,6 +236,34 @@ fn get_tpc_masks(context: &mut dyn Context, argument: &mut [u8], inline: &mut [u
     NV_SUCCESS
 }
 
+/// NVGPU_GPU_IOCTL_VSMS_MAPPING of /dev/nvhost-ctrl-gpu, as Lichii calls
+/// it (nvhost_ctrl_gpu.cpp, Ioctl3): 8 bytes, read and write.
+const VSMS_MAPPING_3: u32 = 0xc008_4713;
+
+/// VsmsMapping through Ioctl3: the second output gets a pair of bytes for
+/// each virtual SM, its GPC and its TPC; the argument stays as it is. Lichii
+/// says that the program takes a pair left at its 0xc0c0 sentinel as a
+/// failure, and gives GPC 0 and two SMs for each TPC (nvhost_ctrl_gpu.cpp).
+/// Smac gives the same. The mapping of the Switch 2 GPU has no public
+/// documentation, so it gives a warning.
+fn vsms_mapping(context: &mut dyn Context, inline: &mut [u8]) -> Result<u32, Error> {
+    if inline.len() < 2 {
+        return Err(Error::Unsupported(format!(
+            "nvdrv VsmsMapping with {} bytes of output, less than one pair",
+            inline.len()
+        )));
+    }
+    context.warn(
+        "nvdrv /dev/nvhost-ctrl-gpu VsmsMapping: the Switch 2 GPU has no public \
+         documentation; Smac gives the mapping of Lichii"
+            .to_string(),
+    );
+    for (sm, pair) in inline.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *pair = [0, (sm / 2) as u8];
+    }
+    Ok(NV_SUCCESS)
+}
+
 /// A reply with `values` (u32 each) as its output.
 fn reply(values: &[u32]) -> Reply {
     Reply {
@@ -375,6 +403,9 @@ impl NvDrv {
             }
             (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_TPC_MASKS_3 => {
                 get_tpc_masks(context, &mut argument, bytes)
+            }
+            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == VSMS_MAPPING_3 => {
+                vsms_mapping(context, bytes)?
             }
             _ => return unimplemented(),
         };
@@ -730,6 +761,16 @@ mod tests {
             assert_eq!(context.regions[2].1[0x10..0x14], u32::to_le_bytes(mask));
             assert_eq!(context.regions[3].1, u32::to_le_bytes(mask));
         }
+    }
+
+    /// VsmsMapping gives GPC 0 and two SMs for each TPC.
+    #[test]
+    fn vsms_mapping_gives_two_sms_for_each_tpc() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut inline = [0xc0; 9];
+        assert_eq!(vsms_mapping(&mut context, &mut inline).unwrap(), NV_SUCCESS);
+        assert_eq!(inline, [0, 0, 0, 0, 0, 1, 0, 1, 0xc0]);
+        assert!(vsms_mapping(&mut context, &mut [0xc0]).is_err());
     }
 
     #[test]
