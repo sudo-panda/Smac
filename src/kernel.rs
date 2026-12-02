@@ -51,6 +51,12 @@ pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
 const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
 const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
 
+/// svcGetInfo TotalNonSystemMemorySize and UsedNonSystemMemorySize
+/// ([6.0.0+], Switchbrew SVC page, InfoType): the total and used memory
+/// without the system resource.
+const INFO_TYPE_TOTAL_NON_SYSTEM_MEMORY_SIZE: u32 = 21;
+const INFO_TYPE_USED_NON_SYSTEM_MEMORY_SIZE: u32 = 22;
+
 /// The size of svcSetHeapSize is a multiple of 2 MiB (Switchbrew SVC page),
 /// and less than 8 GiB: SetHeapSize in Eden
 /// (src/core/hle/kernel/svc/svc_physical_memory.cpp) checks it against
@@ -1005,6 +1011,18 @@ impl<M: UserMemory> Kernel<M> {
         let info = match info_type {
             INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
+            // and GetUsedNonSystemUserPhysicalMemorySize) takes the system
+            // resource away from both.
+            INFO_TYPE_TOTAL_NON_SYSTEM_MEMORY_SIZE => Some(
+                self.settings
+                    .console
+                    .total_memory()
+                    .saturating_sub(self.settings.system_resource_size),
+            ),
+            INFO_TYPE_USED_NON_SYSTEM_MEMORY_SIZE => {
+                Some(self.used_memory() - self.settings.system_resource_size)
+            }
             _ => process_info(info_type),
         };
         let Some(info) = info else {

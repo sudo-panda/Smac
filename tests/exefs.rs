@@ -176,6 +176,27 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// Reads TotalMemorySize (6), UsedMemorySize (7), TotalNonSystemMemorySize
+// (21) and UsedNonSystemMemorySize (22) with svcGetInfo.
+guest_program!(
+    non_system_memory,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #6",
+    "    svc  #0x29",
+    "    mov  x19, x1",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x20, x1",
+    "    mov  x1, #21",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    mov  x1, #22",
+    "    svc  #0x29",
+    "    mov  x22, x1",
+    "    svc  #0x07",
+);
+
 // Asks for a heap of 8 GiB - 2 MiB.
 guest_program!(
     heap_of_8_gib_minus_2_mib,
@@ -333,6 +354,31 @@ mod needs_vm {
             assert_eq!(x[19..22], [total, startup, startup + 0x40_0000]);
             assert_eq!(x[22], result, "switch_2: {switch_2}");
         }
+    }
+
+    /// The non-system memory sizes do not count the system resource of the
+    /// NPDM (SystemResourceSize at 0x14).
+    #[test]
+    fn non_system_memory_leaves_out_the_system_resource() {
+        let mut npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let system_resource = 0x20_0000;
+        npdm[0x14..0x18].copy_from_slice(&u32::to_le_bytes(system_resource));
+        let run = run_exefs(&[nso(non_system_memory())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        let [total, used, total_non_system, used_non_system] = x[19..23] else {
+            unreachable!();
+        };
+        // One module of five pages, and a 4 MiB stack.
+        let startup = 0x5000 + 0x40_0000;
+        let system_resource = u64::from(system_resource);
+        assert_eq!([total, used], [0x2_6510_0000, startup + system_resource]);
+        assert_eq!(
+            [total_non_system, used_non_system],
+            [total - system_resource, startup]
+        );
     }
 
     /// A heap must leave room for the code and the main thread stack in
