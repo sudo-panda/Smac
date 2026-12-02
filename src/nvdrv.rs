@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::event::EventId;
-use crate::gpu_vm::AddressSpace;
+use crate::gpu_vm::{AddressSpace, SMALL_PAGE_SIZE};
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
@@ -30,6 +30,7 @@ use crate::service::{Command, Context, Registry, Service};
 
 /// NvResult values of Ryujinx (Types/NvResult.cs).
 pub const NV_SUCCESS: u32 = 0;
+pub const NV_NOT_SUPPORTED: u32 = 2;
 pub const NV_INSUFFICIENT_MEMORY: u32 = 6;
 pub const NV_INVALID_VALUE: u32 = 11;
 
@@ -320,6 +321,15 @@ fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut 
 /// NV_services): 0x28 bytes, write.
 const AS_INITIALIZE_EX: u32 = 0x4028_4109;
 
+/// The sync point shim ioctl of /dev/nvhost-as-gpu that Switch 2 programs
+/// send (Lichii nvhost_as_gpu.cpp, Nx2GetSyncpointShimInfo): 0x10 bytes,
+/// read.
+const AS_GET_SYNCPOINT_SHIM: u32 = 0x8010_410b;
+
+/// The number of sync points of the shim: Lichii's NumShimSyncpoints
+/// (video_core/memory_manager.h), the sync points of its host1x.
+const SHIM_SYNCPOINTS: u32 = 192;
+
 /// NVGPU_GPU_IOCTL_ZCULL_GET_CTX_SIZE of /dev/nvhost-ctrl-gpu (Switchbrew
 /// NV_services): gives a u32 size.
 const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
@@ -496,6 +506,9 @@ impl NvDrv {
             (Device::NvhostAsGpu, None) if number == AS_INITIALIZE_EX => {
                 self.initialize_address_space(fd, &argument)?
             }
+            (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
+                self.syncpoint_shim(context, fd, &mut argument)
+            }
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
                 gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                 argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
@@ -543,6 +556,30 @@ impl NvDrv {
         };
         self.address_spaces.insert(fd, space);
         Ok(NV_SUCCESS)
+    }
+
+    /// The sync point shim of the address space of `fd` (Lichii
+    /// nvhost_as_gpu.cpp, Nx2GetSyncpointShimInfo): a page of GPU addresses
+    /// whose u32 at the ID of a sync point times 4 reads as the value of the
+    /// sync point; the program waits for sync points on the GPU through it.
+    /// The argument gets the u64 address of the page, the u32 stride 4 and
+    /// the u32 count 192. Lichii puts the page at the last page of the
+    /// address space; Smac gives the same address, with a warning.
+    /// A file without an address space gives the NvResult NotSupported, as
+    /// Lichii gives.
+    fn syncpoint_shim(&mut self, context: &mut dyn Context, fd: u32, argument: &mut [u8]) -> u32 {
+        let Some(space) = self.address_spaces.get(&fd) else {
+            return NV_NOT_SUPPORTED;
+        };
+        context.warn(
+            "nvdrv /dev/nvhost-as-gpu sync point shim (0x8010410b) has no public \
+             documentation; Smac gives the place of Lichii"
+                .to_string(),
+        );
+        argument[0..8].copy_from_slice(&(space.end - SMALL_PAGE_SIZE).to_le_bytes());
+        argument[8..12].copy_from_slice(&4_u32.to_le_bytes());
+        argument[12..16].copy_from_slice(&SHIM_SYNCPOINTS.to_le_bytes());
+        NV_SUCCESS
     }
 
     /// An ioctl of /dev/nvmap: the type is 1, and the number gives the
@@ -1024,6 +1061,30 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// The shim is on the last page of the range of Lichii.
+    #[test]
+    fn the_syncpoint_shim_is_where_lichii_puts_it() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let mut argument = [0; 0x10];
+        assert_eq!(
+            nvdrv.syncpoint_shim(&mut context, 3, &mut argument),
+            NV_NOT_SUPPORTED
+        );
+        let mut initialize = [0; 0x28];
+        initialize[16..24].copy_from_slice(&0x10_0000_u64.to_le_bytes());
+        initialize[24..32].copy_from_slice(&0x80_0000_0000_u64.to_le_bytes());
+        nvdrv.initialize_address_space(3, &initialize).unwrap();
+        nvdrv.syncpoint_shim(&mut context, 3, &mut argument);
+        assert_eq!(argument[0..8], 0x80_ffff_f000_u64.to_le_bytes());
+        assert_eq!(argument[8..16], [4, 0, 0, 0, 192, 0, 0, 0]);
+        initialize[32..40].copy_from_slice(&0x4_0000_0000_u64.to_le_bytes());
+        nvdrv.initialize_address_space(4, &initialize).unwrap();
+        nvdrv.syncpoint_shim(&mut context, 4, &mut argument);
+        assert_eq!(argument[0..8], 0x7f_ffff_f000_u64.to_le_bytes());
+        assert_eq!(context.warnings.len(), 2);
     }
 
     /// GetEngineInfo gives the size that the engines need, then the
