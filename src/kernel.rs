@@ -336,6 +336,12 @@ pub trait UserMemory {
     /// [`Error::InvalidUserWrite`] if EL0 cannot write all of them.
     fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
 
+    /// Copies `bytes` to the guest virtual address `va` through a mapping
+    /// of a service, whatever the access of EL0: for memory that the
+    /// service maps itself, as transfer memory that the process locked.
+    /// Returns [`Error::InvalidUserWrite`] if a page is not mapped.
+    fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
+
     /// The memory info for `va` in the memory map of the process.
     fn query(&self, va: u64) -> MemoryInfo;
 
@@ -442,6 +448,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
         (**self).write(va, bytes)
+    }
+
+    fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        (**self).write_mapped(va, bytes)
     }
 
     fn query(&self, va: u64) -> MemoryInfo {
@@ -2522,6 +2532,10 @@ mod tests {
                 va,
                 len: bytes.len() as u64,
             })
+        }
+
+        fn write_mapped(&self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the kernel writes no memory of a service")
         }
 
         fn query(&self, _va: u64) -> MemoryInfo {

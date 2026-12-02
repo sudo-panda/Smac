@@ -558,6 +558,14 @@ impl Context for ServiceContext<'_> {
         })
     }
 
+    fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
+        self.handles.transfer_memory(handle)
+    }
+
+    fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.write_mapped(address, bytes)
+    }
+
     fn signal_event(&mut self, id: EventId) {
         self.events.signal(id);
     }
@@ -693,6 +701,10 @@ mod tests {
         fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
             self.writes.borrow_mut().push((va, bytes.to_vec()));
             Ok(())
+        }
+
+        fn write_mapped(&self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the services of the tests take no transfer memory")
         }
 
         fn query(&self, _: u64) -> MemoryInfo {

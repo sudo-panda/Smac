@@ -464,6 +464,20 @@ impl UserMemory for ProcessMemory<'_> {
         )
     }
 
+    fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        let invalid = Error::InvalidUserWrite {
+            va,
+            len: bytes.len() as u64,
+        };
+        self.each_page(
+            va,
+            bytes.len(),
+            |_| true,
+            invalid,
+            |ipa, block, range| block.write(ipa, &bytes[range]),
+        )
+    }
+
     fn query(&self, va: u64) -> MemoryInfo {
         lock(&self.map).query(va)
     }

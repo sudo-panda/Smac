@@ -610,6 +610,69 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// Gets a session to smac:t, makes the first heap page a transfer memory
+// that the process can only read, and sends a CMIF
+// WriteTransferMemory(42) request with the handle to it. X22 is the Result
+// of svcCreateTransferMemory, X23 the Result of the request, and X24 the
+// first u32 of the page after the request.
+guest_program!(
+    service_writes_transfer_memory,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    movz x21, #0x20, lsl #32 // the heap",
+    "    mov  x1, x21",
+    "    mov  x2, #0x1000",
+    "    mov  x3, #1              // read only",
+    "    svc  #0x15               // svcCreateTransferMemory",
+    "    mov  x22, x0",
+    "    mov  w10, #4             // CMIF WriteTransferMemory(42): type 4",
+    "    str  w10, [x9]",
+    "    movz w10, #9             // 9 raw words, a special header",
+    "    movk w10, #0x8000, lsl #16",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #2             // one copy handle",
+    "    str  w10, [x9, #8]",
+    "    str  w1, [x9, #12]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    mov  w10, #7",
+    "    str  w10, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    mov  w10, #42",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    mov  x23, x0",
+    "    ldr  w24, [x21]",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
 // RegisterClient with TIPC, then GetServiceHandle of each name after label
 // 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
 // the OR of the Results.
@@ -2321,6 +2384,15 @@ mod needs_vm {
         run.result.unwrap();
         assert_eq!(run.warnings, ["smac:t warns 7"]);
         assert!(run.debug_output.is_empty());
+    }
+
+    /// A service writes transfer memory through its own mapping, also
+    /// where the process locked the memory read-only.
+    #[test]
+    fn a_service_writes_transfer_memory_that_the_process_locked() {
+        let run = run_nro(&nro(super::service_writes_transfer_memory())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[22..25], [0, 0, 42]);
     }
 
     /// The kernel registers the services that Switch 2 programs open when

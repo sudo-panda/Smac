@@ -404,6 +404,14 @@ mod tests {
             unreachable!("the service of the test has no events")
         }
 
+        fn transfer_memory(&self, _: u32) -> Option<(u64, u64)> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
+        fn write_mapped(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
         fn signal_event(&mut self, _: crate::event::EventId) {
             unreachable!("the service of the test has no events")
         }

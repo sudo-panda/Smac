@@ -157,6 +157,40 @@ pub trait Context {
     /// service puts it in the copy handles of its reply.
     fn event_handle(&mut self, id: EventId) -> Result<u32, Error>;
 
+    /// The address and the size of the transfer memory of the client
+    /// handle `handle`, if `handle` names transfer memory: for example a
+    /// copy handle of the request.
+    fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)>;
+
+    /// Copies `bytes` to the guest virtual address `address` through a
+    /// mapping of the service, whatever the access of the client: for
+    /// memory that the service maps itself.
+    fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Copies `bytes` to `offset` in the transfer memory of the client
+    /// handle `handle`, through the mapping of the service: the permission
+    /// that the client keeps while the memory is locked does not matter.
+    fn write_transfer_memory(
+        &mut self,
+        handle: u32,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let (address, size) = self.transfer_memory(handle).ok_or_else(|| {
+            Error::Unsupported(format!("handle {handle:#x} is no transfer memory"))
+        })?;
+        if offset
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > size)
+        {
+            return Err(Error::Unsupported(format!(
+                "a write of {:#x} bytes at {offset:#x} in transfer memory of {size:#x} bytes",
+                bytes.len()
+            )));
+        }
+        self.write_mapped(address + offset, bytes)
+    }
+
     /// Signals the event `id`: the threads that wait for it wake after the
     /// request.
     fn signal_event(&mut self, id: EventId);
@@ -234,6 +268,9 @@ pub(crate) mod testing {
         pub warnings: Vec<String>,
         /// The events, by `EventId`: true if signaled.
         pub events: Vec<bool>,
+        /// The transfer memories of the client, by handle: their address
+        /// and size.
+        pub transfer_memories: BTreeMap<u32, (u64, u64)>,
     }
 
     /// The handle that `TestContext` gives for event `id`.
@@ -305,6 +342,14 @@ pub(crate) mod testing {
 
         fn event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
             Ok(event_handle(id))
+        }
+
+        fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
+            self.transfer_memories.get(&handle).copied()
+        }
+
+        fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.write(address, bytes)
         }
 
         fn signal_event(&mut self, id: crate::event::EventId) {
@@ -393,6 +438,14 @@ mod tests {
             unreachable!("the service of the test has no events")
         }
 
+        fn transfer_memory(&self, _: u32) -> Option<(u64, u64)> {
+            unreachable!("the service of the test has no transfer memory")
+        }
+
+        fn write_mapped(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
         fn signal_event(&mut self, _: crate::event::EventId) {
             unreachable!("the service of the test has no events")
         }
@@ -470,6 +523,29 @@ mod tests {
             .invoke(&mut NoServices, &tipc)
             .unwrap_err();
         assert_eq!(error.to_string(), "unimplemented count TIPC command 7");
+    }
+
+    #[test]
+    fn writes_stay_in_their_transfer_memory() {
+        let mut context = testing::TestContext::with_region(0x1000, vec![0; 0x20]);
+        context.transfer_memories.insert(0x50, (0x1000, 0x10));
+        context
+            .write_transfer_memory(0x50, 0xc, &[1, 2, 3, 4])
+            .unwrap();
+        assert_eq!(context.regions[0].1[0xc..0x10], [1, 2, 3, 4]);
+        let error = context.write_transfer_memory(0x50, 0xd, &[1, 2, 3, 4]);
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: a write of 0x4 bytes at 0xd in transfer memory of 0x10 bytes"
+        );
+        let error = context.write_transfer_memory(0x50, u64::MAX, &[1]);
+        assert!(error.is_err());
+        let error = context.write_transfer_memory(0x51, 0, &[1]);
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: handle 0x51 is no transfer memory"
+        );
+        assert_eq!(context.regions[0].1[0x10], 0);
     }
 
     #[test]

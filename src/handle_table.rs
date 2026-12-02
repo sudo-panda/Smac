@@ -87,6 +87,15 @@ impl HandleTable {
         }
     }
 
+    /// The address and the size of the transfer memory of `handle`, if
+    /// `handle` names transfer memory.
+    pub fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
+        match self.objects.get(&handle) {
+            Some(&Object::TransferMemory { address, size }) => Some((address, size)),
+            _ => None,
+        }
+    }
+
     /// The shared memory of `handle`, if `handle` names shared memory.
     pub fn shared_memory(&self, handle: u32) -> Option<SharedMemory> {
         match self.objects.get(&handle) {
@@ -129,6 +138,21 @@ mod tests {
             table.get_mut(2),
             Some(Object::Session(SessionId(7)))
         ));
+    }
+
+    /// Transfer memory gives its address and size.
+    #[test]
+    fn handles_give_transfer_memory() {
+        let mut table = HandleTable::new(ThreadId(1));
+        let memory = table
+            .add(Object::TransferMemory {
+                address: 0x1000,
+                size: 0x2000,
+            })
+            .unwrap();
+        let readable = table.add(Object::ReadableEvent(EventId(3))).unwrap();
+        assert_eq!(table.transfer_memory(memory), Some((0x1000, 0x2000)));
+        assert_eq!(table.transfer_memory(readable), None);
     }
 
     #[test]
