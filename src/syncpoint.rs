@@ -59,6 +59,18 @@ impl SyncPoints {
         point.max
     }
 
+    /// Frees the sync point `id`, as Eden does when a channel closes
+    /// (FreeSyncpoint).
+    pub fn free(&self, id: u32) {
+        self.lock()[id as usize] = SyncPoint::default();
+    }
+
+    /// True if `allocate` gave the sync point `id`, and it is not free.
+    pub fn is_allocated(&self, id: u32) -> bool {
+        let index = id as usize;
+        !RESERVED.contains(&index) && self.lock().get(index).is_some_and(|point| point.reserved)
+    }
+
     /// The value of the sync point `id`, which is its maximum.
     pub fn value(&self, id: u32) -> u32 {
         self.lock()[id as usize].max
@@ -92,5 +104,19 @@ mod tests {
         assert_eq!(points.submit(5, 3), 5);
         assert_eq!(points.fence(5), (5, 5));
         assert_eq!(points.value(5), 5);
+    }
+
+    #[test]
+    fn a_free_sync_point_is_allocated_again() {
+        let points = SyncPoints::default();
+        assert_eq!(points.allocate(), Some(1));
+        assert_eq!(points.allocate(), Some(2));
+        points.submit(1, 4);
+        assert!(points.is_allocated(1));
+        assert!(!points.is_allocated(26) && !points.is_allocated(3));
+        points.free(1);
+        assert!(!points.is_allocated(1));
+        assert_eq!(points.allocate(), Some(1));
+        assert_eq!(points.fence(1), (1, 0));
     }
 }

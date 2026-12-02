@@ -865,8 +865,8 @@ impl NvDrv {
     ///
     /// The null GPU runs the entries for their semaphores, and the work
     /// completes at once: the value of the sync point is its maximum. So a
-    /// wait for a fence of a channel is already over. A wait for another
-    /// sync point gives an error.
+    /// wait for a fence of a channel, of any session, is already over. A
+    /// wait for another sync point gives an error.
     fn submit_gpfifo(
         &mut self,
         context: &mut dyn Context,
@@ -890,7 +890,7 @@ impl NvDrv {
             if flags & SUBMIT_INCREMENT_VALUE != 0 {
                 return Ok(NV_INVALID_PARAMETER);
             }
-            if !self.channel_syncpoints.values().any(|&id| id == fence_id) {
+            if !self.syncpoints.is_allocated(fence_id) {
                 return Err(Error::Unsupported(format!(
                     "nvdrv SUBMIT_GPFIFO2 that waits for the sync point {fence_id}, which no \
                      channel has"
@@ -1173,6 +1173,8 @@ impl NvDrv {
     }
 
     /// Close: takes a file descriptor, and gives an NvResult.
+    /// The close of a channel frees its sync point, as in Eden
+    /// (nvhost_gpu.cpp, ~nvhost_gpu), and its state.
     fn close(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let fd = input_u32("Close", request, 0)?;
         if self.devices.remove(&fd).is_none() {
@@ -1180,6 +1182,18 @@ impl NvDrv {
                 "nvdrv Close of the file {fd}, which is not open"
             )));
         }
+        if let Some(syncpoint) = self.channel_syncpoints.remove(&fd) {
+            self.syncpoints.free(syncpoint);
+        }
+        self.channel_gpus.remove(&fd);
+        self.allocated_gpfifos.remove(&fd);
+        self.channel_objects.remove(&fd);
+        self.channel_user_data.remove(&fd);
+        self.channel_runlists.remove(&fd);
+        self.channel_address_spaces.remove(&fd);
+        self.channel_groups.remove(&fd);
+        self.address_spaces.remove(&fd);
+        self.events.retain(|&(file, _), _| file != fd);
         Ok(reply(&[NV_SUCCESS]))
     }
 
@@ -1732,6 +1746,49 @@ mod tests {
                 .submit_gpfifo(&mut context, 0, &mut argument, &entries[..8])
                 .is_err()
         );
+    }
+
+    /// A fence of a channel of another session counts, and the close of a
+    /// channel frees its sync point.
+    #[test]
+    fn sessions_share_the_sync_points_of_their_channels() {
+        let graphics = Graphics::default();
+        let mut context = crate::service::testing::TestContext::default();
+        let (mut first, mut second) = (session(&graphics), session(&graphics));
+        for nvdrv in [&mut first, &mut second] {
+            context.regions.clear();
+            let open = open_request(&mut context, "/dev/nvhost-gpu");
+            crate::service::Session::invoke(nvdrv, &mut context, &open).unwrap();
+        }
+        assert_eq!(first.channel_syncpoints[&0], 1);
+        assert_eq!(second.channel_syncpoints[&0], 2);
+        // FENCE_WAIT in the second session for the fence of the first.
+        let mut argument = [0; 24];
+        argument[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        argument[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let result = second.submit_gpfifo(&mut context, 0, &mut argument, &[]);
+        assert_eq!(result.unwrap(), NV_SUCCESS);
+        // The close of the first channel frees sync point 1.
+        let close = Request {
+            message_type: 4,
+            command: 2,
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..Request::default()
+        };
+        crate::service::Session::invoke(&mut first, &mut context, &close).unwrap();
+        assert!(!graphics.syncpoints.is_allocated(1));
+        let mut argument = [0; 24];
+        argument[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        argument[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(
+            second
+                .submit_gpfifo(&mut context, 0, &mut argument, &[])
+                .is_err()
+        );
+        context.regions.clear();
+        let open = open_request(&mut context, "/dev/nvhost-gpu");
+        crate::service::Session::invoke(&mut first, &mut context, &open).unwrap();
+        assert_eq!(first.channel_syncpoints[&1], 1);
     }
 
     /// The null GPU runs the entries of a submission: a semaphore release
