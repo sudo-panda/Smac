@@ -36,6 +36,22 @@ impl GraphicsSupervisor {
         }
     }
 
+    /// Command 202 (OpenSyncptSession in Lichii): a copy handle to a new
+    /// TIPC session of the sync points of the GPU (nx2_gsv.h and
+    /// NX2_NOTES.md, row 19).
+    fn command_202(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "GraphicsSupervisor 202 has no public documentation of its arguments and output; \
+             Smac gives a sync point session, as Lichii does"
+                .to_string(),
+        );
+        let handle = context.open_session(Box::new(SyncptSession))?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
     /// Command 1402 (OpenNvsrvSession in Lichii): a copy handle to a new
     /// session of nvsrv, the NVIDIA driver server, which takes the
     /// commands of nvdrv (INvDrvServices). Lichii serves it with its nvdrv,
@@ -135,6 +151,11 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::no_output,
         },
         Command {
+            id: 202,
+            name: "OpenSyncptSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_202,
+        },
+        Command {
             id: 1402,
             name: "OpenNvsrvSession (Lichii's name)",
             handler: GraphicsSupervisor::command_1402,
@@ -203,6 +224,61 @@ impl Service for GraphicsSupervisor {
     const TIPC: bool = true;
 }
 
+/// The handshake of the TIPC sessions of the Switch 2 graphics (command 0):
+/// a u64 token, which the reply gives back. Lichii says that newer SDKs
+/// send it first and stop unless the reply has the token (nx2_gsv.h,
+/// TipcHandshake; NX2_NOTES.md, row 43).
+fn handshake(context: &mut dyn Context, request: &Request, session: &str) -> Result<Reply, Error> {
+    let token = request.bytes::<8>(0).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{session} handshake with {} bytes of input, not 8",
+            request.data.len()
+        ))
+    })?;
+    undocumented(context, &format!("{session} 0 (handshake)"), token.to_vec())
+}
+
+/// The TIPC session of the sync points of the GPU, from GraphicsSupervisor
+/// 202. Its commands have no public documentation; Lichii describes them
+/// (nx2_gsv.h, INx2SyncptSession).
+pub struct SyncptSession;
+
+/// The number of sync points that Lichii gives (GetCount, "returning 32").
+const SYNCPT_COUNT: u32 = 32;
+
+impl SyncptSession {
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "SyncptSession")
+    }
+
+    /// Command 1 (GetCount in Lichii, a guess): a u32 count. NX2_NOTES.md
+    /// (row 19) says the SDK needs it below 0x400; Lichii gives 32.
+    fn get_count(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "SyncptSession 1",
+            SYNCPT_COUNT.to_le_bytes().to_vec(),
+        )
+    }
+}
+
+impl Service for SyncptSession {
+    const NAME: &'static str = "SyncptSession";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: SyncptSession::handshake,
+        },
+        Command {
+            id: 1,
+            name: "GetCount (Lichii's guess)",
+            handler: SyncptSession::get_count,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +333,24 @@ mod tests {
         assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
         assert_eq!(context.objects[0].service_name(), "nvdrv");
         assert_eq!(context.warnings.len(), 1);
+    }
+
+    #[test]
+    fn command_202_gives_a_sync_point_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(202)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut syncpt = context.objects.pop().unwrap();
+        assert_eq!(syncpt.service_name(), "SyncptSession");
+        let token = Request {
+            data: 0x1122_3344_5566_7788_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        let reply = syncpt.invoke(&mut context, &token).unwrap();
+        assert_eq!(reply.data, 0x1122_3344_5566_7788_u64.to_le_bytes());
+        let reply = syncpt.invoke(&mut context, &tipc(1)).unwrap();
+        assert_eq!(reply.data, 32_u32.to_le_bytes());
     }
 
     #[test]
