@@ -23,7 +23,7 @@ use crate::handle_table::{self, HandleTable, Object};
 use crate::hv::Error;
 use crate::ipc::{
     DOMAIN_RELEASE, MESSAGE_SIZE, Reply, Request, TYPE_CLOSE, TYPE_CONTROL,
-    TYPE_CONTROL_WITH_CONTEXT, parse_request, reply_message,
+    TYPE_CONTROL_WITH_CONTEXT, TYPE_TIPC_CLOSE, parse_request, reply_message, tipc_reply_message,
 };
 use crate::kernel::UserMemory;
 use crate::memory_map::Permission;
@@ -218,7 +218,7 @@ impl Sessions {
         let request = parse_request(message, pid, domain.is_some())
             .map_err(|error| Error::Unsupported(format!("{error} to {name}")))?;
         match request.message_type {
-            TYPE_CLOSE => {
+            TYPE_CLOSE | TYPE_TIPC_CLOSE => {
                 if let Some(trace) = trace.as_mut() {
                     trace(&format!("ipc {name} close"));
                 }
@@ -343,7 +343,11 @@ impl Sessions {
                 }
                 moved.append(&mut reply.move_handles);
                 reply.move_handles = moved;
-                reply_outcome(&reply, /* domain_objects= */ None)
+                if request.is_tipc() {
+                    tipc_reply_outcome(&reply, request.message_type)
+                } else {
+                    reply_outcome(&reply, /* domain_objects= */ None)
+                }
             }
             Target::Domain(domain) => {
                 let ids: Vec<u32> = outputs
@@ -452,6 +456,15 @@ fn reply_outcome(reply: &Reply, domain_objects: Option<&[u32]>) -> Result<Outcom
     let message = reply_message(reply, domain_objects).ok_or_else(|| {
         Error::Unsupported(format!(
             "a reply that does not fit in an IPC message: {reply:?}"
+        ))
+    })?;
+    Ok(Outcome::Reply(Box::new(message)))
+}
+
+fn tipc_reply_outcome(reply: &Reply, message_type: u16) -> Result<Outcome, Error> {
+    let message = tipc_reply_message(reply, message_type).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "a TIPC reply that does not fit in an IPC message: {reply:?}"
         ))
     })?;
     Ok(Outcome::Reply(Box::new(message)))

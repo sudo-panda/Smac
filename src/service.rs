@@ -39,6 +39,12 @@ pub trait Service: Sized + Send + 'static {
     /// Ryujinx (src/Ryujinx.HLE/HOS/Services/ServerBase.cs,
     /// PointerBufferSize), which it gives for each service.
     const POINTER_BUFFER_SIZE: u16 = 0x8000;
+    /// True if the service takes TIPC requests, with the IDs of
+    /// `COMMANDS`. A TIPC request to another service is an error that
+    /// names it: Ryujinx has a TIPC command table only for sm:
+    /// (src/Ryujinx.HLE/HOS/Services/IpcService.cs and
+    /// Sm/IUserInterface.cs).
+    const TIPC: bool = false;
 }
 
 /// An open session to a service, as the kernel uses it. The cores of the
@@ -74,6 +80,13 @@ impl<S: Service> Session for S {
     }
 
     fn invoke(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        if request.is_tipc() && !S::TIPC {
+            return Err(Error::Unimplemented(format!(
+                "{} TIPC command {}",
+                S::NAME,
+                request.command
+            )));
+        }
         let command = S::COMMANDS
             .iter()
             .find(|command| command.id == request.command)
@@ -277,6 +290,19 @@ mod tests {
         let error = session.invoke(&mut NoServices, &request(8)).unwrap_err();
         assert_eq!(error.to_string(), "unimplemented count command 8");
         assert_eq!(session.command_name(8), None);
+    }
+
+    #[test]
+    fn a_tipc_request_to_a_cmif_service_names_the_command() {
+        let tipc = Request {
+            message_type: 16 + 7,
+            command: 7,
+            ..Request::default()
+        };
+        let error = Counter::default()
+            .invoke(&mut NoServices, &tipc)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unimplemented count TIPC command 7");
     }
 
     #[test]

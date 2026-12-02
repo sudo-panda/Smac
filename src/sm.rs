@@ -5,8 +5,9 @@
 //! The service manager, "sm:": it opens sessions to services by name.
 //!
 //! The commands are those of the Switchbrew Services_API page (sm:,
-//! nn::sm::detail::IUserInterface), with their CMIF IDs. The Result codes
-//! and the checks are those of Ryujinx
+//! nn::sm::detail::IUserInterface). Their CMIF and TIPC IDs are the same
+//! (libnx nx/source/services/sm.c), so a client can use either. The Result
+//! codes and the checks are those of Ryujinx
 //! (src/Ryujinx.HLE/HOS/Services/Sm/IUserInterface.cs and ResultCode.cs).
 
 use crate::hv::Error;
@@ -57,6 +58,7 @@ impl Sm {
 
 impl Service for Sm {
     const NAME: &'static str = "sm:";
+    const TIPC: bool = true;
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
             id: 0,

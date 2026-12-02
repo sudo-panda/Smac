@@ -424,6 +424,76 @@ guest_program!(
     "1:  .asciz \"sm:\"",
 );
 
+// TIPC requests to sm: (libnx tipc.h: the type is the command ID plus 16,
+// the raw data the input). GetServiceHandle (1) before RegisterClient (0),
+// RegisterClient with the process ID, then GetServiceHandle of "smac:t".
+// A CMIF AddOne request goes to the new session. Then a TIPC close
+// message (type 15) to sm:.
+guest_program!(
+    tipc_requests_to_sm,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]          // the ServiceName \"smac:t\"",
+    "    mov  w10, #17            // GetServiceHandle, 2 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #8]       // the Result",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w21, [x9, #8]       // the Result",
+    "    mov  w10, #17            // GetServiceHandle again",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w22, [x9]           // the type",
+    "    ldr  w23, [x9, #4]       // the raw words and the special header flag",
+    "    ldr  w24, [x9, #8]       // the special header",
+    "    ldr  w25, [x9, #12]      // the moved handle",
+    "    ldr  w26, [x9, #16]      // the Result",
+    "    mov  w10, #4             // CMIF AddOne(41): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #24]      // command 0",
+    "    mov  w10, #41",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x25",
+    "    svc  #0x21",
+    "    ldr  w27, [x9, #32]      // the output",
+    "    mov  w10, #15            // TIPC close",
+    "    str  w10, [x9]",
+    "    str  wzr, [x9, #4]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  x0, x19             // the session is closed",
+    "    svc  #0x21",
+    "    mov  x28, x0",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
 guest_program!(
     connect_to_an_unknown_port,
     "    adr  x1, 1f",
@@ -1551,6 +1621,20 @@ mod needs_vm {
         let run = run_nro(&nro(super::close_session())).unwrap();
         let registers = run.result.unwrap();
         assert_eq!(registers.x[20..23], [0xf601, 0xf601, 0]);
+    }
+
+    /// sm: takes TIPC requests: NotInitialized (0x415) before
+    /// RegisterClient, then a reply of the type of the request, with one
+    /// move handle (special header 1 << 5), and the Result after the
+    /// handle. The handle names a working session. After a TIPC close
+    /// message, the session gives PortRemoteClosed.
+    #[test]
+    fn sm_takes_tipc_requests() {
+        let run = run_nro(&nro(super::tipc_requests_to_sm())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..25], [0x415, 0, 17, 1 | 1 << 31, 1 << 5]);
+        assert_ne!(x[25], 0);
+        assert_eq!(x[26..29], [0, 42, 0xf601]);
     }
 
     #[test]

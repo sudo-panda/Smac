@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC messages: HIPC, and CMIF in its raw data.
+//! IPC messages: HIPC, and CMIF or TIPC in its raw data.
 //!
 //! A message is the first `MESSAGE_SIZE` bytes of the thread-local
 //! region. The layout comes from the Switchbrew HIPC page: HeaderData,
@@ -16,6 +16,13 @@
 //! from a domain has a CmifDomainMessageOutHeader before the CMIF header,
 //! and the output object IDs after the output values (Switchbrew HIPC
 //! page, CmifDomain; libnx cmif.h, cmifMakeRequest and cmifParseResponse).
+//!
+//! A TIPC message has no CMIF header. The message type is the command ID
+//! plus 16, and the raw data has the input parameters. Only the services
+//! that say so take TIPC (`crate::service::Service::TIPC`). The reply has
+//! the type of the request, and its raw data has the Result code and then
+//! the output values (libnx nx/include/switch/sf/tipc.h, tipcMakeRequest
+//! and tipcParseResponse; Ryujinx IpcMessage.cs, GetStreamTipc).
 
 use std::fmt;
 
@@ -29,6 +36,11 @@ pub const TYPE_REQUEST: u16 = 4;
 pub const TYPE_CONTROL: u16 = 5;
 pub const TYPE_REQUEST_WITH_CONTEXT: u16 = 6;
 pub const TYPE_CONTROL_WITH_CONTEXT: u16 = 7;
+
+/// TipcCommandType_Close in libnx tipc.h, and the first TIPC command type:
+/// command ID 0 (tipcMakeRequest adds 16 to the ID).
+pub const TYPE_TIPC_CLOSE: u16 = 15;
+pub const TYPE_TIPC_FIRST_COMMAND: u16 = 16;
 
 /// "SFCI" and "SFCO": the CmifInHeader and CmifOutHeader signatures.
 const CMIF_IN_MAGIC: u32 = u32::from_le_bytes(*b"SFCI");
@@ -73,9 +85,11 @@ pub struct Request {
     pub receive_list: Vec<Buffer>,
     /// The domain header of a request to a domain.
     pub domain: Option<DomainRequest>,
-    /// The CMIF method ID, for a request or a control message.
+    /// The CMIF method ID, for a request or a control message, or the
+    /// TIPC command ID.
     pub command: u32,
-    /// The CMIF input parameters: the raw data after the CMIF header.
+    /// The input parameters: the raw data after the CMIF header, or the raw
+    /// data of a TIPC request.
     pub data: Vec<u8>,
 }
 
@@ -91,6 +105,10 @@ pub struct DomainRequest {
 }
 
 impl Request {
+    /// True for a TIPC request or close message.
+    pub fn is_tipc(&self) -> bool {
+        self.message_type >= TYPE_TIPC_CLOSE
+    }
     /// The `N` bytes at `offset` in the input parameters, or `None` if the
     /// parameters are shorter.
     pub fn bytes<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
@@ -121,6 +139,8 @@ pub enum MessageError {
     UnsupportedDomainRequest(u8),
     /// The domain header gives more data than the raw data has.
     DomainTooLong,
+    /// A TIPC message to a session that is a domain.
+    TipcToDomain,
 }
 
 impl fmt::Display for MessageError {
@@ -140,6 +160,7 @@ impl fmt::Display for MessageError {
                 f,
                 "the domain header of the IPC message gives more data than the message has"
             ),
+            MessageError::TipcToDomain => write!(f, "a TIPC message to a domain"),
         }
     }
 }
@@ -218,7 +239,13 @@ pub fn parse_request(
             .push(receive_list_buffer(word(at), word(at + 4)));
     }
     match message_type {
-        TYPE_CLOSE => Ok(request),
+        TYPE_TIPC_CLOSE.. if domain => Err(MessageError::TipcToDomain),
+        TYPE_CLOSE | TYPE_TIPC_CLOSE => Ok(request),
+        TYPE_TIPC_FIRST_COMMAND.. => {
+            request.command = u32::from(message_type - TYPE_TIPC_FIRST_COMMAND);
+            request.data = message[raw_start..raw_end].to_vec();
+            Ok(request)
+        }
         TYPE_REQUEST | TYPE_REQUEST_WITH_CONTEXT if domain => {
             let start = raw_start.next_multiple_of(16);
             if start + DOMAIN_HEADER_SIZE > raw_end {
@@ -402,6 +429,43 @@ pub fn reply_message(reply: &Reply, domain_objects: Option<&[u32]>) -> Option<[u
     Some(message)
 }
 
+/// The TIPC message for `reply` to a request of `message_type`: HeaderData
+/// with the type of the request, the special header and the handles if
+/// there are handles, and the raw data with the Result code and the output
+/// values. Returns `None` if the reply does not fit in a message.
+pub fn tipc_reply_message(reply: &Reply, message_type: u16) -> Option<[u8; MESSAGE_SIZE]> {
+    let handles = reply.copy_handles.len() + reply.move_handles.len();
+    let has_special = handles != 0;
+    if reply.copy_handles.len() > 15 || reply.move_handles.len() > 15 {
+        return None;
+    }
+    let raw_start = 8 + if has_special { 4 + 4 * handles } else { 0 };
+    let raw_words = (4 + reply.data.len()).div_ceil(4);
+    if raw_start + 4 * raw_words > MESSAGE_SIZE {
+        return None;
+    }
+    let mut message = [0; MESSAGE_SIZE];
+    let mut put = |offset: usize, value: u32| {
+        message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, message_type.into());
+    put(4, raw_words as u32 | (u32::from(has_special) << 31));
+    let mut offset = 8;
+    if has_special {
+        let special =
+            (reply.copy_handles.len() as u32) << 1 | (reply.move_handles.len() as u32) << 5;
+        put(offset, special);
+        offset += 4;
+        for &handle in reply.copy_handles.iter().chain(&reply.move_handles) {
+            put(offset, handle);
+            offset += 4;
+        }
+    }
+    put(offset, reply.result);
+    message[offset + 4..offset + 4 + reply.data.len()].copy_from_slice(&reply.data);
+    Some(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +547,71 @@ mod tests {
         message[0] = 2;
         let request = parse_request(&message, 0x51, /* domain= */ false).unwrap();
         assert_eq!(request.message_type, TYPE_CLOSE);
+    }
+
+    /// A TIPC request as libnx tipcMakeRequest makes it: the command ID
+    /// plus 16 as the type, the process ID, one copy handle, and the
+    /// input parameters as the raw data.
+    #[test]
+    fn parses_a_tipc_request() {
+        let mut message = [0; MESSAGE_SIZE];
+        let mut put = |offset: usize, value: u32| {
+            message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0, 16 + 2);
+        put(4, 3 | 1 << 31);
+        put(8, 1 | 1 << 1);
+        put(20, 0x1234);
+        put(24, 0xa);
+        put(28, 0xb);
+        put(32, 0xc);
+        let request = parse_request(&message, 0x51, /* domain= */ false).unwrap();
+        assert!(request.is_tipc());
+        assert_eq!(request.command, 2);
+        assert_eq!(request.pid, Some(0x51));
+        assert_eq!(request.copy_handles, [0x1234]);
+        assert_eq!(request.data, [0xa, 0, 0, 0, 0xb, 0, 0, 0, 0xc, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parses_a_tipc_close_message() {
+        let mut message = [0; MESSAGE_SIZE];
+        message[0] = 15;
+        let request = parse_request(&message, 0x51, /* domain= */ false).unwrap();
+        assert_eq!(request.message_type, TYPE_TIPC_CLOSE);
+        assert!(request.is_tipc());
+    }
+
+    #[test]
+    fn a_tipc_message_to_a_domain_is_an_error() {
+        let mut message = [0; MESSAGE_SIZE];
+        message[0] = 16;
+        assert_eq!(
+            parse_request(&message, 0x51, /* domain= */ true),
+            Err(MessageError::TipcToDomain)
+        );
+    }
+
+    /// The reply has the type of the request, then the special header
+    /// and the handles, then the Result code and the output values with
+    /// no padding.
+    #[test]
+    fn a_tipc_reply_has_the_result_before_the_data() {
+        let reply = Reply {
+            result: 0x415,
+            data: vec![1, 2, 3, 4, 5],
+            copy_handles: vec![],
+            move_handles: vec![0x77],
+        };
+        let message = tipc_reply_message(&reply, 16 + 1).unwrap();
+        let word =
+            |offset: usize| u32::from_le_bytes(message[offset..offset + 4].try_into().unwrap());
+        assert_eq!(word(0), 17);
+        assert_eq!(word(4), 3 | 1 << 31);
+        assert_eq!([word(8), word(12), word(16)], [1 << 5, 0x77, 0x415]);
+        assert_eq!(message[20..26], [1, 2, 3, 4, 5, 0]);
+        let without_handles = tipc_reply_message(&Reply::with_result(0), 16).unwrap();
+        assert_eq!(without_handles[..12], [16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     /// A request with one buffer of each kind, as libnx hipcMakeRequest
