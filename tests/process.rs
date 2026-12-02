@@ -930,6 +930,49 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// svcWaitForAddress (0x34) with WaitIfEqual (2) on the first heap word,
+// which holds 1: X20 the Result for the value 2, X21 for a timeout of 0,
+// X22 for a timeout of 1 ms, X23 for an address that is not aligned and X24
+// for the ArbitrationType 5.
+guest_program!(
+    wait_for_address,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    mov  w9, #1",
+    "    str  w9, [x19]",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #2",
+    "    mov  x3, #-1",
+    "    svc  #0x34",
+    "    mov  x20, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x21, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16  // 1 ms",
+    "    svc  #0x34",
+    "    mov  x22, x0",
+    "    add  x0, x19, #2",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x23, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #5",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x24, x0",
+    "    svc  #0x07",
+);
+
 // RegisterClient with TIPC, then GetServiceHandle of each name after label
 // 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
 // the OR of the Results.
@@ -2675,6 +2718,20 @@ mod needs_vm {
                 len: 4
             }
             .to_string()
+        );
+    }
+
+    /// svcWaitForAddress with WaitIfEqual checks the value, the timeout,
+    /// the address and the type.
+    #[test]
+    fn wait_for_address_checks_its_arguments() {
+        let run = run_nro(&nro(super::wait_for_address())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidState, TimedOut, TimedOut, InvalidAddress and
+        // InvalidEnumValue.
+        assert_eq!(
+            registers.x[20..25],
+            [0xfa01, 0xea01, 0xea01, 0xcc01, 0xf001]
         );
     }
 

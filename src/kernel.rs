@@ -160,6 +160,16 @@ pub const SVC_ARBITRATE_UNLOCK: u16 = 0x1b;
 pub const SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC: u16 = 0x1c;
 pub const SVC_SIGNAL_PROCESS_WIDE_KEY: u16 = 0x1d;
 
+/// svcWaitForAddress (`svc 0x34` in libnx svc.s): X0 is the address, W1 the
+/// ArbitrationType, W2 the value and X3 the timeout in nanoseconds. W0
+/// returns a Result code.
+pub const SVC_WAIT_FOR_ADDRESS: u16 = 0x34;
+
+/// The ArbitrationType WaitIfEqual of svcWaitForAddress (Switchbrew SVC;
+/// the types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan and 2
+/// WaitIfEqual).
+const ARBITRATION_WAIT_IF_EQUAL: u32 = 2;
+
 /// The bit of a lock that threads wait for (HandleWaitMask in Eden
 /// src/core/hle/kernel/svc_types.h).
 const HANDLE_WAIT_MASK: u32 = 1 << 30;
@@ -275,6 +285,10 @@ pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
 /// handle, and the message is at the start of the thread-local region.
 /// W0 returns a Result code.
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+
+/// Kernel Result code InvalidEnumValue (module 1, description 120), from
+/// Ryujinx src/Ryujinx.Horizon.Common/KernelResult.cs.
+pub const RESULT_INVALID_ENUM_VALUE: u32 = 120 << 9 | 1;
 
 /// Kernel Result codes (module 1) from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs: OutOfResource (103),
@@ -645,6 +659,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_ARBITRATE_LOCK => "ArbitrateLock",
         SVC_ARBITRATE_UNLOCK => "ArbitrateUnlock",
         SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => "WaitProcessWideKeyAtomic",
+        SVC_WAIT_FOR_ADDRESS => "WaitForAddress",
         SVC_SIGNAL_PROCESS_WIDE_KEY => "SignalProcessWideKey",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
@@ -681,6 +696,8 @@ enum Arbitration {
     /// The thread waits for a signal of the condition variable `key`, then
     /// for the lock at `address`.
     ConditionVariable { key: u64, address: u64, tag: u32 },
+    /// The thread waits for a signal to `address` (svcWaitForAddress).
+    Address { address: u64 },
 }
 
 /// The kernel data of a thread.
@@ -1193,6 +1210,48 @@ impl<M: UserMemory> Kernel<M> {
         self.begin_wait(id, None, deadline);
         self.threads.get_mut(&id).unwrap().arbitration =
             Some(Arbitration::ConditionVariable { key, address, tag });
+        Ok(Next::Switch)
+    }
+
+    /// svcWaitForAddress, with the checks of Eden in their order
+    /// (svc_address_arbiter.cpp, WaitForAddress; k_address_arbiter.cpp,
+    /// WaitIfEqual): InvalidCurrentMemory for a kernel address,
+    /// InvalidAddress for an address that is not 4-byte aligned and
+    /// InvalidEnumValue for an unknown ArbitrationType. For WaitIfEqual, the
+    /// u32 at the address must be the value (else InvalidState) and the
+    /// timeout must not be 0 (else TimedOut); then the thread waits for a
+    /// signal to the address. WaitIfLessThan and
+    /// DecrementAndWaitIfLessThan give an error that names them.
+    fn wait_for_address(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let kind = vcpu.reg(Reg::x(1))? as u32;
+        let value = vcpu.reg(Reg::x(2))? as u32;
+        let timeout = vcpu.reg(Reg::x(3))? as i64;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        match kind {
+            ARBITRATION_WAIT_IF_EQUAL => {}
+            0 | 1 => {
+                return Err(Error::Unimplemented(format!(
+                    "svcWaitForAddress of the ArbitrationType {kind}"
+                )));
+            }
+            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        }
+        let Some(current) = self.read_u32(address) else {
+            return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+        };
+        if current != value {
+            return continue_with(vcpu, RESULT_INVALID_STATE);
+        }
+        if timeout == 0 {
+            return continue_with(vcpu, RESULT_TIMED_OUT);
+        }
+        let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, None, deadline);
+        self.threads.get_mut(&id).unwrap().arbitration = Some(Arbitration::Address { address });
         Ok(Next::Switch)
     }
 
@@ -2237,6 +2296,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => {
                 return self.wait_process_wide_key_atomic(vcpu, core);
             }
+            SVC_WAIT_FOR_ADDRESS => return self.wait_for_address(vcpu, core),
             SVC_SIGNAL_PROCESS_WIDE_KEY => self.signal_process_wide_key(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
