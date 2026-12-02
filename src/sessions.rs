@@ -515,6 +515,10 @@ struct ServiceContext<'a> {
 }
 
 impl Context for ServiceContext<'_> {
+    fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error> {
+        self.sessions.open_handle(object, self.handles)
+    }
+
     fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
         let Some(service) = self.registry.open(name) else {
             return Ok(None);
@@ -552,6 +556,33 @@ impl Context for ServiceContext<'_> {
                 handle_table::SIZE
             ))
         })
+    }
+
+    fn writable_event_handle(&mut self, id: EventId) -> Result<u32, Error> {
+        self.handles.add(Object::WritableEvent(id)).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "a handle to an event with a full handle table ({} handles)",
+                handle_table::SIZE
+            ))
+        })
+    }
+
+    fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
+        self.handles.transfer_memory(handle)
+    }
+
+    fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.write_mapped(address, bytes)
+    }
+
+    fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error> {
+        if self.handles.keep_transfer_memory(handle) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(format!(
+                "handle {handle:#x} is no transfer memory"
+            )))
+        }
     }
 
     fn signal_event(&mut self, id: EventId) {
@@ -691,6 +722,10 @@ mod tests {
             Ok(())
         }
 
+        fn write_mapped(&self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the services of the tests take no transfer memory")
+        }
+
         fn query(&self, _: u64) -> MemoryInfo {
             unreachable!("the services of the tests do not query memory")
         }
@@ -708,6 +743,10 @@ mod tests {
         }
 
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn set_gpu_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
             unreachable!()
         }
 

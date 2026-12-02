@@ -98,6 +98,34 @@ impl<S: Service> Session for S {
     }
 }
 
+/// The reply of a stub for `call`, which has no public documentation:
+/// `data`, the value that Lichii and Eglantine give. Each call writes a
+/// warning (the exception for undocumented Switch 2 calls in the rules of
+/// Smac).
+pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    let value = if data.is_empty() {
+        "no output".to_string()
+    } else if data.iter().all(|&byte| byte == 0) {
+        let unit = if data.len() == 1 { "byte" } else { "bytes" };
+        format!("{} zero {unit}", data.len())
+    } else {
+        format!("{data:02x?}")
+    };
+    context.warn(format!(
+        "{call} has no public documentation of its arguments and output; Smac gives {value}, \
+         as Lichii and Eglantine do"
+    ));
+    Ok(Reply {
+        data,
+        ..Reply::default()
+    })
+}
+
+/// The output of StubReplyZeroed of Lichii and Eglantine, which they give
+/// for some commands without public documentation: 32 zero words
+/// (src/core/hle/service/service.cpp, StubZeroedWords).
+pub const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
+
 /// What a service can ask the kernel to do.
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its
@@ -108,6 +136,12 @@ pub trait Context {
     /// Gives `object` to the client as the next output object of the
     /// reply: a new session, or a new object of the domain.
     fn output_object(&mut self, object: Box<dyn Session>);
+
+    /// Opens a new session to `object` with a handle of the client, which
+    /// the service puts in the handles of its reply: a session that is not
+    /// an output object, for example a TIPC session that a CMIF command
+    /// gives.
+    fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error>;
 
     /// Copies `bytes` to the guest virtual address `address` of the
     /// client, for example into a receive buffer of the request.
@@ -127,6 +161,51 @@ pub trait Context {
     /// Gives the client a new readable handle to the event `id`. The
     /// service puts it in the copy handles of its reply.
     fn event_handle(&mut self, id: EventId) -> Result<u32, Error>;
+
+    /// Gives the client a new writable handle to the event `id`, which the
+    /// client signals. The service puts it in the copy handles of its
+    /// reply.
+    fn writable_event_handle(&mut self, id: EventId) -> Result<u32, Error>;
+
+    /// The address and the size of the transfer memory of the client
+    /// handle `handle`, if `handle` names transfer memory: for example a
+    /// copy handle of the request.
+    fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)>;
+
+    /// Keeps the transfer memory of the client handle `handle` locked after
+    /// the client closes the handle, for the life of the process, as the
+    /// copy of the handle in a server keeps it on the console. An error if
+    /// `handle` names no transfer memory.
+    fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error>;
+
+    /// Copies `bytes` to the guest virtual address `address` through a
+    /// mapping of the service, whatever the access of the client: for
+    /// memory that the service maps itself.
+    fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Copies `bytes` to `offset` in the transfer memory of the client
+    /// handle `handle`, through the mapping of the service: the permission
+    /// that the client keeps while the memory is locked does not matter.
+    fn write_transfer_memory(
+        &mut self,
+        handle: u32,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let (address, size) = self.transfer_memory(handle).ok_or_else(|| {
+            Error::Unsupported(format!("handle {handle:#x} is no transfer memory"))
+        })?;
+        if offset
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > size)
+        {
+            return Err(Error::Unsupported(format!(
+                "a write of {:#x} bytes at {offset:#x} in transfer memory of {size:#x} bytes",
+                bytes.len()
+            )));
+        }
+        self.write_mapped(address + offset, bytes)
+    }
 
     /// Signals the event `id`: the threads that wait for it wake after the
     /// request.
@@ -205,11 +284,27 @@ pub(crate) mod testing {
         pub warnings: Vec<String>,
         /// The events, by `EventId`: true if signaled.
         pub events: Vec<bool>,
+        /// The transfer memories of the client, by handle: their address
+        /// and size.
+        pub transfer_memories: BTreeMap<u32, (u64, u64)>,
+        /// The handles of the transfer memories that the service keeps.
+        pub kept_transfer_memories: Vec<u32>,
     }
 
     /// The handle that `TestContext` gives for event `id`.
     pub fn event_handle(id: crate::event::EventId) -> u32 {
         0x100 + id.0
+    }
+
+    /// The writable handle that `TestContext` gives for event `id`.
+    pub fn writable_event_handle(id: crate::event::EventId) -> u32 {
+        0x300 + id.0
+    }
+
+    /// The handle that `TestContext::open_session` gives for the object at
+    /// `index` of `objects`.
+    pub fn session_handle(index: usize) -> u32 {
+        0x200 + index as u32
     }
 
     impl TestContext {
@@ -244,6 +339,11 @@ pub(crate) mod testing {
             self.objects.push(object);
         }
 
+        fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error> {
+            self.objects.push(object);
+            Ok(session_handle(self.objects.len() - 1))
+        }
+
         fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
             self.bytes(address, bytes.len())?.copy_from_slice(bytes);
             Ok(())
@@ -265,6 +365,28 @@ pub(crate) mod testing {
 
         fn event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
             Ok(event_handle(id))
+        }
+
+        fn writable_event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
+            Ok(writable_event_handle(id))
+        }
+
+        fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
+            self.transfer_memories.get(&handle).copied()
+        }
+
+        fn write_mapped(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.write(address, bytes)
+        }
+
+        fn keep_transfer_memory(&mut self, handle: u32) -> Result<(), Error> {
+            if !self.transfer_memories.contains_key(&handle) {
+                return Err(Error::Unsupported(format!(
+                    "handle {handle:#x} is no transfer memory"
+                )));
+            }
+            self.kept_transfer_memories.push(handle);
+            Ok(())
         }
 
         fn signal_event(&mut self, id: crate::event::EventId) {
@@ -353,6 +475,22 @@ mod tests {
             unreachable!("the service of the test has no events")
         }
 
+        fn writable_event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn transfer_memory(&self, _: u32) -> Option<(u64, u64)> {
+            unreachable!("the service of the test has no transfer memory")
+        }
+
+        fn write_mapped(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
+        fn keep_transfer_memory(&mut self, _: u32) -> Result<(), Error> {
+            unreachable!("the service of the test takes no transfer memory")
+        }
+
         fn signal_event(&mut self, _: crate::event::EventId) {
             unreachable!("the service of the test has no events")
         }
@@ -377,6 +515,10 @@ mod tests {
 
         fn warn(&mut self, _: String) {
             unreachable!("the service of the test writes no warning")
+        }
+
+        fn open_session(&mut self, _: Box<dyn Session>) -> Result<u32, Error> {
+            unreachable!("the service of the test opens no session")
         }
     }
 
@@ -426,6 +568,29 @@ mod tests {
             .invoke(&mut NoServices, &tipc)
             .unwrap_err();
         assert_eq!(error.to_string(), "unimplemented count TIPC command 7");
+    }
+
+    #[test]
+    fn writes_stay_in_their_transfer_memory() {
+        let mut context = testing::TestContext::with_region(0x1000, vec![0; 0x20]);
+        context.transfer_memories.insert(0x50, (0x1000, 0x10));
+        context
+            .write_transfer_memory(0x50, 0xc, &[1, 2, 3, 4])
+            .unwrap();
+        assert_eq!(context.regions[0].1[0xc..0x10], [1, 2, 3, 4]);
+        let error = context.write_transfer_memory(0x50, 0xd, &[1, 2, 3, 4]);
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: a write of 0x4 bytes at 0xd in transfer memory of 0x10 bytes"
+        );
+        let error = context.write_transfer_memory(0x50, u64::MAX, &[1]);
+        assert!(error.is_err());
+        let error = context.write_transfer_memory(0x51, 0, &[1]);
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: handle 0x51 is no transfer memory"
+        );
+        assert_eq!(context.regions[0].1[0x10], 0);
     }
 
     #[test]

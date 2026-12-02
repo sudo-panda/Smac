@@ -85,6 +85,11 @@ pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 /// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
 pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
 
+/// svcSetGpuMemoryAttribute, [S2] on the Switchbrew SVC page. Lichii gives
+/// its arguments (svc.cpp, svc 0x80): X0 is the address, X1 the size, W2
+/// the mask and W3 the value of GpuAccessible. W0 returns a Result code.
+pub const SVC_SET_GPU_MEMORY_ATTRIBUTE: u16 = 0x80;
+
 /// svcMapMemory and svcUnmapMemory (`svc 0x4` and `svc 0x5` in libnx
 /// svc.s). X0 is the destination, X1 the source and X2 the size. W0
 /// returns a Result code.
@@ -97,6 +102,14 @@ pub const SVC_UNMAP_MEMORY: u16 = 0x05;
 /// Result code.
 pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
 pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
+
+/// svcSignalEvent (`svc 0x11` in libnx svc.s): W0 is the handle of a
+/// writable event. W0 returns a Result code.
+pub const SVC_SIGNAL_EVENT: u16 = 0x11;
+
+/// svcClearEvent (`svc 0x12` in libnx svc.s): W0 is the handle of the
+/// writable or the readable side of an event. W0 returns a Result code.
+pub const SVC_CLEAR_EVENT: u16 = 0x12;
 
 /// svcResetSignal (`svc 0x17` in libnx svc.s): W0 is the handle of a
 /// readable event. W0 returns a Result code.
@@ -264,8 +277,10 @@ pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
 
 /// Kernel Result codes (module 1) from Ryujinx
-/// src/Ryujinx.Horizon.Common/KernelResult.cs: HandleTableFull (105),
-/// InvalidHandle (114), MaximumExceeded (119) and PortRemoteClosed (123).
+/// src/Ryujinx.Horizon.Common/KernelResult.cs: OutOfResource (103),
+/// HandleTableFull (105), InvalidHandle (114), MaximumExceeded (119) and
+/// PortRemoteClosed (123).
+pub const RESULT_OUT_OF_RESOURCE: u32 = 103 << 9 | 1;
 pub const RESULT_HANDLE_TABLE_FULL: u32 = 105 << 9 | 1;
 pub const RESULT_INVALID_HANDLE: u32 = 114 << 9 | 1;
 pub const RESULT_MAXIMUM_EXCEEDED: u32 = 119 << 9 | 1;
@@ -336,6 +351,12 @@ pub trait UserMemory {
     /// [`Error::InvalidUserWrite`] if EL0 cannot write all of them.
     fn write(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
 
+    /// Copies `bytes` to the guest virtual address `va` through a mapping
+    /// of a service, whatever the access of EL0: for memory that the
+    /// service maps itself, as transfer memory that the process locked.
+    /// Returns [`Error::InvalidUserWrite`] if a page is not mapped.
+    fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error>;
+
     /// The memory info for `va` in the memory map of the process.
     fn query(&self, va: u64) -> MemoryInfo;
 
@@ -355,6 +376,11 @@ pub trait UserMemory {
     /// attributes in `mask` to their values in `value`, and gives the
     /// Result code.
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
+
+    /// svcSetGpuMemoryAttribute for `size` bytes at `va`: changes
+    /// GpuAccessible in `mask` to its value in `value`, and gives the
+    /// Result code.
+    fn set_gpu_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
 
     /// svcMapMemory of `size` bytes from `src` to `dst`: changes the memory
     /// map and the page tables, and gives the Result code.
@@ -444,6 +470,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
         (**self).write(va, bytes)
     }
 
+    fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+        (**self).write_mapped(va, bytes)
+    }
+
     fn query(&self, va: u64) -> MemoryInfo {
         (**self).query(va)
     }
@@ -462,6 +492,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         (**self).set_attribute(va, size, mask, value)
+    }
+
+    fn set_gpu_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        (**self).set_gpu_attribute(va, size, mask, value)
     }
 
     fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
@@ -580,6 +614,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_HEAP_SIZE => "SetHeapSize",
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_SET_GPU_MEMORY_ATTRIBUTE => "SetGpuMemoryAttribute",
         SVC_MAP_MEMORY => "MapMemory",
         SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
@@ -587,6 +622,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_UNMAP_SHARED_MEMORY => "UnmapSharedMemory",
         SVC_CREATE_TRANSFER_MEMORY => "CreateTransferMemory",
         SVC_RESET_SIGNAL => "ResetSignal",
+        SVC_SIGNAL_EVENT => "SignalEvent",
+        SVC_CLEAR_EVENT => "ClearEvent",
         SVC_EXIT_PROCESS => "ExitProcess",
         SVC_CREATE_THREAD => "CreateThread",
         SVC_START_THREAD => "StartThread",
@@ -747,6 +784,12 @@ impl TaskContext<'_> {
         self.memory.read(address, bytes)
     }
 
+    /// Copies `bytes` to the guest virtual address `address` through a
+    /// mapping of a service, as `UserMemory::write_mapped` does.
+    pub fn write_mapped(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.write_mapped(address, bytes)
+    }
+
     /// Signals the event `id`: the threads that wait for it wake after the
     /// tasks.
     pub fn signal_event(&mut self, id: EventId) {
@@ -791,8 +834,9 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, appletOE, hid with its update task,
-    /// nfp:user with the task of its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, appletOE with the vertical sync task of
+    /// its graphics and the sync point server task, hid with its update task, nfp:user with the task of
+    /// its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -803,7 +847,11 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
-        let applet = crate::am::Applet::default();
+        let graphics = crate::gsv::Graphics::default();
+        let nvmap = graphics.nvmap.clone();
+        let vsync_task = graphics.vsync.task();
+        let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
+        let applet = crate::am::Applet::new(graphics);
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
@@ -811,8 +859,7 @@ impl<M: UserMemory> Kernel<M> {
         let hid_task = hid::register(&mut registry, &hid_input);
         let nfc_reader = crate::nfp::Reader::default();
         let nfp_task = crate::nfp::register(&mut registry, &nfc_reader, &hid_input);
-        let nvmap = crate::nvdrv::Nvmap::default();
-        crate::nvdrv::register(&mut registry, &nvmap);
+        crate::nvdrv::register(&mut registry, applet.graphics());
         let display = crate::vi::Display::default();
         crate::vi::register(&mut registry, &display);
         let screen = Screen::default();
@@ -867,6 +914,8 @@ impl<M: UserMemory> Kernel<M> {
         kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
         kernel.add_periodic_task(crate::nfp::READER_PERIOD, nfp_task);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
+        kernel.add_periodic_task(compositor::VSYNC_PERIOD, vsync_task);
+        kernel.add_periodic_task(crate::gsv::SYNCPT_POLL_PERIOD, syncpt_task);
         kernel
     }
 
@@ -1375,6 +1424,16 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    fn set_gpu_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let mask = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(3))? as u32;
+        let result = self.memory.set_gpu_attribute(address, size, mask, value)?;
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     fn map_or_unmap_memory(&mut self, vcpu: &mut Vcpu<'_>, map: bool) -> Result<Control, Error> {
         let dst = vcpu.reg(Reg::x(0))?;
         let src = vcpu.reg(Reg::x(1))?;
@@ -1418,7 +1477,12 @@ impl<M: UserMemory> Kernel<M> {
                 .lock_transfer_memory(address, size, permission)?
             {
                 RESULT_SUCCESS => {
-                    match self.handles.add(Object::TransferMemory { address, size }) {
+                    let memory = Object::TransferMemory {
+                        address,
+                        size,
+                        kept: false,
+                    };
+                    match self.handles.add(memory) {
                         Some(handle) => (RESULT_SUCCESS, handle),
                         None => {
                             self.memory.unlock_transfer_memory(address, size)?;
@@ -1902,6 +1966,45 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Next::Switch)
     }
 
+    /// svcSignalEvent: signals the writable event of the handle in W0, and
+    /// wakes the threads that wait for it. As in Eden (svc_event.cpp,
+    /// SignalEvent), another handle gives InvalidHandle.
+    fn signal_event(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let result = match self.handles.writable_event(handle) {
+            None => RESULT_INVALID_HANDLE,
+            Some(id) => {
+                self.events.signal(id);
+                for event in self.events.take_newly_signaled() {
+                    self.wake_waiters(Waitable::Event(event));
+                }
+                RESULT_SUCCESS
+            }
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
+    /// svcClearEvent: clears the event of the writable or the readable
+    /// handle in W0, whether it is signaled or not. As in Eden
+    /// (svc_event.cpp, ClearEvent), another handle gives InvalidHandle.
+    fn clear_event(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let event = self
+            .handles
+            .writable_event(handle)
+            .or_else(|| self.handles.readable_event(handle));
+        let result = match event {
+            None => RESULT_INVALID_HANDLE,
+            Some(id) => {
+                self.events.reset(id);
+                RESULT_SUCCESS
+            }
+        };
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     /// svcResetSignal: clears the readable event of the handle in W0. As in
     /// Eden (KReadableEvent::Reset), an event that is not signaled gives
     /// InvalidState; another handle gives InvalidHandle.
@@ -2112,6 +2215,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_SET_HEAP_SIZE => self.set_heap_size(vcpu)?,
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
+            SVC_SET_GPU_MEMORY_ATTRIBUTE => self.set_gpu_memory_attribute(vcpu)?,
             SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
             SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false)?,
             SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
@@ -2121,6 +2225,8 @@ impl<M: UserMemory> Kernel<M> {
             }
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(vcpu)?,
             SVC_RESET_SIGNAL => self.reset_signal(vcpu)?,
+            SVC_SIGNAL_EVENT => self.signal_event(vcpu)?,
+            SVC_CLEAR_EVENT => self.clear_event(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
@@ -2183,11 +2289,15 @@ impl<M: UserMemory> Kernel<M> {
             // it.
             Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
             // The services keep their events.
-            Some(Object::ReadableEvent(_)) => RESULT_SUCCESS,
-            // The services do not keep transfer memory, so the handle is
-            // its last reference, and its memory unlocks (Eden
-            // KTransferMemory::Finalize).
-            Some(Object::TransferMemory { address, size }) => {
+            Some(Object::ReadableEvent(_) | Object::WritableEvent(_)) => RESULT_SUCCESS,
+            // A service that keeps the transfer memory keeps it locked for
+            // the life of the process, as the copy of the handle in a server
+            // keeps it on the console; Smac does not see when the server
+            // ends.
+            Some(Object::TransferMemory { kept: true, .. }) => RESULT_SUCCESS,
+            // Otherwise the handle is the last reference of the transfer
+            // memory, and the memory unlocks (Eden KTransferMemory::Finalize).
+            Some(Object::TransferMemory { address, size, .. }) => {
                 let result = self.memory.unlock_transfer_memory(address, size)?;
                 if result != RESULT_SUCCESS {
                     return Err(Error::Unsupported(format!(
@@ -2482,6 +2592,8 @@ mod tests {
         reads: RefCell<Vec<(u64, usize)>>,
         /// The shared memory updates, in order.
         updates: RefCell<Vec<(SharedMemoryId, u64, Vec<u64>)>>,
+        /// The writes through `write_mapped`, in order.
+        mapped_writes: RefCell<Vec<(u64, Vec<u8>)>>,
     }
 
     impl FakeMemory {
@@ -2491,6 +2603,7 @@ mod tests {
                 size,
                 reads: RefCell::new(Vec::new()),
                 updates: RefCell::new(Vec::new()),
+                mapped_writes: RefCell::new(Vec::new()),
             }
         }
     }
@@ -2522,6 +2635,11 @@ mod tests {
             })
         }
 
+        fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.mapped_writes.borrow_mut().push((va, bytes.to_vec()));
+            Ok(())
+        }
+
         fn query(&self, _va: u64) -> MemoryInfo {
             let regions = crate::memory_map::Regions::PROCESS;
             crate::memory_map::MemoryMap::new(crate::layout::ADDRESS_SPACE, regions).query(0)
@@ -2532,6 +2650,10 @@ mod tests {
         }
 
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn set_gpu_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
 
@@ -2643,6 +2765,38 @@ mod tests {
         kernel.run_due_tasks(late).unwrap();
         assert_eq!(kernel.memory.updates.borrow().len(), 2);
         assert_eq!(kernel.next_task(), Some(late + period));
+    }
+
+    /// The vertical sync task of the kernel signals the vsync events of the
+    /// graphics of the applet.
+    #[test]
+    fn the_vertical_sync_signals_the_vsync_events() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        let event = kernel.events.create();
+        kernel.applet.graphics().vsync.add(event);
+        kernel
+            .run_due_tasks(Instant::now() + compositor::VSYNC_PERIOD)
+            .unwrap();
+        assert!(kernel.events.is_signaled(event));
+    }
+
+    /// The sync point server task of the kernel serves the sync point
+    /// memory that GraphicsSupervisor 204 attaches.
+    #[test]
+    fn the_sync_point_server_serves_the_attached_memory() {
+        let mut kernel = Kernel::new(FakeMemory::new(0x1000_0000, 0x4000), NRO_SETTINGS);
+        let notify = kernel.events.create();
+        let server = kernel.applet.graphics().syncpt_server.clone();
+        assert!(server.attach(0x1000_0000, 0x1000_2000, 64, notify));
+        kernel
+            .run_due_tasks(Instant::now() + crate::gsv::SYNCPT_POLL_PERIOD)
+            .unwrap();
+        // The reads give a pattern, so the armed bits of the client differ
+        // from those of the server, which copies them and notifies.
+        assert!(kernel.events.is_signaled(notify));
+        let writes = kernel.memory.mapped_writes.borrow();
+        let bits = writes.iter().find(|(va, _)| *va == 0x1000_3100).unwrap();
+        assert_eq!(bits.1, pattern(0x108)[0x100..]);
     }
 
     fn pattern(size: usize) -> Vec<u8> {

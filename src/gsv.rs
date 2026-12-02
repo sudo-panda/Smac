@@ -1,0 +1,2453 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The graphics supervisor of the Switch 2 ("gsv"): a TIPC session that
+//! ISelfController GetGraphicsSupervisor (2000, [S2] on the Switchbrew
+//! Applet_Manager_services page) gives an application. Its commands have
+//! no public documentation; Lichii describes them (NX2_NOTES.md and
+//! src/core/hle/service/nx2_gsv.h).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::event::EventId;
+use crate::gpu_vm::GpuMappings;
+use crate::hv::Error;
+use crate::ipc::{Reply, Request};
+use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
+use crate::nvdrv::{self, Nvmap};
+use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
+use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
+
+/// The parts of the kernel that the graphics sessions share: the nvmap
+/// objects and the sync points of nvdrv, the events of the vertical sync,
+/// the sync point server and the native objects of the graphics
+/// supervisor, and the mappings of GPU addresses.
+#[derive(Clone, Default)]
+pub struct Graphics {
+    pub nvmap: Nvmap,
+    pub syncpoints: SyncPoints,
+    pub vsync: Vsync,
+    pub syncpt_server: SyncptServer,
+    pub gpu_mappings: GpuMappings,
+    pub native: NativeObjects,
+}
+
+/// The native objects of the graphics supervisor, which its vi2 sessions
+/// also use, as in Lichii (nx2_gsv.h, Nx2NativeObjects): the native
+/// memory of GraphicsSupervisor 111.
+#[derive(Clone, Default)]
+pub struct NativeObjects(Arc<Mutex<NativeState>>);
+
+#[derive(Default)]
+struct NativeState {
+    /// Each native memory, by ID.
+    memories: BTreeMap<u32, NativeMemory>,
+    /// The last ID of a native memory.
+    last_memory: u32,
+    /// The ID of the next native image pool.
+    next_image: u32,
+}
+
+/// A native memory: its size, and its address after a bind (command 423),
+/// both a guest and a GPU address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeMemory {
+    size: u64,
+    address: Option<u64>,
+}
+
+impl NativeObjects {
+    fn lock(&self) -> MutexGuard<'_, NativeState> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// The events that the kernel signals at each vertical sync of the
+/// display: the native events of the vi2 sessions that fire on each
+/// vertical sync (Lichii nx2_gsv.h, SetVsyncSlot).
+#[derive(Clone, Default)]
+pub struct Vsync(Arc<Mutex<Vec<EventId>>>);
+
+impl Vsync {
+    /// Adds `event`, if it is not in the list.
+    pub fn add(&self, event: EventId) {
+        let mut events = self.lock();
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+
+    /// The task that signals the events, for each vertical sync.
+    pub fn task(&self) -> Task {
+        let vsync = self.clone();
+        Box::new(move |context: &mut TaskContext<'_>| {
+            for &event in vsync.lock().iter() {
+                context.signal_event(event);
+            }
+            Ok(())
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<EventId>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// The GraphicsSupervisor session of the application.
+#[derive(Default)]
+pub struct GraphicsSupervisor {
+    graphics: Graphics,
+    /// True after command 11.
+    client_handle_registered: bool,
+}
+
+/// The period of the sync point server: Lichii's SyncptPollInterval
+/// (nx2_gsv.h).
+pub const SYNCPT_POLL_PERIOD: Duration = Duration::from_micros(500);
+
+/// The server of the sync point memory of GraphicsSupervisor 204, which a
+/// periodic task of the kernel runs, as Lichii polls (nx2_gsv.h,
+/// PollSyncpts).
+#[derive(Clone, Default)]
+pub struct SyncptServer(Arc<Mutex<Option<SyncptMemory>>>);
+
+/// The memory of the sync points that the client gives with
+/// GraphicsSupervisor 204, as two transfer memories: one that the client
+/// writes, and one that the server writes and the client reads. The layout
+/// is Lichii's (nx2_gsv.h, AttachSyncptMemory; NX2_NOTES.md, row 28).
+struct SyncptMemory {
+    read_write: u64,
+    read_only: u64,
+    /// The number of sync points of the memory.
+    count: u32,
+    /// The event that the server signals.
+    notify: EventId,
+    /// The value of each sync point at the last poll.
+    polled: Vec<u32>,
+}
+
+/// Reads and writes guest memory for the sync point server.
+trait SyncptAccess {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
+    fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+}
+
+impl SyncptAccess for TaskContext<'_> {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        TaskContext::read(self, address, bytes)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.write_mapped(address, bytes)
+    }
+}
+
+impl SyncptServer {
+    /// Attaches the memory of GraphicsSupervisor 204: the read-write memory
+    /// at `read_write`, the read-only memory at `read_only`, `count` sync
+    /// points, and the event `notify`. False if a memory is attached.
+    pub(crate) fn attach(
+        &self,
+        read_write: u64,
+        read_only: u64,
+        count: u32,
+        notify: EventId,
+    ) -> bool {
+        let mut memory = self.lock();
+        if memory.is_some() {
+            return false;
+        }
+        *memory = Some(SyncptMemory {
+            read_write,
+            read_only,
+            count,
+            notify,
+            polled: vec![0; (count as usize).min(SYNCPOINT_COUNT)],
+        });
+        true
+    }
+
+    /// The task that serves the attached memory, with the values of
+    /// `syncpoints`, each `SYNCPT_POLL_PERIOD`.
+    pub fn task(&self, syncpoints: &SyncPoints) -> Task {
+        let (server, syncpoints) = (self.clone(), syncpoints.clone());
+        Box::new(move |context: &mut TaskContext<'_>| {
+            let mut memory = server.lock();
+            let Some(memory) = memory.as_mut() else {
+                return Ok(());
+            };
+            if memory.poll(context, &|id| syncpoints.value(id))? {
+                context.signal_event(memory.notify);
+            }
+            Ok(())
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<SyncptMemory>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl SyncptMemory {
+    /// One poll of the server, as Lichii does it (nx2_gsv.h, PollSyncpts
+    /// and UpdateSyncptValues): writes the value of each sync point that
+    /// changed into the read-only memory, copies the armed bits and the
+    /// summary word of the client into the read-only memory, and gives
+    /// true when the client must be notified: the armed bits changed, or a
+    /// sync point with an armed bit changed its value.
+    fn poll(
+        &mut self,
+        memory: &dyn SyncptAccess,
+        value: &dyn Fn(u32) -> u32,
+    ) -> Result<bool, Error> {
+        let u64_at = |address: u64| -> Result<u64, Error> {
+            let mut bytes = [0; 8];
+            memory.read(address, &mut bytes)?;
+            Ok(u64::from_le_bytes(bytes))
+        };
+        let mut changed = vec![0_u64; (self.count as usize).div_ceil(64)];
+        for (id, polled) in self.polled.iter_mut().enumerate() {
+            let now = value(id as u32);
+            if now != *polled {
+                let address = self.read_only + u64::from(SYNCPT_VALUES) + id as u64 * 8;
+                memory.write(address, &u64::from(now).to_le_bytes())?;
+                changed[id / 64] |= 1 << (id % 64);
+                *polled = now;
+            }
+        }
+        let mut notify = false;
+        for (word, changed) in changed.iter().enumerate() {
+            let offset = word as u64 * 8;
+            let armed = u64_at(self.read_write + u64::from(SYNCPT_RW_BITS) + offset)?;
+            let bits = self.read_only + u64::from(SYNCPT_RO_BITS) + offset;
+            if u64_at(bits)? != armed {
+                memory.write(bits, &armed.to_le_bytes())?;
+                notify = true;
+            }
+            if armed & changed != 0 {
+                notify = true;
+            }
+        }
+        let summary = u64_at(self.read_write + u64::from(SYNCPT_RW_SUMMARY))?;
+        memory.write(
+            self.read_only + u64::from(SYNCPT_RO_SUMMARY),
+            &summary.to_le_bytes(),
+        )?;
+        Ok(notify)
+    }
+}
+
+/// The read-only memory of the sync points (Lichii nx2_gsv.h,
+/// AttachSyncptMemory): a header of u32 words at the start, the value of
+/// each sync point as a u64 at `SYNCPT_VALUES`, a summary word at
+/// `SYNCPT_RO_SUMMARY` and bits at `SYNCPT_RO_BITS`. The read-write memory
+/// has a summary word at `SYNCPT_RW_SUMMARY` and bits at `SYNCPT_RW_BITS`.
+const SYNCPT_VERSION: u32 = 1;
+const SYNCPT_VALUES: u32 = 0x40;
+const SYNCPT_RO_SUMMARY: u32 = 0x1040;
+const SYNCPT_RO_BITS: u32 = 0x1100;
+const SYNCPT_RW_SUMMARY: u32 = 0;
+const SYNCPT_RW_BITS: u32 = 0x100;
+/// The size of the read-only memory that the layout needs, as Lichii checks.
+const SYNCPT_RO_SIZE: u64 = 0x2000;
+/// The most sync points that fit before the summary: Lichii's limit.
+const SYNCPT_MAX: u32 = (0x1000 - SYNCPT_VALUES) / 8;
+
+impl GraphicsSupervisor {
+    pub fn new(graphics: Graphics) -> GraphicsSupervisor {
+        GraphicsSupervisor {
+            graphics,
+            ..GraphicsSupervisor::default()
+        }
+    }
+
+    /// Command 204 (AttachSyncptMemory in Lichii): takes a u32 version and
+    /// a u32 count of sync points, and the read-write and the read-only
+    /// memory of the sync points as copy handles to transfer memory. As
+    /// Lichii (nx2_gsv.h; NX2_NOTES.md, rows 19 and 28), Smac writes the
+    /// header into the read-only memory with version 1, a base ID of 0
+    /// (Lichii's guess), the count up to `SYNCPT_MAX` and the offsets, and
+    /// a value of 0 for each sync point. The reply has two copy handles: the
+    /// writable side of an event that the client signals, and the readable
+    /// side of an event that the server signals.
+    fn command_204(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(_version), Some(count)) = (request.bytes::<4>(0), request.bytes::<4>(4)) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with {} bytes of input, not 8",
+                request.data.len()
+            )));
+        };
+        let memory = |index: usize| {
+            let handle = *request.copy_handles.get(index)?;
+            context.transfer_memory(handle)
+        };
+        let (Some((read_write, _)), Some((read_only_address, size)), 2) =
+            (memory(0), memory(1), request.copy_handles.len())
+        else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with copy handles {:x?}, not two transfer memories",
+                request.copy_handles
+            )));
+        };
+        if size < SYNCPT_RO_SIZE {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with {size:#x} bytes of read-only memory, \
+                 less than {SYNCPT_RO_SIZE:#x}"
+            )));
+        }
+        let count = u32::from_le_bytes(count).min(SYNCPT_MAX);
+        let request_event = context.create_event();
+        let notify = context.create_event();
+        let server = &self.graphics.syncpt_server;
+        if !server.attach(read_write, read_only_address, count, notify) {
+            return Err(Error::Unsupported(
+                "GraphicsSupervisor 204 (AttachSyncptMemory) a second time".to_string(),
+            ));
+        }
+        let header = [
+            SYNCPT_VERSION,
+            0,
+            count,
+            SYNCPT_VALUES,
+            SYNCPT_RW_SUMMARY,
+            SYNCPT_RO_SUMMARY,
+            SYNCPT_RW_BITS,
+            SYNCPT_RO_BITS,
+        ];
+        let header: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
+        // The server keeps both transfer memories, which stay locked.
+        context.keep_transfer_memory(request.copy_handles[0])?;
+        context.keep_transfer_memory(request.copy_handles[1])?;
+        let read_only = request.copy_handles[1];
+        context.write_transfer_memory(read_only, 0, &header)?;
+        context.write_transfer_memory(
+            read_only,
+            u64::from(SYNCPT_VALUES),
+            &vec![0; count as usize * 8],
+        )?;
+        context.warn(
+            "GraphicsSupervisor 204 has no public documentation of its arguments and output; \
+             Smac lays out the sync point memory and gives two events, as Lichii does"
+                .to_string(),
+        );
+        // The client signals the request event after it changes its
+        // memory; the server polls, as Lichii does, so it does not use it.
+        let copy_handles = vec![
+            context.writable_event_handle(request_event)?,
+            context.event_handle(notify)?,
+        ];
+        Ok(Reply {
+            copy_handles,
+            ..Reply::default()
+        })
+    }
+
+    /// Command 202 (OpenSyncptSession in Lichii): a copy handle to a new
+    /// TIPC session of the sync points of the GPU (nx2_gsv.h and
+    /// NX2_NOTES.md, row 19).
+    fn command_202(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 202",
+            "a sync point session",
+            Box::new(SyncptSession),
+        )
+    }
+
+    /// Command 434 (AttachGpuAddressSpace in Lichii): takes the u32 ID of a
+    /// GPU address space from GpuSession 33. Lichii says the session takes
+    /// a reference on the address space; it records the ID and does not
+    /// use it, and gives success and no output (nx2_gsv.h). Smac gives the
+    /// same.
+    fn command_434(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 434 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        undocumented(context, "GraphicsSupervisor 434", Vec::new())
+    }
+
+    /// Command 1510 (CalculateRequirements in Lichii): takes the 0x40-byte
+    /// preference of an image and a u32 count, and gives the u64 size and
+    /// the u64 alignment of the image (nx2_gsv.h; nx2_image_layout.h,
+    /// Nx2CalculateImageLayout and Nx2CalculateNativeImageRequirements). In
+    /// the u32 words of the preference, Lichii reads: word 2, the width and
+    /// the height, each minus 1, in its low and high 16 bits; word 4, the
+    /// log2 of the block height in GOBs; word 5, the pitch in GOBs of 64
+    /// bytes; word 6, the format: 1 RGBA8 and 4 RGB10A2 of 4 bytes, 5
+    /// RGBA16F of 8 bytes. The size is the pitch times the height rounded up
+    /// to the rows of a block, and the alignment is 64 bytes times the rows
+    /// of a block, at least 0x1000; for the variant that Lichii has seen,
+    /// with a count of 1, words 0 and 3 0, word 1 2 (block linear), word 6
+    /// 1, word 7 1 or 2 and the other words 0, it is 0x1000. Smac gives the
+    /// same, with a warning. A format outside the three, a block height
+    /// above 8 GOBs (log2) and a pitch that is too small for the width or
+    /// above 4096 GOBs give an error; Lichii guesses a layout for them.
+    fn calculate_requirements(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (preference, count) = image_preference(request, 1510)?;
+        let (size, rows) = image_layout(&preference, 1510)?;
+        let block_height_log2 = preference[4];
+        let seen = count == 1
+            && preference[0] == 0
+            && preference[1] == 2
+            && preference[3] == 0
+            && block_height_log2 >= 3
+            && preference[6] == 1
+            && matches!(preference[7], 1 | 2)
+            && preference[8..].iter().all(|&value| value == 0);
+        let alignment = if seen {
+            IMAGE_ALIGNMENT
+        } else {
+            (64 * rows).max(IMAGE_ALIGNMENT)
+        };
+        let data = [size, alignment]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        undocumented(context, "GraphicsSupervisor 1510", data)
+    }
+
+    /// Command 111 (CreateNativeMemory in Lichii): takes a u8 mode, whose
+    /// meaning Lichii does not know, and a u64 size at offset 4, and gives
+    /// the u32 ID of a new native memory of the size. The IDs are 1, 2 and
+    /// so on, as Lichii gives (nx2_gsv.h). Smac gives the same, with a
+    /// warning.
+    fn create_native_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(_mode), Some(size)) = (
+            request.bytes::<1>(0),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 111 with {} bytes of input, not 12",
+                request.data.len()
+            )));
+        };
+        let mut native = self.graphics.native.lock();
+        native.last_memory += 1;
+        let id = native.last_memory;
+        native.memories.insert(
+            id,
+            NativeMemory {
+                size,
+                address: None,
+            },
+        );
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 111", id.to_le_bytes().to_vec())
+    }
+
+    /// Command 423 (BindNativeGpuMemory in Lichii): takes the u32 ID of a
+    /// native memory, a u64 address and a u64 size at offset 4, the u32
+    /// handle of the GPU accessible memory (GpuSession 101) that holds them
+    /// at offset 0x14, and a u64 offset in it at offset 0x18. It binds the
+    /// native memory to the address; a memory of size 0 gets the size
+    /// (nx2_gsv.h, BindNativeGpuMemory and BindMemory). Smac does the same,
+    /// with a warning. Lichii makes a native memory for an unknown ID; Smac
+    /// gives an error.
+    fn bind_native_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(address), Some(size), Some(_), Some(_)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x14),
+            request.bytes::<8>(0x18),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                request.data.len()
+            )));
+        };
+        let mut native = self.graphics.native.lock();
+        let memory = native.memories.get_mut(&id).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with the unknown native memory {id}"
+            ))
+        })?;
+        memory.address = Some(address);
+        if memory.size == 0 {
+            memory.size = size;
+        }
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 423", Vec::new())
+    }
+
+    /// Command 429 (CreateNativeImage in Lichii): takes the preference of an
+    /// image and a u32 count, as command 1510, and the u32 ID of a native
+    /// memory at offset 0x44, and gives the u32 ID of a pool of the count of
+    /// images, with a count of 0 as 1. The next IDs stay free: the ID plus i
+    /// names image i of the pool. The first ID is 1 (nx2_gsv.h). Smac gives
+    /// the same, with a warning; an unknown native memory gives an error.
+    fn create_native_image(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (preference, count) = image_preference(request, 429)?;
+        image_layout(&preference, 429)?;
+        let memory = request
+            .bytes::<4>(0x44)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GraphicsSupervisor 429 with {} bytes of input, not 0x48",
+                    request.data.len()
+                ))
+            })?;
+        let mut native = self.graphics.native.lock();
+        if !native.memories.contains_key(&memory) {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 429 with the unknown native memory {memory}"
+            )));
+        }
+        let id = native.next_image.max(1);
+        native.next_image = id.checked_add(count.max(1)).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 429 with {count} images, more than the IDs after {id}"
+            ))
+        })?;
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
+    }
+
+    /// Command 315 (CreateNativeWindowAliasImagePool in Lichii): takes the
+    /// u32 ID of a native image pool (command 429) and a u32 count, and
+    /// marks the pool as a pool of window images; Lichii uses the mark to
+    /// present the images (nx2_gsv.h, ConfigureWindowImagePool). The null
+    /// GPU presents no picture, so Smac keeps no mark. It gives success and
+    /// no output, with a warning, and an error for an ID that command 429
+    /// did not give; Lichii ignores such an ID.
+    fn create_window_image_pool(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(_count)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<4>(4),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 315 with {} bytes of input, not 8",
+                request.data.len()
+            )));
+        };
+        if id == 0 || id >= self.graphics.native.lock().next_image {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 315 with the unknown native image {id}"
+            )));
+        }
+        undocumented(context, "GraphicsSupervisor 315", Vec::new())
+    }
+
+    /// Command 435 (CalculateNativeImageSize in Lichii): takes the
+    /// preference of an image and a u32 count, as command 1510, and gives
+    /// the u64 size of the count of images, with a count of 0 as 1
+    /// (nx2_gsv.h). Smac gives the same, with a warning.
+    fn calculate_image_size(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (preference, count) = image_preference(request, 435)?;
+        let (size, _) = image_layout(&preference, 435)?;
+        let total = size.checked_mul(u64::from(count.max(1))).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 435 with {count} images of {size:#x} bytes, more than 64 bits"
+            ))
+        })?;
+        undocumented(
+            context,
+            "GraphicsSupervisor 435",
+            total.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
+    /// handle to a new TIPC session of the GPU (nx2_gsv.h,
+    /// INx2GpuSession).
+    fn command_497(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        u64_input(request, "GraphicsSupervisor 497")?;
+        give_session(
+            context,
+            "GraphicsSupervisor 497",
+            "a GPU session",
+            Box::new(GpuSession::new(self.graphics.gpu_mappings.clone())),
+        )
+    }
+
+    /// Command 305 (OpenViSession in Lichii): takes a u64 and gives a copy
+    /// handle to a new TIPC session of vi2, the display service of the
+    /// Switch 2 (nx2_gsv.h, INx2Vi2Session).
+    fn command_305(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        u64_input(request, "GraphicsSupervisor 305")?;
+        give_session(
+            context,
+            "GraphicsSupervisor 305",
+            "a vi2 session",
+            Box::new(Vi2Session::new(self.graphics.vsync.clone())),
+        )
+    }
+
+    /// Command 1402 (OpenNvsrvSession in Lichii): a copy handle to a new
+    /// session of nvsrv, the NVIDIA driver server, which takes the
+    /// commands of nvdrv (INvDrvServices). Lichii serves it with its nvdrv,
+    /// ready for the process with no Initialize command (nx2_gsv.h and
+    /// NX2_NOTES.md, row 23). Smac gives an nvdrv session that shares the
+    /// nvmap objects of nvdrv; its Open needs no Initialize.
+    fn command_1402(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 1402",
+            "an nvdrv session",
+            Box::new(nvdrv::session(&self.graphics)),
+        )
+    }
+
+    /// Commands 4 and 101: Lichii gives success and no output (nx2_gsv.h,
+    /// INx2GraphicsSystemSession::Stub), and calls 4 Boot as a guess.
+    fn no_output(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("GraphicsSupervisor {}", request.command);
+        undocumented(context, &call, Vec::new())
+    }
+
+    /// The permission checks (201, 301, 401 to 403, 1101, 1102 and 1501 to
+    /// 1503): Lichii says that each tests one bit of the permissions of the
+    /// session and fails when the bit is clear, and that programs ask only
+    /// for what they have. Lichii grants all of them: success and no output
+    /// (nx2_gsv.h, CheckPermission).
+    fn check_permission(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let call = format!("GraphicsSupervisor permission check {}", request.command);
+        undocumented(context, &call, Vec::new())
+    }
+
+    /// Command 115 (QueryGrantedFeatures in Lichii): takes a u64 of feature
+    /// bits and gives the bits that the session grants. Lichii grants all
+    /// of them, so it gives the input back (nx2_gsv.h).
+    fn command_115(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let features = request.bytes::<8>(0).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 115 with {} bytes of input, not 8",
+                request.data.len()
+            ))
+        })?;
+        undocumented(context, "GraphicsSupervisor 115", features.to_vec())
+    }
+
+    /// Command 126 (GetSessionFlag in Lichii): Lichii gives a u32 of 0,
+    /// "one bit of the session's state (meaning unknown); clear"
+    /// (nx2_gsv.h).
+    fn command_126(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 126", vec![0; 4])
+    }
+
+    /// Command 11 (RegisterClientHandle in Lichii): a handle of the client
+    /// in the request. Lichii gives success and no output once (nx2_gsv.h).
+    /// It gives its generic ResultUnknown for a second call, which is no
+    /// Horizon Result code, so a second call is an error that says so.
+    fn command_11(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        if std::mem::replace(&mut self.client_handle_registered, true) {
+            return Err(Error::Unsupported(
+                "GraphicsSupervisor 11 (RegisterClientHandle) a second time".to_string(),
+            ));
+        }
+        undocumented(context, "GraphicsSupervisor 11", Vec::new())
+    }
+}
+
+impl Service for GraphicsSupervisor {
+    const NAME: &'static str = "GraphicsSupervisor";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 4,
+            name: "Boot (Lichii's guess)",
+            handler: GraphicsSupervisor::no_output,
+        },
+        Command {
+            id: 11,
+            name: "RegisterClientHandle (Lichii's name)",
+            handler: GraphicsSupervisor::command_11,
+        },
+        Command {
+            id: 101,
+            name: "Unknown101",
+            handler: GraphicsSupervisor::no_output,
+        },
+        Command {
+            id: 202,
+            name: "OpenSyncptSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_202,
+        },
+        Command {
+            id: 204,
+            name: "AttachSyncptMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_204,
+        },
+        Command {
+            id: 305,
+            name: "OpenViSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_305,
+        },
+        Command {
+            id: 434,
+            name: "AttachGpuAddressSpace (Lichii's name)",
+            handler: GraphicsSupervisor::command_434,
+        },
+        Command {
+            id: 111,
+            name: "CreateNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::create_native_memory,
+        },
+        Command {
+            id: 423,
+            name: "BindNativeGpuMemory (Lichii's name)",
+            handler: GraphicsSupervisor::bind_native_gpu_memory,
+        },
+        Command {
+            id: 315,
+            name: "CreateNativeWindowAliasImagePool (Lichii's name)",
+            handler: GraphicsSupervisor::create_window_image_pool,
+        },
+        Command {
+            id: 429,
+            name: "CreateNativeImage (Lichii's name)",
+            handler: GraphicsSupervisor::create_native_image,
+        },
+        Command {
+            id: 435,
+            name: "CalculateNativeImageSize (Lichii's name)",
+            handler: GraphicsSupervisor::calculate_image_size,
+        },
+        Command {
+            id: 497,
+            name: "OpenGpuSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_497,
+        },
+        Command {
+            id: 1510,
+            name: "CalculateRequirements (Lichii's name)",
+            handler: GraphicsSupervisor::calculate_requirements,
+        },
+        Command {
+            id: 1402,
+            name: "OpenNvsrvSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_1402,
+        },
+        Command {
+            id: 115,
+            name: "QueryGrantedFeatures (Lichii's name)",
+            handler: GraphicsSupervisor::command_115,
+        },
+        Command {
+            id: 126,
+            name: "GetSessionFlag (Lichii's name)",
+            handler: GraphicsSupervisor::command_126,
+        },
+        Command {
+            id: 201,
+            name: "CheckPermission201 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 301,
+            name: "CheckPermission301 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 401,
+            name: "CheckPermission401 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 402,
+            name: "CheckPermission402 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 403,
+            name: "CheckPermission403 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1101,
+            name: "CheckPermission1101 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1102,
+            name: "CheckPermission1102 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1501,
+            name: "CheckPermission1501 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1502,
+            name: "CheckPermission1502 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1503,
+            name: "CheckPermission1503 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
+/// The u64 at the start of the input of `request`, a request of `call`.
+fn u64_input(request: &Request, call: &str) -> Result<u64, Error> {
+    request
+        .bytes::<8>(0)
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{call} with {} bytes of input, not 8",
+                request.data.len()
+            ))
+        })
+}
+
+/// A reply with a copy handle to a new session to `object`, for `call`,
+/// which has no public documentation, with a warning that Smac gives
+/// `what`, as Lichii does.
+fn give_session(
+    context: &mut dyn Context,
+    call: &str,
+    what: &str,
+    object: Box<dyn crate::service::Session>,
+) -> Result<Reply, Error> {
+    context.warn(format!(
+        "{call} has no public documentation of its arguments and output; \
+         Smac gives {what}, as Lichii does"
+    ));
+    let handle = context.open_session(object)?;
+    Ok(Reply {
+        copy_handles: vec![handle],
+        ..Reply::default()
+    })
+}
+
+/// The handshake of the TIPC sessions of the Switch 2 graphics (command 0):
+/// a u64 token, which the reply gives back. Lichii says that newer SDKs
+/// send it first and stop unless the reply has the token (nx2_gsv.h,
+/// TipcHandshake; NX2_NOTES.md, row 43).
+fn handshake(context: &mut dyn Context, request: &Request, session: &str) -> Result<Reply, Error> {
+    let token = request.bytes::<8>(0).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{session} handshake with {} bytes of input, not 8",
+            request.data.len()
+        ))
+    })?;
+    undocumented(context, &format!("{session} 0 (handshake)"), token.to_vec())
+}
+
+/// The TIPC session of the sync points of the GPU, from GraphicsSupervisor
+/// 202. Its commands have no public documentation; Lichii describes them
+/// (nx2_gsv.h, INx2SyncptSession).
+pub struct SyncptSession;
+
+/// The number of sync points that Lichii gives (GetCount, "returning 32").
+const SYNCPT_COUNT: u32 = 32;
+
+impl SyncptSession {
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "SyncptSession")
+    }
+
+    /// Command 1 (GetCount in Lichii, a guess): a u32 count. NX2_NOTES.md
+    /// (row 19) says the SDK needs it below 0x400; Lichii gives 32.
+    fn get_count(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "SyncptSession 1",
+            SYNCPT_COUNT.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 21: Lichii gives its zeroed reply, for "firmware commands
+    /// without a known meaning" (nx2_gsv.h, INx2SyncptSession).
+    fn command_21(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "SyncptSession 21", vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
+}
+
+impl Service for SyncptSession {
+    const NAME: &'static str = "SyncptSession";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: SyncptSession::handshake,
+        },
+        Command {
+            id: 1,
+            name: "GetCount (Lichii's guess)",
+            handler: SyncptSession::get_count,
+        },
+        Command {
+            id: 21,
+            name: "Unknown21",
+            handler: SyncptSession::command_21,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
+/// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
+/// have no public documentation; Lichii describes them (nx2_gsv.h,
+/// INx2GpuSession).
+#[derive(Clone, Default)]
+pub struct GpuSession {
+    /// The state that the session shares with its second session (command
+    /// 22).
+    state: Arc<Mutex<GpuState>>,
+    /// The mappings of GPU addresses, which the GPU uses.
+    mappings: GpuMappings,
+}
+
+#[derive(Default)]
+struct GpuState {
+    /// The event of each ID, which the first use creates.
+    events: [Option<EventId>; GPU_IDS as usize],
+    /// The IDs of the graphics devices of command 41.
+    devices: BTreeSet<u32>,
+    /// The GPU accessible memory of command 101, by handle: its address
+    /// and size.
+    memory: BTreeMap<u32, (u64, u64)>,
+}
+
+/// The GPU virtual addresses that Lichii gives to programs for their
+/// allocations (video_core/nx2.h, Nx2GpuVaStart and Nx2GpuVaEnd).
+const GPU_VA_START: u64 = 0x800_0000;
+const GPU_VA_END: u64 = 0xc0_0000_0000;
+
+/// The kind of the GPU virtual address range that Lichii gives with
+/// command 203 (nx2_gsv.h, GetVaRange; it says a kind is below 5, and 0 is
+/// none).
+const GPU_VA_KIND: u64 = 1;
+
+/// The 16 u32 words of the preference of an image and the u32 count of a
+/// request of GraphicsSupervisor `command`.
+fn image_preference(request: &Request, command: u32) -> Result<(Vec<u32>, u32), Error> {
+    let word = |index: usize| request.bytes::<4>(index * 4).map(u32::from_le_bytes);
+    let Some(count) = word(16) else {
+        return Err(Error::Unsupported(format!(
+            "GraphicsSupervisor {command} with {} bytes of input, not 0x44",
+            request.data.len()
+        )));
+    };
+    Ok(((0..16).map(|index| word(index).unwrap()).collect(), count))
+}
+
+/// The size of the image of `preference` and the rows of its blocks, as
+/// Lichii computes them (nx2_image_layout.h, Nx2CalculateImageLayout); see
+/// `GraphicsSupervisor::calculate_requirements`. A layout that Lichii
+/// guesses gives an error, for `command`.
+fn image_layout(preference: &[u32], command: u32) -> Result<(u64, u64), Error> {
+    let width = u64::from(preference[2] & 0xffff) + 1;
+    let height = u64::from(preference[2] >> 16) + 1;
+    let block_height_log2 = preference[4];
+    let pitch = u64::from(preference[5]) * 64;
+    let bytes_per_pixel = match preference[6] {
+        1 | 4 => 4,
+        5 => 8,
+        _ => 0,
+    };
+    if bytes_per_pixel == 0
+        || block_height_log2 > 8
+        || pitch < width * bytes_per_pixel
+        || preference[5] > 4096
+    {
+        return Err(Error::Unsupported(format!(
+            "GraphicsSupervisor {command} with the image preference {preference:x?}, whose \
+             layout Lichii guesses"
+        )));
+    }
+    let rows = 1 << block_height_log2;
+    Ok((pitch * height.next_multiple_of(rows), rows))
+}
+
+/// The alignment of the images of GraphicsSupervisor 1510 that Lichii has
+/// seen (nx2_image_layout.h).
+const IMAGE_ALIGNMENT: u64 = 0x1000;
+
+/// The graphics device IDs of command 41: 1 to 63, as Lichii gives (its
+/// table of 64 IDs, without 0, which is not a valid ID).
+const GRAPHICS_DEVICE_IDS: std::ops::RangeInclusive<u32> = 1..=63;
+
+/// The number of IDs of the GPU session, each with an event: Lichii's
+/// `NumIds` (nx2_gsv.h, INx2GpuSession).
+const GPU_IDS: u32 = 32;
+
+impl GpuSession {
+    /// A session whose memory the GPU reads through `mappings`.
+    pub fn new(mappings: GpuMappings) -> GpuSession {
+        GpuSession {
+            mappings,
+            ..GpuSession::default()
+        }
+    }
+
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "GpuSession")
+    }
+
+    /// Command 11 (GetIdRange in Lichii, a guess): two u32, the first and
+    /// the last ID. Lichii gives 0 and 31.
+    fn get_id_range(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let data = [0, GPU_IDS - 1]
+            .iter()
+            .flat_map(|id: &u32| id.to_le_bytes());
+        undocumented(context, "GpuSession 11", data.collect())
+    }
+
+    /// Command 12 (GetIdEvent in Lichii, a guess): takes a u32 ID and gives
+    /// a copy handle to the event of the ID (nx2_gsv.h). Lichii takes the
+    /// ID modulo 32; Smac rejects an ID outside the range of command 11.
+    fn get_id_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let event = self.event_of(context, request, 12)?;
+        context.warn(
+            "GpuSession 12 has no public documentation of its arguments and output; \
+             Smac gives the event of the ID, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// Command 21 (Start in Lichii, a guess): takes a u32 ID, and signals
+    /// the event of the ID, as Lichii does: the work of the ID is done at
+    /// once (nx2_gsv.h). Smac has no GPU that runs the work.
+    fn start(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context, request, 21)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 21", Vec::new())
+    }
+
+    /// Command 33: takes a u32 and gives a u32. Lichii gives 1 and calls it
+    /// a count (nx2_gsv.h, GetCount33); its GraphicsSupervisor 434 takes
+    /// the output as the ID of a GPU address space.
+    fn command_33(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 33 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        undocumented(context, "GpuSession 33", 1_u32.to_le_bytes().to_vec())
+    }
+
+    /// Command 203 (GetVaRange in Lichii, a guess): takes a u32 and gives
+    /// three u64: a kind, and the start and the size of the GPU virtual
+    /// addresses of the program. Lichii gives kind 1 and the range
+    /// 0x800_0000 to 0xc0_0000_0000 (nx2_gsv.h; video_core/nx2.h).
+    fn get_va_range(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 203 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        let range = [GPU_VA_KIND, GPU_VA_START, GPU_VA_END - GPU_VA_START];
+        let data = range.iter().flat_map(|value| value.to_le_bytes()).collect();
+        undocumented(context, "GpuSession 203", data)
+    }
+
+    /// Command 202 (GetGsvPartition in Lichii): takes a u32 and gives the
+    /// GPU address partition of the graphics supervisor as two u64. Lichii
+    /// gives an empty partition, a start of !0 and an end of 0, and says
+    /// that a program takes (0, 0) as one byte at address 0 and stops
+    /// (nx2_gsv.h).
+    fn get_gsv_partition(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 202 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        let data = [u64::MAX, 0].iter().flat_map(|value| value.to_le_bytes());
+        undocumented(context, "GpuSession 202", data.collect())
+    }
+
+    /// Command 101 (CreateGpuAccessibleMemory in Lichii): takes the u64
+    /// first and last addresses of memory that the program made GPU
+    /// accessible with svcSetGpuMemoryAttribute, and more words that Lichii
+    /// does not use, and gives a u32 handle of the memory, which later
+    /// commands name (nx2_gsv.h, SubRegisterMemory). The handles are 1, 2
+    /// and so on, as Lichii gives. Smac keeps the address and the size of
+    /// the memory, and maps the memory at the GPU addresses equal to its
+    /// own, as Lichii does (nvdrv/devices/nx2_stub_device.h,
+    /// Nx2GpuMemoryRegistry::Register). It rejects a last address before
+    /// the first.
+    fn create_gpu_accessible_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last)) = (
+            request.bytes::<8>(0).map(u64::from_le_bytes),
+            request.bytes::<8>(8).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 101 with {} bytes of input, less than 16",
+                request.data.len()
+            )));
+        };
+        let Some(size) = last.checked_sub(first).and_then(|size| size.checked_add(1)) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 101 with the first address {first:#x} and the last {last:#x}"
+            )));
+        };
+        let mut state = self.lock();
+        let handle = state
+            .memory
+            .last_key_value()
+            .map_or(1, |(handle, _)| handle + 1);
+        state.memory.insert(handle, (first, size));
+        self.mappings.map(first, size, first);
+        drop(state);
+        undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
+    }
+
+    /// Command 211 (NormalMapGpuMemory4K in Lichii): maps GPU addresses to
+    /// GPU accessible memory, as a job of a slot. Lichii reads the words
+    /// of the input as a u32, the u64 first and last GPU addresses, the u32
+    /// handle of the memory (command 101) and a u64 offset in it, and the
+    /// u32 slot at offset 0x3c; it maps the addresses and signals the event
+    /// of the slot at once (nx2_gsv.h, SubSubmitJob). Smac does the same:
+    /// it keeps the mapping, for the GPU. An unknown handle or a last
+    /// address before the first gives an error; Lichii writes a warning.
+    fn map_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(handle), Some(offset), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(20).map(u32::from_le_bytes),
+            request.bytes::<8>(24).map(u64::from_le_bytes),
+            request.bytes::<4>(0x3c).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 211 with {} bytes of input, less than 0x40",
+                request.data.len()
+            )));
+        };
+        let state = self.lock();
+        let &(address, memory_size) = state.memory.get(&handle).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession 211 with the unknown memory handle {handle}"
+            ))
+        })?;
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        let Some(size) = size.filter(|&size| {
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= memory_size)
+        }) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 211 of {first:#x} to {last:#x} at the offset {offset:#x} of memory \
+                 {handle}, which has {memory_size:#x} bytes"
+            )));
+        };
+        self.mappings.map(first, size, address + offset);
+        drop(state);
+        let event = self.event_of_id(context, slot, 211)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 211", Vec::new())
+    }
+
+    /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
+    /// flags and a u64 debug label, and gives a u32 ID of a new graphics
+    /// device, which later calls name (nx2_gsv.h). Lichii gives the first
+    /// free ID from 1 to 63, or the kernel Result OutOfResource if none is
+    /// free, and says that it has seen only flags 0. Smac does the same,
+    /// with a warning, and gives an error for other flags.
+    fn create_graphics_device(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(_name), Some(flags), Some(_label)) = (
+            request.bytes::<8>(0),
+            request.bytes::<8>(8).map(u64::from_le_bytes),
+            request.bytes::<8>(16),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 41 with {} bytes of input, not 24",
+                request.data.len()
+            )));
+        };
+        if flags != 0 {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 41 with flags {flags:#x}; Lichii has seen only 0"
+            )));
+        }
+        let mut state = self.lock();
+        let Some(id) = GRAPHICS_DEVICE_IDS
+            .clone()
+            .find(|id| !state.devices.contains(id))
+        else {
+            drop(state);
+            context.warn(
+                "GpuSession 41 has no public documentation; Smac gives OutOfResource when all \
+                 the IDs are used, as Lichii does"
+                    .to_string(),
+            );
+            return Ok(Reply::with_result(RESULT_OUT_OF_RESOURCE));
+        };
+        state.devices.insert(id);
+        drop(state);
+        undocumented(context, "GpuSession 41", id.to_le_bytes().to_vec())
+    }
+
+    /// Command 22 (OpenSubSession in Lichii, a guess): a copy handle to a
+    /// second session of the same GPU object, which takes the same
+    /// commands (nx2_gsv.h).
+    fn open_sub_session(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GpuSession 22",
+            "a second session to the same GPU object",
+            Box::new(self.clone()),
+        )
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GpuState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The event of the u32 ID of `request`, a request of `command`.
+    fn event_of(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+        command: u32,
+    ) -> Result<EventId, Error> {
+        let id = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GpuSession {command} with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        self.event_of_id(context, id, command)
+    }
+
+    /// The event of the ID `id`, for `command`.
+    fn event_of_id(
+        &mut self,
+        context: &mut dyn Context,
+        id: u32,
+        command: u32,
+    ) -> Result<EventId, Error> {
+        let mut state = self.lock();
+        let slot = state.events.get_mut(id as usize).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession {command} with ID {id}, outside 0 to {}",
+                GPU_IDS - 1
+            ))
+        })?;
+        Ok(*slot.get_or_insert_with(|| context.create_event()))
+    }
+}
+
+impl Service for GpuSession {
+    const NAME: &'static str = "GpuSession";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: GpuSession::handshake,
+        },
+        Command {
+            id: 11,
+            name: "GetIdRange (Lichii's guess)",
+            handler: GpuSession::get_id_range,
+        },
+        Command {
+            id: 12,
+            name: "GetIdEvent (Lichii's guess)",
+            handler: GpuSession::get_id_event,
+        },
+        Command {
+            id: 21,
+            name: "Start (Lichii's guess)",
+            handler: GpuSession::start,
+        },
+        Command {
+            id: 22,
+            name: "OpenSubSession (Lichii's guess)",
+            handler: GpuSession::open_sub_session,
+        },
+        Command {
+            id: 33,
+            name: "Unknown33",
+            handler: GpuSession::command_33,
+        },
+        Command {
+            id: 41,
+            name: "CreateGraphicsDevice (Lichii's name)",
+            handler: GpuSession::create_graphics_device,
+        },
+        Command {
+            id: 101,
+            name: "CreateGpuAccessibleMemory (Lichii's name)",
+            handler: GpuSession::create_gpu_accessible_memory,
+        },
+        Command {
+            id: 211,
+            name: "NormalMapGpuMemory4K (Lichii's name)",
+            handler: GpuSession::map_gpu_memory,
+        },
+        Command {
+            id: 202,
+            name: "GetGsvPartition (Lichii's name)",
+            handler: GpuSession::get_gsv_partition,
+        },
+        Command {
+            id: 203,
+            name: "GetVaRange (Lichii's guess)",
+            handler: GpuSession::get_va_range,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
+/// The TIPC session of vi2, the display service of the Switch 2, from
+/// GraphicsSupervisor 305. Its commands have no public documentation;
+/// Lichii describes them (nx2_gsv.h, INx2Vi2Session).
+#[derive(Default)]
+pub struct Vi2Session {
+    vsync: Vsync,
+    /// The native event of each slot, which the first use creates.
+    native_events: [Option<EventId>; NATIVE_EVENTS],
+}
+
+/// The number of native event slots of a vi2 session (Lichii nx2_gsv.h,
+/// m_native_events).
+const NATIVE_EVENTS: usize = 8;
+
+/// The number of timestamp recorders that Lichii gives (nx2_gsv.h,
+/// GetTimestampRecorderCount).
+const TIMESTAMP_RECORDERS: u32 = 7;
+
+/// The buffer slots of a layer that Lichii gives as ready: slots 0 to 14
+/// (nx2_gsv.h, GetLayerBufferBits).
+const LAYER_BUFFER_SLOTS: u64 = 0x7fff;
+
+impl Vi2Session {
+    /// A session whose native events fire with `vsync`.
+    pub fn new(vsync: Vsync) -> Vi2Session {
+        Vi2Session {
+            vsync,
+            ..Vi2Session::default()
+        }
+    }
+
+    /// Command 31 (AcquireNativeEvent in Lichii): takes a u32 slot below 8
+    /// and gives a copy handle to the event of the slot. Lichii says that
+    /// commands 261 to 272 bind a slot to a source of display events, and
+    /// that a slot that is not bound fires on each vertical sync
+    /// (nx2_gsv.h). Smac signals the event at each vertical sync of the
+    /// kernel.
+    fn acquire_native_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 31 with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        let event = self.native_events.get_mut(slot as usize).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "Vi2Session 31 with slot {slot}, not below {NATIVE_EVENTS}"
+            ))
+        })?;
+        let event = *event.get_or_insert_with(|| {
+            let event = context.create_event();
+            self.vsync.add(event);
+            event
+        });
+        context.warn(
+            "Vi2Session 31 has no public documentation of its arguments and output; \
+             Smac gives an event that fires at each vertical sync, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        handshake(context, request, "Vi2Session")
+    }
+
+    /// Command 32 (DuplicateNativeEvent in Lichii): takes a copy handle to
+    /// the event of a slot and the u32 slot, and gives a new copy handle to
+    /// the event of the slot (nx2_gsv.h). Lichii does not use the handle
+    /// of the request. Smac rejects a slot without an event.
+    fn duplicate_native_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 32 with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        let event = self.native_event(32, slot)?;
+        context.warn(
+            "Vi2Session 32 has no public documentation of its arguments and output; \
+             Smac gives the event of the slot again, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// The event of `slot`, for `command`: an error if the slot has none.
+    fn native_event(&self, command: u32, slot: u32) -> Result<EventId, Error> {
+        self.native_events
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session {command} with slot {slot}, which has no event (command 31)"
+                ))
+            })
+    }
+
+    /// Command 261 (BindDisplayVsyncEvent in Lichii): takes a u64 display
+    /// name and a u32 slot, and makes the event of the slot fire on each
+    /// vertical sync (nx2_gsv.h, BindVsync). Lichii ignores a slot without
+    /// an event; Smac rejects it.
+    fn bind_vsync(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 261 with {} bytes of input, not 12",
+                    request.data.len()
+                ))
+            })?;
+        let event = self.native_event(261, slot)?;
+        self.vsync.add(event);
+        undocumented(context, "Vi2Session 261", Vec::new())
+    }
+
+    /// Commands 1 and 3 (GetDisplayCount in Lichii, a guess): a u32 of 1,
+    /// as Lichii gives (nx2_gsv.h, ReturnOne).
+    fn return_one(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("Vi2Session {}", request.command);
+        undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
+    }
+
+    /// Commands 51, 101, 111, 201, 251 and 301: Lichii gives its zeroed
+    /// reply, for "firmware commands
+    /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
+    fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("Vi2Session {}", request.command);
+        undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
+
+    /// Command 5 (GetTimestampRecorderCount in Lichii, a guess): a u32 of
+    /// 7, as Lichii gives (nx2_gsv.h).
+    fn get_timestamp_recorder_count(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "Vi2Session 5",
+            TIMESTAMP_RECORDERS.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 212 (GetLayerBufferBits in Lichii): takes a u64 layer and
+    /// gives a u64 with a bit for each buffer slot of the layer that is
+    /// ready. Lichii says the client asks again each second until a bit is
+    /// set, and gives slots 0 to 14 (nx2_gsv.h).
+    fn get_layer_buffer_bits(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        u64_input(request, "Vi2Session 212")?;
+        undocumented(
+            context,
+            "Vi2Session 212",
+            LAYER_BUFFER_SLOTS.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 11: Lichii gives a copy handle to a new event on each call,
+    /// which it does not signal (nx2_gsv.h, ReturnEvent).
+    fn command_11(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "Vi2Session 11 has no public documentation of its arguments and output; \
+             Smac gives a new event that stays clear, as Lichii does"
+                .to_string(),
+        );
+        let event = context.create_event();
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+}
+
+impl Service for Vi2Session {
+    const NAME: &'static str = "Vi2Session";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "Handshake (Lichii's name)",
+            handler: Vi2Session::handshake,
+        },
+        Command {
+            id: 1,
+            name: "Unknown1",
+            handler: Vi2Session::return_one,
+        },
+        Command {
+            id: 3,
+            name: "GetDisplayCount (Lichii's guess)",
+            handler: Vi2Session::return_one,
+        },
+        Command {
+            id: 5,
+            name: "GetTimestampRecorderCount (Lichii's guess)",
+            handler: Vi2Session::get_timestamp_recorder_count,
+        },
+        Command {
+            id: 11,
+            name: "Unknown11",
+            handler: Vi2Session::command_11,
+        },
+        Command {
+            id: 31,
+            name: "AcquireNativeEvent (Lichii's name)",
+            handler: Vi2Session::acquire_native_event,
+        },
+        Command {
+            id: 32,
+            name: "DuplicateNativeEvent (Lichii's name)",
+            handler: Vi2Session::duplicate_native_event,
+        },
+        Command {
+            id: 51,
+            name: "Unknown51",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 101,
+            name: "Unknown101",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 111,
+            name: "Unknown111",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 201,
+            name: "Unknown201",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 212,
+            name: "GetLayerBufferBits (Lichii's name)",
+            handler: Vi2Session::get_layer_buffer_bits,
+        },
+        Command {
+            id: 251,
+            name: "Unknown251",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 261,
+            name: "BindDisplayVsyncEvent (Lichii's name)",
+            handler: Vi2Session::bind_vsync,
+        },
+        Command {
+            id: 301,
+            name: "Unknown301",
+            handler: Vi2Session::zeroed,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::RESULT_SUCCESS;
+    use crate::service::Session;
+    use crate::service::testing::{self, TestContext};
+
+    fn tipc(command: u32) -> Request {
+        Request {
+            message_type: 16 + command as u16,
+            command,
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn commands_4_and_101_succeed_with_a_warning() {
+        let mut context = TestContext::default();
+        for command in [4, 101] {
+            let mut supervisor = GraphicsSupervisor::default();
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        }
+        assert_eq!(context.warnings.len(), 2);
+        assert!(context.warnings[1].starts_with("GraphicsSupervisor 101 "));
+    }
+
+    /// Every permission check succeeds, and the granted features are the
+    /// requested ones.
+    #[test]
+    fn permissions_and_features_are_granted() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        for command in [201, 301, 401, 402, 403, 1101, 1102, 1501, 1502, 1503] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        }
+        let features = Request {
+            data: 0x1234_5678_9abc_u64.to_le_bytes().to_vec(),
+            ..tipc(115)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &features).unwrap();
+        assert_eq!(reply.data, 0x1234_5678_9abc_u64.to_le_bytes());
+        assert_eq!(context.warnings.len(), 11);
+    }
+
+    #[test]
+    fn command_1402_gives_an_nvdrv_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1402)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        assert_eq!(context.objects[0].service_name(), "nvdrv");
+        assert_eq!(context.warnings.len(), 1);
+    }
+
+    #[test]
+    fn command_202_gives_a_sync_point_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(202)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut syncpt = context.objects.pop().unwrap();
+        assert_eq!(syncpt.service_name(), "SyncptSession");
+        let token = Request {
+            data: 0x1122_3344_5566_7788_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        let reply = syncpt.invoke(&mut context, &token).unwrap();
+        assert_eq!(reply.data, 0x1122_3344_5566_7788_u64.to_le_bytes());
+        let reply = syncpt.invoke(&mut context, &tipc(1)).unwrap();
+        assert_eq!(reply.data, 32_u32.to_le_bytes());
+        let reply = syncpt.invoke(&mut context, &tipc(21)).unwrap();
+        assert_eq!(reply.data, [0; 128]);
+    }
+
+    /// A context with the read-write memory of the sync points at
+    /// 0x1000_0000 (handle 0x50) and the read-only memory at 0x2000_0000
+    /// (handle 0x51), whose bytes are 0xff.
+    fn syncpt_context() -> TestContext {
+        let mut context = TestContext::with_region(0x1000_0000, vec![0; 0x1000]);
+        context.regions.push((0x2000_0000, vec![0xff; 0x2000]));
+        context
+            .transfer_memories
+            .insert(0x50, (0x1000_0000, 0x1000));
+        context
+            .transfer_memories
+            .insert(0x51, (0x2000_0000, 0x2000));
+        context
+    }
+
+    fn attach(count: u32) -> Request {
+        Request {
+            data: [1, count]
+                .iter()
+                .flat_map(|word: &u32| word.to_le_bytes())
+                .collect(),
+            copy_handles: vec![0x50, 0x51],
+            ..tipc(204)
+        }
+    }
+
+    #[test]
+    fn command_204_lays_out_the_sync_point_memory() {
+        let mut context = syncpt_context();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &attach(0x40)).unwrap();
+        assert_eq!(
+            reply.copy_handles,
+            [
+                testing::writable_event_handle(EventId(0)),
+                testing::event_handle(EventId(1))
+            ]
+        );
+        let read_only = &context.regions[1].1;
+        let header: Vec<u32> = read_only[..0x20]
+            .chunks(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(header, [1, 0, 0x40, 0x40, 0, 0x1040, 0x100, 0x1100]);
+        assert!(read_only[0x40..0x240].iter().all(|&byte| byte == 0));
+        assert_eq!(read_only[0x240], 0xff);
+        assert_eq!(context.kept_transfer_memories, [0x50, 0x51]);
+        assert_eq!(context.warnings.len(), 1);
+        let error = Session::invoke(&mut supervisor, &mut context, &attach(0x40)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 (AttachSyncptMemory) a second time"
+        );
+    }
+
+    /// Memory of plain bytes from address 0, for the sync point server.
+    struct Bytes(std::cell::RefCell<Vec<u8>>);
+
+    impl SyncptAccess for Bytes {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            let start = address as usize;
+            bytes.copy_from_slice(&self.0.borrow()[start..start + bytes.len()]);
+            Ok(())
+        }
+
+        fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            let start = address as usize;
+            self.0.borrow_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    /// The server copies the armed bits and the summary, writes the values
+    /// that change, and notifies for new bits and for armed sync points
+    /// that change.
+    #[test]
+    fn the_sync_point_server_answers_armed_waits() {
+        // The read-write memory at 0, the read-only memory at 0x1000.
+        let memory = Bytes(std::cell::RefCell::new(vec![0; 0x3000]));
+        let server = SyncptServer::default();
+        assert!(server.attach(0, 0x1000, 70, EventId(1)));
+        assert!(!server.attach(0, 0x1000, 70, EventId(1)));
+        let mut guard = server.lock();
+        let syncpt = guard.as_mut().unwrap();
+        let u64_at = |address: usize| {
+            u64::from_le_bytes(memory.0.borrow()[address..address + 8].try_into().unwrap())
+        };
+        let values = std::cell::Cell::new([0_u32; 70]);
+        let value = |id: u32| values.get()[id as usize];
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        // The client arms sync point 65 and writes its summary.
+        memory.write(0x108, &2_u64.to_le_bytes()).unwrap();
+        memory.write(0, &7_u64.to_le_bytes()).unwrap();
+        assert!(syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x2108), 2);
+        assert_eq!(u64_at(0x2040), 7);
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        // Sync point 3 changes: no armed bit. Then sync point 65 changes.
+        let mut now = values.get();
+        now[3] = 4;
+        values.set(now);
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x1040 + 3 * 8), 4);
+        now[65] = 9;
+        values.set(now);
+        assert!(syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x1040 + 65 * 8), 9);
+    }
+
+    #[test]
+    fn command_204_limits_the_count_and_checks_its_memory() {
+        let mut context = syncpt_context();
+        Session::invoke(
+            &mut GraphicsSupervisor::default(),
+            &mut context,
+            &attach(0x1000),
+        )
+        .unwrap();
+        assert_eq!(context.regions[1].1[8..12], 0x1f8_u32.to_le_bytes());
+        let swapped = Request {
+            copy_handles: vec![0x51, 0x50],
+            ..attach(1)
+        };
+        let error = Session::invoke(&mut GraphicsSupervisor::default(), &mut context, &swapped)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 with 0x1000 bytes of read-only memory, \
+             less than 0x2000"
+        );
+        let missing = Request {
+            copy_handles: vec![0x50, 0x52],
+            ..attach(1)
+        };
+        let error = Session::invoke(&mut GraphicsSupervisor::default(), &mut context, &missing)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 with copy handles [50, 52], \
+             not two transfer memories"
+        );
+    }
+
+    #[test]
+    fn command_497_gives_a_gpu_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let open = Request {
+            data: 5_u64.to_le_bytes().to_vec(),
+            ..tipc(497)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &open).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut gpu = context.objects.pop().unwrap();
+        assert_eq!(gpu.service_name(), "GpuSession");
+        let token = Request {
+            data: 0x77_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        assert_eq!(
+            gpu.invoke(&mut context, &token).unwrap().data,
+            0x77_u64.to_le_bytes()
+        );
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(497)).is_err());
+    }
+
+    #[test]
+    fn command_305_gives_a_vi2_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let open = Request {
+            data: 1_u64.to_le_bytes().to_vec(),
+            ..tipc(305)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &open).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut vi2 = context.objects.pop().unwrap();
+        assert_eq!(vi2.service_name(), "Vi2Session");
+        let token = Request {
+            data: 0x99_u64.to_le_bytes().to_vec(),
+            ..tipc(0)
+        };
+        assert_eq!(
+            vi2.invoke(&mut context, &token).unwrap().data,
+            0x99_u64.to_le_bytes()
+        );
+        for command in [1, 3] {
+            let reply = vi2.invoke(&mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.data, 1_u32.to_le_bytes());
+        }
+        let reply = vi2.invoke(&mut context, &tipc(5)).unwrap();
+        assert_eq!(reply.data, 7_u32.to_le_bytes());
+        let error = Session::invoke(&mut supervisor, &mut context, &tipc(305)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 305 with 0 bytes of input, not 8"
+        );
+    }
+
+    /// Each call of vi2 command 11 gives a new event.
+    #[test]
+    fn vi2_command_11_gives_new_events() {
+        let mut context = TestContext::default();
+        for event in [0, 1] {
+            let reply =
+                Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(11)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        assert_eq!(context.events, [false, false]);
+        for command in [51, 101, 111, 201, 251, 301] {
+            let reply =
+                Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.data, [0; 128]);
+        }
+    }
+
+    /// A native event slot has one event, which fires with the vertical
+    /// sync.
+    #[test]
+    fn native_events_fire_at_each_vertical_sync() {
+        let mut context = TestContext::default();
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        for (slot, event) in [(0, 0), (7, 1), (0, 0)] {
+            let request = Request {
+                data: u32::to_le_bytes(slot).to_vec(),
+                ..tipc(31)
+            };
+            let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        assert_eq!(*vsync.lock(), [EventId(0), EventId(1)]);
+        let slot_8 = Request {
+            data: 8_u32.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        let error = Session::invoke(&mut vi2, &mut context, &slot_8).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 31 with slot 8, not below 8"
+        );
+    }
+
+    fn bind(slot: u32) -> Request {
+        let mut data = 0x0074_6c75_6166_6564_u64.to_le_bytes().to_vec();
+        data.extend(slot.to_le_bytes());
+        Request { data, ..tipc(261) }
+    }
+
+    /// A slot with an event binds to the vertical sync.
+    #[test]
+    fn a_native_event_binds_to_the_vertical_sync() {
+        let mut context = TestContext::default();
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        let error = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 261 with slot 2, which has no event (command 31)"
+        );
+        let acquire = Request {
+            data: 2_u32.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        Session::invoke(&mut vi2, &mut context, &acquire).unwrap();
+        vsync.lock().clear();
+        let reply = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(*vsync.lock(), [EventId(0)]);
+    }
+
+    /// Command 32 gives the event of the slot again.
+    #[test]
+    fn a_native_event_duplicates() {
+        let mut context = TestContext::default();
+        let mut vi2 = Vi2Session::default();
+        let with_slot = |command, slot: u32| Request {
+            data: slot.to_le_bytes().to_vec(),
+            copy_handles: vec![0x100],
+            ..tipc(command)
+        };
+        let error = Session::invoke(&mut vi2, &mut context, &with_slot(32, 1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 32 with slot 1, which has no event (command 31)"
+        );
+        Session::invoke(&mut vi2, &mut context, &with_slot(31, 0)).unwrap();
+        Session::invoke(&mut vi2, &mut context, &with_slot(31, 1)).unwrap();
+        let reply = Session::invoke(&mut vi2, &mut context, &with_slot(32, 1)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
+    }
+
+    #[test]
+    fn the_buffer_slots_0_to_14_are_ready() {
+        let mut context = TestContext::default();
+        let layer = Request {
+            data: 7_u64.to_le_bytes().to_vec(),
+            ..tipc(212)
+        };
+        let reply = Session::invoke(&mut Vi2Session::default(), &mut context, &layer).unwrap();
+        assert_eq!(reply.data, 0x7fff_u64.to_le_bytes());
+        assert!(Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(212)).is_err());
+    }
+
+    #[test]
+    fn the_gpu_ids_are_0_to_31() {
+        let mut context = TestContext::default();
+        let reply = Session::invoke(&mut GpuSession::default(), &mut context, &tipc(11)).unwrap();
+        assert_eq!(reply.data, [0, 0, 0, 0, 31, 0, 0, 0]);
+    }
+
+    fn with_id(command: u32, id: u32) -> Request {
+        Request {
+            data: id.to_le_bytes().to_vec(),
+            ..tipc(command)
+        }
+    }
+
+    /// Each ID has one event.
+    #[test]
+    fn each_gpu_id_has_an_event() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        for (id, event) in [(3, 0), (31, 1), (3, 0)] {
+            let reply = Session::invoke(&mut gpu, &mut context, &with_id(12, id)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        let error = Session::invoke(&mut gpu, &mut context, &with_id(12, 32)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
+        );
+    }
+
+    /// The second session shares the events of the IDs.
+    #[test]
+    fn the_sub_session_shares_the_gpu_object() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 3)).unwrap();
+        let reply = Session::invoke(&mut gpu, &mut context, &tipc(22)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut sub = context.objects.pop().unwrap();
+        assert_eq!(sub.service_name(), "GpuSession");
+        let reply = sub.invoke(&mut context, &with_id(12, 3)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        sub.invoke(&mut context, &with_id(21, 3)).unwrap();
+        assert_eq!(context.events, [true]);
+    }
+
+    #[test]
+    fn the_gpu_va_range_is_that_of_lichii() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..tipc(203)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        let expected: Vec<u8> = [1_u64, 0x800_0000, 0xbf_f800_0000]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(reply.data, expected);
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(203)).is_err());
+    }
+
+    #[test]
+    fn the_gsv_partition_is_empty() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..tipc(202)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data[..8], [0xff; 8]);
+        assert_eq!(reply.data[8..], [0; 8]);
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(202)).is_err());
+    }
+
+    #[test]
+    fn gpu_command_33_gives_1() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 5_u32.to_le_bytes().to_vec(),
+            ..tipc(33)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data, 1_u32.to_le_bytes());
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(33)).is_err());
+    }
+
+    /// GPU accessible memory gets the handles 1, 2 and so on.
+    #[test]
+    fn gpu_accessible_memory_gets_handles() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        for (handle, first) in [(1_u32, 0x2000_0000), (2, 0x3000_0000)] {
+            let reply =
+                Session::invoke(&mut gpu, &mut context, &create(first, first + 0x1fff)).unwrap();
+            assert_eq!(reply.data, handle.to_le_bytes());
+        }
+        assert_eq!(gpu.lock().memory[&2], (0x3000_0000, 0x2000));
+        assert_eq!(
+            gpu.mappings.translate(0x3000_0000),
+            Some((0x3000_0000, 0x2000))
+        );
+        let error = Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x1000)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 101 with the first address 0x2000 and the last 0x1000"
+        );
+    }
+
+    /// A map job keeps the mapping and completes at once.
+    #[test]
+    fn a_map_job_maps_and_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = Request {
+            data: [0x2000_0000_u64, 0x2000_3fff]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        let map = |handle: u32, first: u64, last: u64| {
+            let mut data = vec![0; 0x48];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[20..24].copy_from_slice(&handle.to_le_bytes());
+            data[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+            data[0x3c..0x40].copy_from_slice(&5_u32.to_le_bytes());
+            Request { data, ..tipc(211) }
+        };
+        let reply =
+            Session::invoke(&mut gpu, &mut context, &map(1, 0x8000_0000, 0x8000_1fff)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            gpu.mappings.translate(0x8000_0000),
+            Some((0x2000_1000, 0x2000))
+        );
+        assert_eq!(context.events, [true]);
+        let error = Session::invoke(&mut gpu, &mut context, &map(2, 0, 0)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 211 with the unknown memory handle 2"
+        );
+    }
+
+    /// Ranges of GPU memory that do not fit give errors.
+    #[test]
+    fn gpu_memory_ranges_that_do_not_fit_give_errors() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        assert!(Session::invoke(&mut gpu, &mut context, &create(0, u64::MAX)).is_err());
+        Session::invoke(&mut gpu, &mut context, &create(0x2000_0000, 0x2000_3fff)).unwrap();
+        let map = |offset: u64, last: u64| {
+            let mut data = vec![0; 0x48];
+            data[4..12].copy_from_slice(&0x8000_0000_u64.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[20..24].copy_from_slice(&1_u32.to_le_bytes());
+            data[24..32].copy_from_slice(&offset.to_le_bytes());
+            Request { data, ..tipc(211) }
+        };
+        // 0x4000 bytes from the offset 0 fit; from the offset 0x1000 not.
+        Session::invoke(&mut gpu, &mut context, &map(0, 0x8000_3fff)).unwrap();
+        let error = Session::invoke(&mut gpu, &mut context, &map(0x1000, 0x8000_3fff));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: GpuSession 211 of 0x80000000 to 0x80003fff at the offset 0x1000 of \
+             memory 1, which has 0x4000 bytes"
+        );
+        assert!(Session::invoke(&mut gpu, &mut context, &map(u64::MAX, 0x8000_0000)).is_err());
+    }
+
+    /// Graphics devices get the IDs 1 to 63, then OutOfResource.
+    #[test]
+    fn graphics_devices_get_ids_1_to_63() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |flags: u64| Request {
+            data: [7, flags, 9]
+                .iter()
+                .flat_map(|word: &u64| word.to_le_bytes())
+                .collect(),
+            ..tipc(41)
+        };
+        for id in 1..=63_u32 {
+            let reply = Session::invoke(&mut gpu, &mut context, &create(0)).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        let reply = Session::invoke(&mut gpu, &mut context, &create(0)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_OUT_OF_RESOURCE));
+        assert_eq!(context.warnings.len(), 64);
+        let error = Session::invoke(&mut gpu, &mut context, &create(1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 41 with flags 0x1; Lichii has seen only 0"
+        );
+    }
+
+    /// Start signals the event of its ID.
+    #[test]
+    fn start_completes_at_once() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 3)).unwrap();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 4)).unwrap();
+        let reply = Session::invoke(&mut gpu, &mut context, &with_id(21, 4)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [false, true]);
+    }
+
+    #[test]
+    fn a_gpu_address_space_attaches() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let request = Request {
+            data: 1_u32.to_le_bytes().to_vec(),
+            ..tipc(434)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(434)).is_err());
+    }
+
+    /// The image of 1280 by 720 pixels, with blocks of 16 GOBs (log2 4) and
+    /// a pitch of 80 GOBs, needs 0x384000 bytes, aligned to 0x1000.
+    #[test]
+    fn the_requirements_of_an_image_are_those_of_lichii() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut preference = [0_u32; 17];
+        preference[1] = 2;
+        preference[2] = 1279 | 719 << 16;
+        preference[4] = 4;
+        preference[5] = 80;
+        preference[6] = 1;
+        preference[7] = 2;
+        preference[16] = 1;
+        let request = |preference: &[u32; 17]| Request {
+            data: preference
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(1510)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        let expected: Vec<u8> = [80 * 64 * 720_u64, 0x1000]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(reply.data, expected);
+        // A height of 721 rounds up to 736, 46 blocks of 16 rows.
+        preference[2] = 1279 | 720 << 16;
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        assert_eq!(reply.data[..8], (80 * 64 * 736_u64).to_le_bytes());
+        // RGB10A2 with blocks of 128 GOBs (log2 7): aligned to 0x2000.
+        preference[4] = 7;
+        preference[6] = 4;
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        assert_eq!(reply.data[..8], (80 * 64 * 768_u64).to_le_bytes());
+        assert_eq!(reply.data[8..], 0x2000_u64.to_le_bytes());
+        // RGBA16F needs 8 bytes a pixel: the pitch is too small.
+        preference[6] = 5;
+        assert!(Session::invoke(&mut supervisor, &mut context, &request(&preference)).is_err());
+        preference[5] = 160;
+        Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        // A format outside the three.
+        preference[6] = 2;
+        assert!(Session::invoke(&mut supervisor, &mut context, &request(&preference)).is_err());
+        // Command 435: the size of the count of images, with 0 as 1.
+        preference[6] = 1;
+        preference[4] = 4;
+        preference[5] = 80;
+        preference[2] = 1279 | 719 << 16;
+        for (count, images) in [(0, 1), (1, 1), (3, 3)] {
+            preference[16] = count;
+            let size = Request {
+                message_type: 16 + 435,
+                command: 435,
+                ..request(&preference)
+            };
+            let reply = Session::invoke(&mut supervisor, &mut context, &size).unwrap();
+            assert_eq!(reply.data, (images * 80 * 64 * 720_u64).to_le_bytes());
+        }
+        // Images whose total size does not fit in 64 bits: the largest image
+        // times 0xffff_ffff images.
+        preference[2] = u32::MAX;
+        preference[4] = 8;
+        preference[5] = 4096;
+        preference[6] = 5;
+        preference[16] = u32::MAX;
+        let size = Request {
+            message_type: 16 + 435,
+            command: 435,
+            ..request(&preference)
+        };
+        assert!(Session::invoke(&mut supervisor, &mut context, &size).is_err());
+    }
+
+    /// Native memory gets the IDs 1, 2 and so on.
+    #[test]
+    fn native_memory_gets_ids() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        for (id, size) in [(1_u32, 0xf0_0000_u64), (2, 0x1000)] {
+            let mut data = vec![1, 0, 0, 0];
+            data.extend(size.to_le_bytes());
+            let request = Request { data, ..tipc(111) };
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&1].size,
+            0xf0_0000
+        );
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(111)).is_err());
+        // Command 423 binds memory 2 to an address.
+        let bind = |id: u32| {
+            let mut data = id.to_le_bytes().to_vec();
+            data.extend(0x20_0400_0000_u64.to_le_bytes());
+            data.extend(0x2000_u64.to_le_bytes());
+            data.extend([0; 12]);
+            Request { data, ..tipc(423) }
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &bind(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&2],
+            NativeMemory {
+                size: 0x1000,
+                address: Some(0x20_0400_0000)
+            }
+        );
+        let error = Session::invoke(&mut supervisor, &mut context, &bind(3)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
+        );
+        // Command 429: pools of 3 and 1 images get the IDs 1 and 4.
+        let image = |count: u32, memory: u32| {
+            let mut words = [0_u32; 18];
+            words[1] = 2;
+            words[2] = 1279 | 719 << 16;
+            words[4] = 4;
+            words[5] = 80;
+            words[6] = 1;
+            words[7] = 2;
+            words[16] = count;
+            words[17] = memory;
+            Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(429)
+            }
+        };
+        for (count, id) in [(3, 1_u32), (0, 4), (1, 5)] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &image(count, 1)).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        assert!(Session::invoke(&mut supervisor, &mut context, &image(1, 9)).is_err());
+        let error = Session::invoke(&mut supervisor, &mut context, &image(u32::MAX, 1));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "unsupported: GraphicsSupervisor 429 with 4294967295 images, more than the IDs \
+             after 6"
+        );
+        // Command 315 takes the images of command 429.
+        let pool = |id: u32| Request {
+            data: [id, 3].iter().flat_map(|word| word.to_le_bytes()).collect(),
+            ..tipc(315)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &pool(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(Session::invoke(&mut supervisor, &mut context, &pool(6)).is_err());
+        assert!(Session::invoke(&mut supervisor, &mut context, &pool(0)).is_err());
+    }
+
+    #[test]
+    fn the_session_flag_is_clear() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(126)).unwrap();
+        assert_eq!(reply.data, [0; 4]);
+        assert_eq!(context.warnings.len(), 1);
+    }
+
+    #[test]
+    fn the_client_handle_registers_once() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(11)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let error = Session::invoke(&mut supervisor, &mut context, &tipc(11)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 11 (RegisterClientHandle) a second time"
+        );
+    }
+}

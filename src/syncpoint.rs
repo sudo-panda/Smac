@@ -1,0 +1,122 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The sync points of the GPU host: counters that the GPU increments when
+//! it completes work, and that programs wait for. Smac has the 192 sync
+//! points of Eden, with the IDs that Eden reserves (nvdrv/core/
+//! syncpoint_manager.h and .cpp): 26 and 27 for the vertical blanks of the
+//! displays, 0xC for VIC, 0x36 for NVDEC and 0x37 for NVJPG.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The number of sync points: Eden's SyncpointCount.
+pub const SYNCPOINT_COUNT: usize = 192;
+
+/// The sync points that Eden reserves when it starts.
+const RESERVED: [usize; 5] = [26, 27, 0xc, 0x36, 0x37];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SyncPoint {
+    reserved: bool,
+    /// The value that the sync point reaches when the work that the
+    /// programs gave completes.
+    max: u32,
+}
+
+/// The sync points, which all the GPU devices share.
+#[derive(Clone)]
+pub struct SyncPoints(Arc<Mutex<Vec<SyncPoint>>>);
+
+impl Default for SyncPoints {
+    fn default() -> SyncPoints {
+        let mut points = vec![SyncPoint::default(); SYNCPOINT_COUNT];
+        for id in RESERVED {
+            points[id].reserved = true;
+        }
+        SyncPoints(Arc::new(Mutex::new(points)))
+    }
+}
+
+impl SyncPoints {
+    /// Reserves the first free sync point from 1, as Eden does
+    /// (FindFreeSyncpoint), or `None` if all are reserved.
+    pub fn allocate(&self) -> Option<u32> {
+        let mut points = self.lock();
+        let id = (1..SYNCPOINT_COUNT).find(|&id| !points[id].reserved)?;
+        points[id].reserved = true;
+        Some(id as u32)
+    }
+
+    /// Adds `amount` to the maximum of the sync point `id`, for new work of
+    /// the GPU, and gives the new maximum (Eden IncrementSyncpointMaxExt).
+    /// The GPU of Smac completes the work at once, so the value of the sync
+    /// point is always its maximum.
+    pub fn submit(&self, id: u32, amount: u32) -> u32 {
+        let mut points = self.lock();
+        let point = &mut points[id as usize];
+        point.max = point.max.wrapping_add(amount);
+        point.max
+    }
+
+    /// Frees the sync point `id`, as Eden does when a channel closes
+    /// (FreeSyncpoint).
+    pub fn free(&self, id: u32) {
+        self.lock()[id as usize] = SyncPoint::default();
+    }
+
+    /// True if `allocate` gave the sync point `id`, and it is not free.
+    pub fn is_allocated(&self, id: u32) -> bool {
+        let index = id as usize;
+        !RESERVED.contains(&index) && self.lock().get(index).is_some_and(|point| point.reserved)
+    }
+
+    /// The value of the sync point `id`, which is its maximum.
+    pub fn value(&self, id: u32) -> u32 {
+        self.lock()[id as usize].max
+    }
+
+    /// The fence of the sync point `id`: its ID and its maximum value (Eden
+    /// GetSyncpointFence).
+    pub fn fence(&self, id: u32) -> (u32, u32) {
+        (id, self.lock()[id as usize].max)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<SyncPoint>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Allocation skips 0 and the reserved sync points.
+    #[test]
+    fn allocation_skips_the_reserved_sync_points() {
+        let points = SyncPoints::default();
+        let ids: Vec<u32> = std::iter::from_fn(|| points.allocate()).collect();
+        assert_eq!(ids.len(), SYNCPOINT_COUNT - 1 - RESERVED.len());
+        assert_eq!(ids[..3], [1, 2, 3]);
+        assert!(!ids.contains(&0xc) && !ids.contains(&26) && !ids.contains(&0x37));
+        assert_eq!(points.fence(5), (5, 0));
+        assert_eq!(points.submit(5, 2), 2);
+        assert_eq!(points.submit(5, 3), 5);
+        assert_eq!(points.fence(5), (5, 5));
+        assert_eq!(points.value(5), 5);
+    }
+
+    #[test]
+    fn a_free_sync_point_is_allocated_again() {
+        let points = SyncPoints::default();
+        assert_eq!(points.allocate(), Some(1));
+        assert_eq!(points.allocate(), Some(2));
+        points.submit(1, 4);
+        assert!(points.is_allocated(1));
+        assert!(!points.is_allocated(26) && !points.is_allocated(3));
+        points.free(1);
+        assert!(!points.is_allocated(1));
+        assert_eq!(points.allocate(), Some(1));
+        assert_eq!(points.fence(1), (1, 0));
+    }
+}

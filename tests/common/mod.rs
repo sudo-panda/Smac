@@ -401,7 +401,13 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// Command 3 (Event) gives a copy handle to the event of the session, and
 /// command 4 (Signal) signals it. Command 5 (Say) takes a u32 and adds
 /// "smac:t says <u32>" to the debug output, and command 6 (Warn) writes
-/// the warning "smac:t warns <u32>". It has no other command.
+/// the warning "smac:t warns <u32>". Command 7 (WriteTransferMemory) takes
+/// a u32 and a copy handle to transfer memory, and writes the u32 at the
+/// start of the memory. Command 8 (WritableEvent) gives a copy handle to the
+/// writable side of the event of the session. Command 9 (WriteMapped) takes
+/// a u64 address and writes 4 bytes there through the mapping of the
+/// service. Command 10 (KeepTransferMemory) takes a copy handle to transfer
+/// memory and keeps the memory. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -420,6 +426,14 @@ impl AddOne {
         let event = self.event_of(context);
         Ok(Reply {
             copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    fn writable_event(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        Ok(Reply {
+            copy_handles: vec![context.writable_event_handle(event)?],
             ..Reply::default()
         })
     }
@@ -453,6 +467,41 @@ impl AddOne {
     fn warn(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         context.warn(format!("smac:t warns {input}"));
+        Ok(Reply::default())
+    }
+
+    fn write_transfer_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let input = request.bytes::<4>(0).unwrap_or_default();
+        let handle = *request.copy_handles.first().ok_or_else(|| {
+            Error::Unsupported("smac:t WriteTransferMemory with no copy handle".to_string())
+        })?;
+        context.write_transfer_memory(handle, 0, &input)?;
+        Ok(Reply::default())
+    }
+
+    fn write_mapped(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let address = request.bytes::<8>(0).map(u64::from_le_bytes).unwrap_or(0);
+        context.write_mapped(address, &[0x5a; 4])?;
+        Ok(Reply::default())
+    }
+
+    fn keep_transfer_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let handle = *request.copy_handles.first().ok_or_else(|| {
+            Error::Unsupported("smac:t KeepTransferMemory with no copy handle".to_string())
+        })?;
+        context.keep_transfer_memory(handle)?;
         Ok(Reply::default())
     }
 
@@ -497,6 +546,26 @@ impl Service for AddOne {
             id: 6,
             name: "Warn",
             handler: AddOne::warn,
+        },
+        Command {
+            id: 7,
+            name: "WriteTransferMemory",
+            handler: AddOne::write_transfer_memory,
+        },
+        Command {
+            id: 8,
+            name: "WritableEvent",
+            handler: AddOne::writable_event,
+        },
+        Command {
+            id: 9,
+            name: "WriteMapped",
+            handler: AddOne::write_mapped,
+        },
+        Command {
+            id: 10,
+            name: "KeepTransferMemory",
+            handler: AddOne::keep_transfer_memory,
         },
     ];
 }

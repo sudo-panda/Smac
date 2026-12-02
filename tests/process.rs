@@ -241,14 +241,68 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSetGpuMemoryAttribute (0x80) on the first page of the data segment:
+// X20 is the Result of the set, W21 the attribute from svcQueryMemory, X22
+// the Result of the clear, and X23 the Result for the mask of Uncached.
+guest_program!(
+    set_gpu_attribute,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x20",
+    "    mov  x3, #0x20",
+    "    svc  #0x80",
+    "    mov  x20, x0",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w21, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x20",
+    "    mov  x3, #0",
+    "    svc  #0x80",
+    "    mov  x22, x0",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0",
+    "    svc  #0x80",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
+// svcSetMemoryAttribute with Uncached on the first page of the data
+// segment: X20 is the Result of the set, W21 the attribute from
+// svcQueryMemory, X22 a value that the program wrote to the page and read
+// back, and X23 the Result of the clear.
 guest_program!(
     make_uncached,
-    "    movz x0, #0x800, lsl #16",
-    "    movk x0, #0x3000         // NRO_DATA_VA",
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
     "    mov  x1, #0x1000",
     "    mov  x2, #0x8",
     "    mov  x3, #0x8",
     "    svc  #0x03",
+    "    mov  x20, x0",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w21, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x9, #0x1234",
+    "    str  x9, [x19]",
+    "    ldr  x22, [x19]",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0",
+    "    svc  #0x03",
+    "    mov  x23, x0",
+    "    svc  #0x07",
 );
 
 // svcGetInfo (0x29): W1 is the info type, W2 the handle, X3 the
@@ -605,6 +659,272 @@ guest_program!(
     "    svc  #0x21",
     "    svc  #0x07",
     "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// Gets a session to smac:t, makes the first heap page a transfer memory
+// that the process can only read, and sends a CMIF
+// WriteTransferMemory(42) request with the handle to it. X22 is the Result
+// of svcCreateTransferMemory, X23 the Result of the request, and X24 the
+// first u32 of the page after the request.
+// Gets a session to smac:t, makes the first heap page a transfer memory
+// that the process can only read (X22, the Result), gives it to
+// KeepTransferMemory (X23, the Result of the request), closes its handle
+// (X24), and queries the page: X25 is its attribute and X26 its permission.
+guest_program!(
+    service_keeps_transfer_memory,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    movz x21, #0x20, lsl #32 // the heap",
+    "    mov  x1, x21",
+    "    mov  x2, #0x1000",
+    "    mov  x3, #1              // read only",
+    "    svc  #0x15               // svcCreateTransferMemory",
+    "    mov  x22, x0",
+    "    mov  w21, w1             // the transfer memory",
+    "    mov  w10, #4             // CMIF KeepTransferMemory: type 4",
+    "    str  w10, [x9]",
+    "    movz w10, #8             // 8 raw words, a special header",
+    "    movk w10, #0x8000, lsl #16",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #2             // one copy handle",
+    "    str  w10, [x9, #8]",
+    "    str  w21, [x9, #12]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    mov  w10, #10",
+    "    str  w10, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    mov  x23, x0",
+    "    mov  w0, w21",
+    "    svc  #0x16               // svcCloseHandle",
+    "    mov  x24, x0",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    movz x2, #0x20, lsl #32  // the heap",
+    "    svc  #0x06",
+    "    ldr  w25, [sp, #0x14]    // MemoryAttribute",
+    "    ldr  w26, [sp, #0x18]    // Permission",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    service_writes_transfer_memory,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    movz x21, #0x20, lsl #32 // the heap",
+    "    mov  x1, x21",
+    "    mov  x2, #0x1000",
+    "    mov  x3, #1              // read only",
+    "    svc  #0x15               // svcCreateTransferMemory",
+    "    mov  x22, x0",
+    "    mov  w10, #4             // CMIF WriteTransferMemory(42): type 4",
+    "    str  w10, [x9]",
+    "    movz w10, #9             // 9 raw words, a special header",
+    "    movk w10, #0x8000, lsl #16",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #2             // one copy handle",
+    "    str  w10, [x9, #8]",
+    "    str  w1, [x9, #12]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    mov  w10, #7",
+    "    str  w10, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    mov  w10, #42",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    mov  x23, x0",
+    "    ldr  w24, [x21]",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// Gets a session to smac:t, the writable side of its event (WritableEvent,
+// 8) in X21 and the readable side (Event, 3) in X22, signals the writable
+// side (X23, the Result), waits for the readable side with a timeout of 0
+// (X24, the Result), and signals the readable side (X25, the Result). Then
+// it clears the readable side (X26), waits again (X27), clears the
+// writable side (X28) and clears the session handle (X29).
+guest_program!(
+    signal_an_event,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w12, #8             // WritableEvent",
+    "    bl   7f",
+    "    ldr  w21, [x9, #12]      // the copy handle",
+    "    mov  w12, #3             // Event",
+    "    bl   7f",
+    "    ldr  w22, [x9, #12]",
+    "    mov  w0, w21",
+    "    svc  #0x11",
+    "    mov  x23, x0",
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    str  w22, [x19]",
+    "    mov  x1, x19",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x24, x0",
+    "    mov  w0, w22",
+    "    svc  #0x11",
+    "    mov  x25, x0",
+    "    mov  w0, w22",
+    "    svc  #0x12",
+    "    mov  x26, x0",
+    "    mov  x1, x19",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x18",
+    "    mov  x27, x0",
+    "    mov  w0, w21",
+    "    svc  #0x12",
+    "    mov  x28, x0",
+    "    mov  w0, w20",
+    "    svc  #0x12",
+    "    mov  x29, x0",
+    "    svc  #0x07",
+    // A CMIF request of command W12 with no input to the session X20.
+    "7:  mov  w10, #4",
+    "    str  w10, [x9]",
+    "    mov  w10, #8",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    str  w12, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    ret",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// Gets a session to smac:t and sends WriteMapped (9) with the address
+// after label 7.
+guest_program!(
+    write_through_a_service,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF WriteMapped: type 4, 10 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #10",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    str  wzr, [x9, #20]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #24]",
+    "    str  wzr, [x9, #28]",
+    "    adr  x11, 7f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "7:  .quad 0x4000000          // KERNEL_CODE",
     "8:  .ascii \"smac:t\"",
     "    .byte 0, 0",
     "9:  .asciz \"sm:\"",
@@ -2190,12 +2510,21 @@ mod needs_vm {
     }
 
     #[test]
-    fn set_memory_attribute_with_uncached_is_unsupported() {
+    fn set_gpu_memory_attribute_sets_gpu_accessible() {
+        let run = run_nro(&nro(super::set_gpu_attribute())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, GpuAccessible, ResultSuccess, then
+        // InvalidCombination.
+        assert_eq!(registers.x[20..24], [0, 0x20, 0, 0xe801]);
+    }
+
+    /// Uncached sets and clears, and the memory stays readable and
+    /// writable.
+    #[test]
+    fn set_memory_attribute_sets_and_clears_uncached() {
         let run = run_nro(&nro(super::make_uncached())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unsupported: svcSetMemoryAttribute with Uncached in the mask 0x8"
-        );
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..24], [0, 0x8, 0x1234, 0]);
     }
 
     #[test]
@@ -2321,6 +2650,54 @@ mod needs_vm {
         run.result.unwrap();
         assert_eq!(run.warnings, ["smac:t warns 7"]);
         assert!(run.debug_output.is_empty());
+    }
+
+    /// Transfer memory that a service keeps stays locked after the process
+    /// closes its handle.
+    #[test]
+    fn transfer_memory_that_a_service_keeps_stays_locked() {
+        let run = run_nro(&nro(super::service_keeps_transfer_memory())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess three times, the Locked attribute and read.
+        assert_eq!(registers.x[22..27], [0, 0, 0, 1, 1]);
+    }
+
+    /// A service cannot write the page of the kernel code through its own
+    /// mapping: the page is outside the address space of the process.
+    #[test]
+    fn a_service_cannot_write_the_kernel_page() {
+        let run = run_nro(&nro(super::write_through_a_service())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            Error::InvalidUserWrite {
+                va: smac::layout::KERNEL_CODE,
+                len: 4
+            }
+            .to_string()
+        );
+    }
+
+    /// svcSignalEvent signals the writable side of an event, and the
+    /// readable side gives InvalidHandle. svcClearEvent clears either
+    /// side, and another handle gives InvalidHandle.
+    #[test]
+    fn signal_event_and_clear_event_change_an_event() {
+        let run = run_nro(&nro(super::signal_an_event())).unwrap();
+        let registers = run.result.unwrap();
+        assert_ne!(registers.x[21], registers.x[22]);
+        // ResultSuccess, ResultSuccess, then InvalidHandle.
+        assert_eq!(registers.x[23..26], [0, 0, 0xe401]);
+        // ResultSuccess, TimedOut, ResultSuccess, then InvalidHandle.
+        assert_eq!(registers.x[26..30], [0, 0xea01, 0, 0xe401]);
+    }
+
+    /// A service writes transfer memory through its own mapping, also
+    /// where the process locked the memory read-only.
+    #[test]
+    fn a_service_writes_transfer_memory_that_the_process_locked() {
+        let run = run_nro(&nro(super::service_writes_transfer_memory())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[22..25], [0, 0, 42]);
     }
 
     /// The kernel registers the services that Switch 2 programs open when

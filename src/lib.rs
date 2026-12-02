@@ -66,6 +66,9 @@ pub mod am;
 pub mod aoc;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod gsv;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ectx;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -153,6 +156,13 @@ pub mod config;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nvdrv;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod null_gpu;
+
+pub mod gpu_vm;
+
+pub mod syncpoint;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
