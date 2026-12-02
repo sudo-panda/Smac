@@ -101,13 +101,25 @@ fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Er
     })
 }
 
+/// The output of StubReplyZeroed of Lichii and Eglantine, which they give
+/// for some commands without public documentation: 32 zero words
+/// (src/core/hle/service/service.cpp, StubZeroedWords).
+const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
+
 /// The reply of a stub for `call`, which has no public documentation:
 /// `data`, the value that Lichii and Eglantine give. Each call writes a
 /// warning (the exception for undocumented Switch 2 calls in the rules of
 /// Smac).
 fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    let value = if data.iter().all(|&byte| byte == 0) {
+        let unit = if data.len() == 1 { "byte" } else { "bytes" };
+        format!("{} zero {unit}", data.len())
+    } else {
+        format!("{data:02x?}")
+    };
     context.warn(format!(
-        "{call} has no public documentation; Smac gives {data:02x?}, as Lichii and Eglantine do"
+        "{call} has no public documentation of its arguments and output; Smac gives {value}, \
+         as Lichii and Eglantine do"
     ));
     Ok(Reply {
         data,
@@ -412,6 +424,22 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetRtcScreenSharingAudioEnabled (2400, [S2]): Switchbrew gives the
+    /// name and no arguments, so the meaning of the arguments and of the
+    /// output is unknown. Lichii and Eglantine give success and 32 zero
+    /// words (self_controller.cpp, StubReplyZeroed).
+    fn set_rtc_screen_sharing_audio_enabled(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "ISelfController SetRtcScreenSharingAudioEnabled (2400)",
+            vec![0; STUB_REPLY_ZEROED_SIZE],
+        )
+    }
+
     /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
     /// chooses if the application is suspended out of focus (Eden
     /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
@@ -472,6 +500,11 @@ impl Service for SelfController {
             id: 91,
             name: "GetAccumulatedSuspendedTickChangedEvent",
             handler: SelfController::get_accumulated_suspended_tick_changed_event,
+        },
+        Command {
+            id: 2400,
+            name: "SetRtcScreenSharingAudioEnabled",
+            handler: SelfController::set_rtc_screen_sharing_audio_enabled,
         },
     ];
 }
@@ -743,10 +776,26 @@ mod tests {
         assert_eq!(
             context.warnings,
             [
-                "IApplicationFunctions 320 has no public documentation; Smac gives [00, 00], as \
-                 Lichii and Eglantine do",
-                "IApplicationFunctions 321 has no public documentation; Smac gives [00], as \
-                 Lichii and Eglantine do",
+                "IApplicationFunctions 320 has no public documentation of its arguments and \
+                 output; Smac gives 2 zero bytes, as Lichii and Eglantine do",
+                "IApplicationFunctions 321 has no public documentation of its arguments and \
+                 output; Smac gives 1 zero byte, as Lichii and Eglantine do",
+            ]
+        );
+    }
+
+    #[test]
+    fn rtc_screen_sharing_audio_gives_the_zero_reply_of_lichii() {
+        let mut context = TestContext::default();
+        let mut controller = SelfController::new(Applet::default());
+        let reply = Session::invoke(&mut controller, &mut context, &request(2400)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [0; 128]);
+        assert_eq!(
+            context.warnings,
+            [
+                "ISelfController SetRtcScreenSharingAudioEnabled (2400) has no public documentation \
+                 of its arguments and output; Smac gives 128 zero bytes, as Lichii and Eglantine do"
             ]
         );
     }
