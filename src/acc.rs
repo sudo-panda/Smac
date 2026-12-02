@@ -15,6 +15,20 @@ use crate::service::{Command, Context, Service};
 pub struct AccountServiceForApplication;
 
 impl AccountServiceForApplication {
+    /// IsUserAccountSwitchLocked (150, [6.0.0+]): a u8 bool. Eden reads it
+    /// from the NACP of the application, and gives false without a NACP
+    /// (acc.cpp). Smac loads no NACP, so it gives false.
+    fn is_user_account_switch_locked(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: vec![0],
+            ..Reply::default()
+        })
+    }
+
     /// InitializeApplicationInfoV2 (160). Switchbrew lists it in the table
     /// of acc:e without its arguments; InitializeApplicationInfo (140)
     /// "takes a PID and an input u64 pid_placeholder, no output", and the
@@ -33,11 +47,18 @@ impl AccountServiceForApplication {
 
 impl Service for AccountServiceForApplication {
     const NAME: &'static str = "acc:u0";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 160,
-        name: "InitializeApplicationInfoV2",
-        handler: AccountServiceForApplication::initialize_application_info_v2,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 150,
+            name: "IsUserAccountSwitchLocked",
+            handler: AccountServiceForApplication::is_user_account_switch_locked,
+        },
+        Command {
+            id: 160,
+            name: "InitializeApplicationInfoV2",
+            handler: AccountServiceForApplication::initialize_application_info_v2,
+        },
+    ];
 }
 
 #[cfg(test)]
@@ -61,5 +82,17 @@ mod tests {
         let reply = Session::invoke(&mut acc, &mut context, &request(160)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert!(Session::invoke(&mut acc, &mut context, &request(140)).is_err());
+    }
+
+    #[test]
+    fn the_user_account_switch_is_not_locked() {
+        let mut context = TestContext::default();
+        let reply = Session::invoke(
+            &mut AccountServiceForApplication,
+            &mut context,
+            &request(150),
+        )
+        .unwrap();
+        assert_eq!(reply.data, [0]);
     }
 }
