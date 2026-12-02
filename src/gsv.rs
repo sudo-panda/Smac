@@ -726,6 +726,49 @@ impl Vi2Session {
         handshake(context, request, "Vi2Session")
     }
 
+    /// Command 32 (DuplicateNativeEvent in Lichii): takes a copy handle to
+    /// the event of a slot and the u32 slot, and gives a new copy handle to
+    /// the event of the slot (nx2_gsv.h). Lichii does not use the handle
+    /// of the request. Smac rejects a slot without an event.
+    fn duplicate_native_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 32 with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        let event = self.native_event(32, slot)?;
+        context.warn(
+            "Vi2Session 32 has no public documentation of its arguments and output; \
+             Smac gives the event of the slot again, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// The event of `slot`, for `command`: an error if the slot has none.
+    fn native_event(&self, command: u32, slot: u32) -> Result<EventId, Error> {
+        self.native_events
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session {command} with slot {slot}, which has no event (command 31)"
+                ))
+            })
+    }
+
     /// Command 261 (BindDisplayVsyncEvent in Lichii): takes a u64 display
     /// name and a u32 slot, and makes the event of the slot fire on each
     /// vertical sync (nx2_gsv.h, BindVsync). Lichii ignores a slot without
@@ -740,16 +783,7 @@ impl Vi2Session {
                     request.data.len()
                 ))
             })?;
-        let event = self
-            .native_events
-            .get(slot as usize)
-            .copied()
-            .flatten()
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "Vi2Session 261 with slot {slot}, which has no event (command 31)"
-                ))
-            })?;
+        let event = self.native_event(261, slot)?;
         self.vsync.add(event);
         undocumented(context, "Vi2Session 261", Vec::new())
     }
@@ -847,6 +881,11 @@ impl Service for Vi2Session {
             id: 31,
             name: "AcquireNativeEvent (Lichii's name)",
             handler: Vi2Session::acquire_native_event,
+        },
+        Command {
+            id: 32,
+            name: "DuplicateNativeEvent (Lichii's name)",
+            handler: Vi2Session::duplicate_native_event,
         },
         Command {
             id: 51,
@@ -1177,6 +1216,27 @@ mod tests {
         let reply = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(*vsync.lock(), [EventId(0)]);
+    }
+
+    /// Command 32 gives the event of the slot again.
+    #[test]
+    fn a_native_event_duplicates() {
+        let mut context = TestContext::default();
+        let mut vi2 = Vi2Session::default();
+        let with_slot = |command, slot: u32| Request {
+            data: slot.to_le_bytes().to_vec(),
+            copy_handles: vec![0x100],
+            ..tipc(command)
+        };
+        let error = Session::invoke(&mut vi2, &mut context, &with_slot(32, 1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 32 with slot 1, which has no event (command 31)"
+        );
+        Session::invoke(&mut vi2, &mut context, &with_slot(31, 0)).unwrap();
+        Session::invoke(&mut vi2, &mut context, &with_slot(31, 1)).unwrap();
+        let reply = Session::invoke(&mut vi2, &mut context, &with_slot(32, 1)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
     }
 
     #[test]
