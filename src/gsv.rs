@@ -633,6 +633,21 @@ impl Vi2Session {
         let call = format!("Vi2Session {}", request.command);
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
+
+    /// Command 11: Lichii gives a copy handle to a new event on each call,
+    /// which it does not signal (nx2_gsv.h, ReturnEvent).
+    fn command_11(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "Vi2Session 11 has no public documentation of its arguments and output; \
+             Smac gives a new event that stays clear, as Lichii does"
+                .to_string(),
+        );
+        let event = context.create_event();
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
 }
 
 impl Service for Vi2Session {
@@ -652,6 +667,11 @@ impl Service for Vi2Session {
             id: 3,
             name: "GetDisplayCount (Lichii's guess)",
             handler: Vi2Session::return_one,
+        },
+        Command {
+            id: 11,
+            name: "Unknown11",
+            handler: Vi2Session::command_11,
         },
     ];
     const TIPC: bool = true;
@@ -873,6 +893,17 @@ mod tests {
             error.to_string(),
             "unsupported: GraphicsSupervisor 305 with 0 bytes of input, not 8"
         );
+    }
+
+    /// Each call of vi2 command 11 gives a new event.
+    #[test]
+    fn vi2_command_11_gives_new_events() {
+        let mut context = TestContext::default();
+        for event in [0, 1] {
+            let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(11)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        assert_eq!(context.events, [false, false]);
     }
 
     #[test]
