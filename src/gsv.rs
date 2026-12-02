@@ -47,6 +47,8 @@ struct NativeState {
     memories: BTreeMap<u32, NativeMemory>,
     /// The last ID of a native memory.
     last_memory: u32,
+    /// The ID of the next native image pool.
+    next_image: u32,
 }
 
 /// A native memory: its size, and its address after a bind (command 423),
@@ -491,6 +493,40 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 423", Vec::new())
     }
 
+    /// Command 429 (CreateNativeImage in Lichii): takes the preference of an
+    /// image and a u32 count, as command 1510, and the u32 ID of a native
+    /// memory at offset 0x44, and gives the u32 ID of a pool of the count of
+    /// images, with a count of 0 as 1. The next IDs stay free: the ID plus i
+    /// names image i of the pool. The first ID is 1 (nx2_gsv.h). Smac gives
+    /// the same, with a warning; an unknown native memory gives an error.
+    fn create_native_image(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (preference, count) = image_preference(request, 429)?;
+        image_layout(&preference, 429)?;
+        let memory = request
+            .bytes::<4>(0x44)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "GraphicsSupervisor 429 with {} bytes of input, not 0x48",
+                    request.data.len()
+                ))
+            })?;
+        let mut native = self.graphics.native.lock();
+        if !native.memories.contains_key(&memory) {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 429 with the unknown native memory {memory}"
+            )));
+        }
+        let id = native.next_image.max(1);
+        native.next_image = id + count.max(1);
+        drop(native);
+        undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
+    }
+
     /// Command 435 (CalculateNativeImageSize in Lichii): takes the
     /// preference of an image and a u32 count, as command 1510, and gives
     /// the u64 size of the count of images, with a count of 0 as 1
@@ -667,6 +703,11 @@ impl Service for GraphicsSupervisor {
             id: 423,
             name: "BindNativeGpuMemory (Lichii's name)",
             handler: GraphicsSupervisor::bind_native_gpu_memory,
+        },
+        Command {
+            id: 429,
+            name: "CreateNativeImage (Lichii's name)",
+            handler: GraphicsSupervisor::create_native_image,
         },
         Command {
             id: 435,
@@ -2247,6 +2288,27 @@ mod tests {
             error.to_string(),
             "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
         );
+        // Command 429: pools of 3 and 1 images get the IDs 1 and 4.
+        let image = |count: u32, memory: u32| {
+            let mut words = [0_u32; 18];
+            words[1] = 2;
+            words[2] = 1279 | 719 << 16;
+            words[4] = 4;
+            words[5] = 80;
+            words[6] = 1;
+            words[7] = 2;
+            words[16] = count;
+            words[17] = memory;
+            Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(429)
+            }
+        };
+        for (count, id) in [(3, 1_u32), (0, 4), (1, 5)] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &image(count, 1)).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        assert!(Session::invoke(&mut supervisor, &mut context, &image(1, 9)).is_err());
     }
 
     #[test]
