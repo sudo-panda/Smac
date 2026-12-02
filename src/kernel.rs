@@ -207,6 +207,10 @@ fn check_lock_address(address: u64) -> Option<u32> {
 /// X1 the size. W0 returns a Result code.
 pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
 
+/// svcUnmapPhysicalMemory (`svc 0x2d` in libnx svc.s): X0 is the address and
+/// X1 the size. W0 returns a Result code.
+pub const SVC_UNMAP_PHYSICAL_MEMORY: u16 = 0x2d;
+
 /// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
 /// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
 /// info.
@@ -471,6 +475,11 @@ pub trait UserMemory {
     /// gives the Result code. The kernel checked the arguments.
     fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error>;
 
+    /// The memory part of svcUnmapPhysicalMemory: unmaps the memory of
+    /// svcMapPhysicalMemory in the `size` bytes at `va`, and gives the
+    /// Result code. The kernel checked the arguments.
+    fn unmap_physical_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
+
     /// The size of the memory that svcMapPhysicalMemory mapped.
     fn physical_memory_size(&self) -> u64;
 
@@ -584,6 +593,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
         (**self).map_physical_memory(va, size, available)
     }
 
+    fn unmap_physical_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        (**self).unmap_physical_memory(va, size)
+    }
+
     fn physical_memory_size(&self) -> u64 {
         (**self).physical_memory_size()
     }
@@ -666,6 +679,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
         SVC_GET_INFO => "GetInfo",
         SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
+        SVC_UNMAP_PHYSICAL_MEMORY => "UnmapPhysicalMemory",
         SVC_BREAK => "Break",
         SVC_ARBITRATE_LOCK => "ArbitrateLock",
         SVC_ARBITRATE_UNLOCK => "ArbitrateUnlock",
@@ -1542,6 +1556,30 @@ impl<M: UserMemory> Kernel<M> {
         reply(vcpu, result)
     }
 
+    /// svcUnmapPhysicalMemory, with the checks of svcMapPhysicalMemory in
+    /// their order (Eden svc_physical_memory.cpp, UnmapPhysicalMemory),
+    /// then those of the memory map.
+    fn unmap_physical_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let result = if !address.is_multiple_of(mmu::GRANULE) {
+            RESULT_INVALID_ADDRESS
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            RESULT_INVALID_SIZE
+        } else if address.checked_add(size).is_none() {
+            RESULT_INVALID_MEMORY_REGION
+        } else if self.settings.system_resource_size == 0 {
+            RESULT_INVALID_STATE
+        } else {
+            self.memory.unmap_physical_memory(address, size)?
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
+    }
+
     fn set_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let size = vcpu.reg(Reg::x(1))?;
@@ -2358,6 +2396,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
+            SVC_UNMAP_PHYSICAL_MEMORY => self.unmap_physical_memory(vcpu)?,
             SVC_BREAK => self.break_(vcpu)?,
             SVC_ARBITRATE_LOCK => return self.arbitrate_lock(vcpu, core),
             SVC_ARBITRATE_UNLOCK => self.arbitrate_unlock(vcpu, core)?,
@@ -2844,6 +2883,10 @@ mod tests {
         }
 
         fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unmap_physical_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
 

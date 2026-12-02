@@ -321,6 +321,46 @@ impl MemoryMap {
         Ok(free)
     }
 
+    /// The memory part of svcUnmapPhysicalMemory: frees the Normal memory of
+    /// the `size` bytes at `address`, and gives its parts, or the Result
+    /// code of the error. The caller checked that the range does not wrap.
+    /// The checks are those of Eden (svc_physical_memory.cpp and
+    /// k_page_table_base.cpp, UnmapPhysicalMemory): InvalidMemoryRegion
+    /// outside the address space or the alias region, then
+    /// InvalidCurrentMemory for a part that is neither Normal with no
+    /// attribute nor Free. A range with no Normal memory changes nothing.
+    pub fn unmap_physical_memory(&mut self, address: u64, size: u64) -> Result<Vec<Region>, u32> {
+        let end = address + size;
+        let alias = self.regions.alias;
+        if !self.contains(address, end) || address < alias.start || end > alias.end() {
+            return Err(RESULT_INVALID_MEMORY_REGION);
+        }
+        let first = self
+            .blocks
+            .range(..=address)
+            .next_back()
+            .map_or(address, |(start, _)| *start);
+        let mut normal = Vec::new();
+        for (&start, block) in self.blocks.range(first..end) {
+            let (part_start, part_end) = (start.max(address), (start + block.size).min(end));
+            if part_start >= part_end {
+                continue;
+            }
+            if block.state != MemoryState::NORMAL || block.attribute != 0 {
+                return Err(RESULT_INVALID_CURRENT_MEMORY);
+            }
+            normal.push(Region {
+                start: part_start,
+                size: part_end - part_start,
+            });
+        }
+        for region in &normal {
+            self.unmap(region.start, region.end());
+            self.physical_size -= region.size;
+        }
+        Ok(normal)
+    }
+
     /// The size of the heap.
     pub fn heap_size(&self) -> u64 {
         self.heap_size
@@ -1802,6 +1842,37 @@ mod tests {
         assert_eq!(map.query(alias + 0x3000).size, 0x1000);
         // A range that is all mapped needs no new memory.
         assert_eq!(map.map_physical_memory(alias, 0x4000, 0), Ok(vec![]));
+    }
+
+    /// Unmapping frees the Normal parts and skips the free ones; other
+    /// memory and ranges outside the alias region give errors.
+    #[test]
+    fn unmap_physical_memory_frees_the_normal_pages() {
+        let mut map = MemoryMap::new(SPACE, REGIONS);
+        let alias = REGIONS.alias.start;
+        map.map_physical_memory(alias, 0x2000, u64::MAX).unwrap();
+        map.map_physical_memory(alias + 0x3000, 0x1000, u64::MAX)
+            .unwrap();
+        let region = |offset, size| Region {
+            start: alias + offset,
+            size,
+        };
+        let freed = map.unmap_physical_memory(alias + 0x1000, 0x3000).unwrap();
+        assert_eq!(freed, [region(0x1000, 0x1000), region(0x3000, 0x1000)]);
+        assert_eq!(map.physical_size(), 0x1000);
+        assert_eq!(map.query(alias + 0x1000).state, MemoryState::FREE);
+        assert_eq!(map.query(alias).size, 0x1000);
+        assert_eq!(
+            map.unmap_physical_memory(alias + 0x1000, 0x3000),
+            Ok(vec![])
+        );
+        map.map(alias + 0x2000, 0x1000, MemoryState::STACK, Permission::READ);
+        assert_eq!(map.unmap_physical_memory(alias, 0x3000), Err(0xd401));
+        assert_eq!(map.physical_size(), 0x1000);
+        assert_eq!(
+            map.unmap_physical_memory(REGIONS.heap.start, 0x1000),
+            Err(0xdc01)
+        );
     }
 
     /// InvalidMemoryRegion for a range outside the alias region, and
