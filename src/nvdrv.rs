@@ -35,6 +35,7 @@ use crate::syncpoint::SyncPoints;
 /// NvResult values of Ryujinx (Types/NvResult.cs).
 pub const NV_SUCCESS: u32 = 0;
 pub const NV_NOT_SUPPORTED: u32 = 2;
+pub const NV_INVALID_PARAMETER: u32 = 4;
 pub const NV_INSUFFICIENT_MEMORY: u32 = 6;
 pub const NV_INVALID_VALUE: u32 = 11;
 pub const NV_ALREADY_ALLOCATED: u32 = 13;
@@ -115,6 +116,8 @@ pub struct NvDrv {
     channel_syncpoints: BTreeMap<u32, u32>,
     /// The channel files after ALLOC_GPFIFO_EX2.
     allocated_gpfifos: BTreeSet<u32>,
+    /// The classes of the objects of each channel file (ALLOC_OBJ_CTX).
+    channel_objects: BTreeMap<u32, BTreeSet<u32>>,
     devices: BTreeMap<u32, Device>,
     next_fd: u32,
     /// The events of QueryEvent, by file and event ID.
@@ -146,6 +149,7 @@ pub fn session(graphics: &Graphics) -> NvDrv {
         syncpoints: graphics.syncpoints.clone(),
         channel_syncpoints: BTreeMap::new(),
         allocated_gpfifos: BTreeSet::new(),
+        channel_objects: BTreeMap::new(),
         devices: BTreeMap::new(),
         next_fd: 0,
         events: BTreeMap::new(),
@@ -181,29 +185,29 @@ fn switch_2_characteristics() -> [u8; SWITCH_2_CHARACTERISTICS_SIZE] {
         block[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
     let u32s = [
-        (0x00, 0x170),   // arch: Ampere
-        (0x04, 0xe),     // impl: chip 0x17E
-        (0x08, 0xa1),    // rev
-        (0x0c, 1),       // num_gpc
-        (0x20, 6),       // num_tpc_per_gpc
-        (0x24, 0x20),    // bus_type
-        (0x28, 0x20000), // big_page_size
-        (0x2c, 0x20000), // compression_page_size
-        (0x30, 0x1b),    // pde_coverage_bit_count
-        (0x34, 0x30000), // available_big_page_sizes
-        (0x38, 1),       // gpc_mask
-        (0x3c, 0x808),   // sm_arch_sm_version
-        (0x40, 0x808),   // sm_arch_spa_version
-        (0x44, 0x80),    // sm_arch_warp_count
-        (0x48, 0x28),    // gpu_va_bit_count
-        (0x58, 0x902d),  // twod_class
-        (0x5c, 0xc797),  // threed_class: AMPERE_B
-        (0x60, 0xc7c0),  // compute_class: AMPERE_COMPUTE_B
-        (0x64, 0xc56f),  // gpfifo_class: AMPERE_CHANNEL_GPFIFO_A
-        (0x68, 0xa140),  // inline_to_memory_class
-        (0x6c, 0xc7b5),  // dma_copy_class: AMPERE_DMA_COPY_B
-        (0x84, 1),       // max_gpc_count
-        (0x88, 0x21d70), // rop_l2_en_mask_0
+        (0x00, 0x170),             // arch: Ampere
+        (0x04, 0xe),               // impl: chip 0x17E
+        (0x08, 0xa1),              // rev
+        (0x0c, 1),                 // num_gpc
+        (0x20, 6),                 // num_tpc_per_gpc
+        (0x24, 0x20),              // bus_type
+        (0x28, 0x20000),           // big_page_size
+        (0x2c, 0x20000),           // compression_page_size
+        (0x30, 0x1b),              // pde_coverage_bit_count
+        (0x34, 0x30000),           // available_big_page_sizes
+        (0x38, 1),                 // gpc_mask
+        (0x3c, 0x808),             // sm_arch_sm_version
+        (0x40, 0x808),             // sm_arch_spa_version
+        (0x44, 0x80),              // sm_arch_warp_count
+        (0x48, 0x28),              // gpu_va_bit_count
+        (0x58, OBJECT_CLASSES[0]), // twod_class
+        (0x5c, OBJECT_CLASSES[1]), // threed_class
+        (0x60, OBJECT_CLASSES[2]), // compute_class
+        (0x64, OBJECT_CLASSES[5]), // gpfifo_class
+        (0x68, OBJECT_CLASSES[3]), // inline_to_memory_class
+        (0x6c, OBJECT_CLASSES[4]), // dma_copy_class
+        (0x84, 1),                 // max_gpc_count
+        (0x88, 0x21d70),           // rop_l2_en_mask_0
         // The maximum subcontexts of a TSG, after the layout of the Switch 1.
         (0xb4, MAX_SUBCONTEXTS),
     ];
@@ -365,6 +369,15 @@ const MAX_SUBCONTEXTS: u32 = 64;
 /// NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 of the channel devices (Switchbrew
 /// NV_services): 32 bytes, read and write.
 const ALLOC_GPFIFO_EX2: u32 = 0xc020_481a;
+
+/// NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX of the channel devices (Switchbrew
+/// NV_services): 16 bytes, read and write.
+const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
+
+/// The engine object classes of the GPU characteristics: 2D, 3D
+/// (AMPERE_B), compute (AMPERE_COMPUTE_B), inline to memory, DMA copy
+/// (AMPERE_DMA_COPY_B) and GPFIFO (AMPERE_CHANNEL_GPFIFO_A).
+const OBJECT_CLASSES: [u32; 6] = [0x902d, 0xc797, 0xc7c0, 0xa140, 0xc7b5, 0xc56f];
 
 /// [S2] NVGPU_IOCTL_CHANNEL_OPEN of the channel devices (Switchbrew
 /// NV_services): an s32 runlist, write.
@@ -576,6 +589,9 @@ impl NvDrv {
             (Device::NvhostGpu, None) if number == ALLOC_GPFIFO_EX2 => {
                 self.allocate_gpfifo(fd, &mut argument)
             }
+            (Device::NvhostGpu, None) if number == ALLOC_OBJ_CTX => {
+                self.allocate_object(fd, &mut argument)?
+            }
             (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                 self.bind_channel_to_group(fd, &argument)?
             }
@@ -686,6 +702,31 @@ impl NvDrv {
         argument[12..16].copy_from_slice(&id.to_le_bytes());
         argument[16..20].copy_from_slice(&value.to_le_bytes());
         NV_SUCCESS
+    }
+
+    /// ALLOC_OBJ_CTX of the channel `fd`: the u32 class of an engine
+    /// object, u32 flags and a u64 object ID (Switchbrew NV_services). As
+    /// Eden (nvhost_gpu.cpp, AllocateObjectContext), a channel has one
+    /// object of each class: a second gives the NvResult AlreadyAllocated,
+    /// an unknown class InvalidParameter, and flags become 0. The classes
+    /// are those of the GPU characteristics. Lichii also takes class 0,
+    /// whose meaning it does not know, and gives it an engine; Smac gives
+    /// an error for it.
+    fn allocate_object(&mut self, fd: u32, argument: &mut [u8]) -> Result<u32, Error> {
+        let class = u32::from_le_bytes(argument[0..4].try_into().unwrap());
+        if class == 0 {
+            return Err(Error::Unsupported(
+                "nvdrv /dev/nvhost-gpu ALLOC_OBJ_CTX of class 0".to_string(),
+            ));
+        }
+        if !OBJECT_CLASSES.contains(&class) {
+            return Ok(NV_INVALID_PARAMETER);
+        }
+        if !self.channel_objects.entry(fd).or_default().insert(class) {
+            return Ok(NV_ALREADY_ALLOCATED);
+        }
+        argument[4..8].fill(0);
+        Ok(NV_SUCCESS)
     }
 
     /// CHANNEL_OPEN of the channel `fd`: the s32 runlist of the channel.
@@ -1284,6 +1325,34 @@ mod tests {
             nvdrv.allocate_gpfifo(1, &mut argument),
             NV_ALREADY_ALLOCATED
         );
+    }
+
+    /// A channel has one object of each class of the GPU.
+    #[test]
+    fn a_channel_has_one_object_of_each_class() {
+        let mut nvdrv = nvdrv();
+        let object = |class: u32| {
+            let mut argument = [0; 16];
+            argument[0..4].copy_from_slice(&class.to_le_bytes());
+            argument[4..8].copy_from_slice(&1_u32.to_le_bytes());
+            argument
+        };
+        let mut argument = object(0xc797);
+        assert_eq!(nvdrv.allocate_object(1, &mut argument).unwrap(), NV_SUCCESS);
+        assert_eq!(argument[4..8], [0; 4]);
+        assert_eq!(
+            nvdrv.allocate_object(1, &mut object(0xc797)).unwrap(),
+            NV_ALREADY_ALLOCATED
+        );
+        assert_eq!(
+            nvdrv.allocate_object(2, &mut object(0xc797)).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(
+            nvdrv.allocate_object(1, &mut object(0xb197)).unwrap(),
+            NV_INVALID_PARAMETER
+        );
+        assert!(nvdrv.allocate_object(1, &mut object(0)).is_err());
     }
 
     /// A group binds a channel once, with a subcontext below 64.
