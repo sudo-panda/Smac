@@ -38,6 +38,20 @@ impl FspSrv {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// GetGlobalAccessLogMode (1005): the u32 AccessLogMode of the file
+    /// system access log. Smac writes no access log: None (0), the value of
+    /// Eden before a program sets another (fsp_srv.h, access_log_mode).
+    fn get_global_access_log_mode(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// OpenDataStorageByCurrentProcess: gives an IStorage of the RomFS of
     /// the process. Eden gives ResultUnknown with a TODO for a process
     /// without a RomFS, so Smac stops with an error instead.
@@ -68,6 +82,11 @@ impl Service for FspSrv {
             id: 200,
             name: "OpenDataStorageByCurrentProcess",
             handler: FspSrv::open_data_storage_by_current_process,
+        },
+        Command {
+            id: 1005,
+            name: "GetGlobalAccessLogMode",
+            handler: FspSrv::get_global_access_log_mode,
         },
     ];
 }
@@ -245,6 +264,19 @@ mod tests {
             }],
             ..Request::default()
         }
+    }
+
+    #[test]
+    fn the_global_access_log_mode_is_none() {
+        let mut fsp = FspSrv { romfs: None };
+        let request = Request {
+            message_type: 4,
+            command: 1005,
+            ..Request::default()
+        };
+        let reply = Session::invoke(&mut fsp, &mut Recorder::default(), &request).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 0_u32.to_le_bytes());
     }
 
     #[test]
