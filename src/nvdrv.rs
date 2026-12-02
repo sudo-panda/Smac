@@ -264,6 +264,36 @@ fn vsms_mapping(context: &mut dyn Context, inline: &mut [u8]) -> Result<u32, Err
     Ok(NV_SUCCESS)
 }
 
+/// GET_ENGINE_INFO of /dev/nvhost-ctrl-gpu, as Lichii calls it
+/// (nvhost_ctrl_gpu.cpp, Nx2GetEngineInfo): 0x10 bytes, read and write.
+const GET_ENGINE_INFO_3: u32 = 0xc010_471f;
+
+/// The engines that Lichii gives, each as u32 engine ID, u32 instance,
+/// s32 runlist and u32 0: the graphics engine (ID 0) on runlist 0, and an
+/// async copy engine (ID 2) on runlist 1.
+const ENGINES: [[u32; 4]; 2] = [[0, 0, 0, 0], [2, 0, 1, 0]];
+
+/// GetEngineInfo through Ioctl3. The argument is the u32 size of the
+/// buffer of the client, a u32, and the u64 address of the buffer. As
+/// Lichii, Smac writes the size that the engines need into the argument,
+/// and the engines into the second output if the size of the client and
+/// the second output hold them. The engines of the Switch 2 GPU have no
+/// public documentation, so it gives a warning.
+fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut [u8]) -> u32 {
+    gpu_warning(context, "GetEngineInfo", "Lichii");
+    let engines: Vec<u8> = ENGINES
+        .iter()
+        .flatten()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let size = u32::from_le_bytes(argument[0..4].try_into().unwrap());
+    if size as usize >= engines.len() && inline.len() >= engines.len() {
+        inline[..engines.len()].copy_from_slice(&engines);
+    }
+    argument[0..4].copy_from_slice(&(engines.len() as u32).to_le_bytes());
+    NV_SUCCESS
+}
+
 /// NVGPU_GPU_IOCTL_ZCULL_GET_CTX_SIZE of /dev/nvhost-ctrl-gpu (Switchbrew
 /// NV_services): gives a u32 size.
 const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
@@ -285,12 +315,12 @@ const ZCULL_GET_INFO: u32 = 0x8028_4702;
 const ZCULL_INFO: [u32; 10] = [0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xc0, 0x20, 0x40, 0x10];
 
 /// Writes the warning for `ioctl` of /dev/nvhost-ctrl-gpu, whose values
-/// for the Switch 2 GPU have no public documentation and come from Eden
-/// and Lichii.
-fn gpu_warning(context: &mut dyn Context, ioctl: &str) {
+/// for the Switch 2 GPU have no public documentation and come from
+/// `source`.
+fn gpu_warning(context: &mut dyn Context, ioctl: &str, source: &str) {
     context.warn(format!(
         "nvdrv /dev/nvhost-ctrl-gpu {ioctl}: the Switch 2 GPU has no public documentation; \
-         Smac gives the values of Eden and Lichii"
+         Smac gives the values of {source}"
     ));
 }
 
@@ -437,13 +467,16 @@ impl NvDrv {
             (Device::NvhostCtrlGpu, Some((_, bytes))) if number == VSMS_MAPPING_3 => {
                 vsms_mapping(context, bytes)?
             }
+            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_ENGINE_INFO_3 => {
+                get_engine_info(context, &mut argument, bytes)
+            }
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
-                gpu_warning(context, "ZcullGetCtxSize");
+                gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                 argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
                 NV_SUCCESS
             }
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
-                gpu_warning(context, "ZcullGetInfo");
+                gpu_warning(context, "ZcullGetInfo", "Eden and Lichii");
                 let info = ZCULL_INFO.iter().flat_map(|value| value.to_le_bytes());
                 argument.copy_from_slice(&info.collect::<Vec<u8>>());
                 NV_SUCCESS
@@ -838,6 +871,25 @@ mod tests {
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         assert_eq!(context.warnings.len(), 1);
         context.regions.pop().unwrap().1
+    }
+
+    /// GetEngineInfo gives the size that the engines need, then the
+    /// engines.
+    #[test]
+    fn get_engine_info_gives_two_engines() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut argument = [0; 0x10];
+        let mut inline = [0xee; 0x20];
+        assert_eq!(
+            get_engine_info(&mut context, &mut argument, &mut inline),
+            NV_SUCCESS
+        );
+        assert_eq!(argument[0..4], 0x20_u32.to_le_bytes());
+        assert_eq!(inline, [0xee; 0x20]);
+        get_engine_info(&mut context, &mut argument, &mut inline);
+        assert_eq!(inline[0..0x10], [0; 0x10]);
+        assert_eq!(inline[0x10..0x14], 2_u32.to_le_bytes());
+        assert_eq!(inline[0x18..0x1c], 1_u32.to_le_bytes());
     }
 
     #[test]
