@@ -22,6 +22,7 @@ use crate::npdm::Npdm;
 use crate::nro::Nro;
 use crate::nso::Nso;
 use crate::scheduler::CORE_COUNT;
+use crate::symbols::{self, Module, Modules};
 use crate::version::HORIZON_VERSION;
 
 /// Memory that the loader maps: `size` bytes at `va`. The first bytes are
@@ -112,6 +113,12 @@ pub const THREAD_LOCAL_AREA: Region = Region {
     start: KERNEL_MAP_REGION.start,
     size: 256 * TLS_SIZE,
 };
+
+/// The offset in a thread-local region where the kernel writes the handle
+/// of the thread (current_thread_handle of ThreadLocalRegion in Eden
+/// src/core/hle/kernel/k_thread.cpp, which writes it in KProcess::Run and
+/// svcCreateThread).
+pub const TLS_THREAD_HANDLE_OFFSET: u64 = 0x110;
 
 /// The thread-local region of the main thread: the first one after the
 /// reserved one. TPIDRRO_EL0 points to it.
@@ -219,8 +226,7 @@ pub fn nro_image(nro: &Nro) -> Image {
 /// first module. The other registers are 0: rtld does not return.
 pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
     let mut mappings = Vec::new();
-    let mut base = CODE_START;
-    for module in modules {
+    for (module, base) in modules.iter().zip(module_bases(modules)) {
         mappings.extend(code_mappings(
             base,
             [
@@ -230,7 +236,6 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
             ],
             module.bss_size,
         ));
-        base += module.size();
     }
     let stack_size = u64::from(npdm.main_thread_stack_size);
     mappings.push(stack_mapping(stack_size));
@@ -257,6 +262,49 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
             priority_mask: npdm.priority_mask,
         },
     }
+}
+
+/// The bases of the modules of an ExeFS, in their load order: one after
+/// another from `CODE_START`.
+fn module_bases(modules: &[Nso]) -> impl Iterator<Item = u64> + '_ {
+    modules.iter().scan(CODE_START, |base, module| {
+        let this = *base;
+        *base += module.size();
+        Some(this)
+    })
+}
+
+/// The modules of an ExeFS, which `exefs_image` maps, with the names
+/// `names` and the functions of their dynamic symbol tables.
+pub fn exefs_modules(names: &[&str], modules: &[Nso]) -> Modules {
+    Modules(
+        names
+            .iter()
+            .zip(modules)
+            .zip(module_bases(modules))
+            .map(|((name, module), base)| Module {
+                name: name.to_string(),
+                base,
+                size: module.size(),
+                symbols: symbols::function_symbols(
+                    &module.ro.bytes,
+                    module.dynamic_strings,
+                    module.dynamic_symbols,
+                ),
+            })
+            .collect(),
+    )
+}
+
+/// The module of an NRO, which `nro_image` maps at `CODE_START`, with no
+/// function names.
+pub fn nro_modules(nro: &Nro) -> Modules {
+    Modules(vec![Module {
+        name: "nro".to_string(),
+        base: CODE_START,
+        size: (nro.data.offset + nro.data.size + nro.bss_size).next_multiple_of(GRANULE),
+        symbols: Vec::new(),
+    }])
 }
 
 /// The size of the code mappings and of the stack mapping of an image.
@@ -315,14 +363,18 @@ fn stack_mapping(size: u64) -> Mapping {
     }
 }
 
-/// The thread-local regions of the process.
+/// The thread-local regions of the process. The region of the main thread
+/// holds its handle.
 fn thread_local_mapping() -> Mapping {
+    let handle_at = (MAIN_THREAD_TLS - THREAD_LOCAL_AREA.start + TLS_THREAD_HANDLE_OFFSET) as usize;
+    let mut bytes = vec![0; handle_at + 4];
+    bytes[handle_at..].copy_from_slice(&(MAIN_THREAD_HANDLE as u32).to_le_bytes());
     Mapping {
         va: THREAD_LOCAL_AREA.start,
         size: THREAD_LOCAL_AREA.size,
         access: Access::UserReadWrite,
         state: MemoryState::THREAD_LOCAL,
-        bytes: Vec::new(),
+        bytes,
     }
 }
 
@@ -513,11 +565,15 @@ mod tests {
                     0x2_0000,
                     Access::UserReadWrite,
                     0x0440_200c,
-                    0
+                    // Up to the handle of the main thread, in the region
+                    // after the reserved one.
+                    0x200 + 0x110 + 4
                 ),
             ]
         );
         assert_eq!(image.heap_size, HEAP_SIZE);
+        let tls = &image.mappings.last().unwrap().bytes;
+        assert_eq!(tls[0x310..0x314], 1_u32.to_le_bytes());
     }
 
     #[test]
@@ -664,6 +720,26 @@ mod tests {
                 startup_memory: 0x4000 + STACK_SIZE,
                 ..NRO_SETTINGS
             }
+        );
+    }
+
+    /// The modules of an ExeFS have the bases of `exefs_image`, one after
+    /// another from `CODE_START`, and their names.
+    #[test]
+    fn exefs_modules_follow_the_image() {
+        let module = Nso::parse(&nso::tests::Layout::default().bytes()).unwrap();
+        let modules = exefs_modules(&["rtld", "main"], &[module.clone(), module.clone()]);
+        let places: Vec<_> = modules
+            .0
+            .iter()
+            .map(|module| (module.name.as_str(), module.base, module.size))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("rtld", CODE_START, 0x4000),
+                ("main", CODE_START + 0x4000, 0x4000)
+            ]
         );
     }
 }

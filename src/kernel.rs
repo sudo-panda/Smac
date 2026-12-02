@@ -24,6 +24,7 @@ use crate::ipc::MESSAGE_SIZE;
 use crate::layout::{ALIAS_REGION, ASLR_REGION, HEAP_REGION, REMOTE_REGION, STACK_REGION};
 use crate::loader::{
     MAIN_THREAD_TLS, ProcessSettings, SVC_RETURN_TO_LOADER, THREAD_LOCAL_AREA, TLS_SIZE,
+    TLS_THREAD_HANDLE_OFFSET,
 };
 use crate::memory_map::{
     MemoryInfo, Permission, RESULT_INVALID_ADDRESS, RESULT_INVALID_CURRENT_MEMORY,
@@ -37,6 +38,7 @@ use crate::service::{Registry, Service};
 use crate::sessions::{Outcome, Server, Sessions};
 use crate::shared_memory::{SharedMemories, SharedMemoryId};
 use crate::sm::Sm;
+use crate::symbols::Modules;
 use crate::syndrome::{SystemRegister, SystemRegisterAccess};
 
 /// svcExitProcess (`svc 0x7` in libnx svc.s). No arguments, and no return.
@@ -126,6 +128,10 @@ const BREAK_NOTIFICATION_ONLY: u32 = 1 << 31;
 /// The most data of svcBreak that the error shows.
 const BREAK_DATA_LIMIT: u64 = 0x40;
 
+/// The most return addresses that a stop report names: X30 and those of
+/// the frame chain.
+const FRAME_LIMIT: usize = 16;
+
 /// svcArbitrateLock (`svc 0x1a` in libnx svc.s): W0 is the handle of the
 /// thread that holds the lock, X1 the address of the lock and W2 the tag of
 /// the thread that waits. svcArbitrateUnlock (`svc 0x1b`): X0 is the
@@ -200,6 +206,14 @@ pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 /// handle, W1 the ideal core and X2 the affinity mask. W0 returns a Result
 /// code.
 pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
+
+/// svcSetThreadPriority (`svc 0xd` in libnx svc.s). W0 is the thread
+/// handle and W1 the priority. W0 returns a Result code.
+pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
+
+/// svcGetCurrentProcessorNumber (`svc 0x10` in libnx svc.s). No input. W0
+/// returns the core of the thread.
+pub const SVC_GET_CURRENT_PROCESSOR_NUMBER: u16 = 0x10;
 
 /// svcGetThreadId (`svc 0x25` in libnx svc.s). W1 is the thread handle. W0
 /// returns a Result code, and X1 the thread ID.
@@ -578,6 +592,8 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_START_THREAD => "StartThread",
         SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
         SVC_GET_THREAD_ID => "GetThreadId",
+        SVC_SET_THREAD_PRIORITY => "SetThreadPriority",
+        SVC_GET_CURRENT_PROCESSOR_NUMBER => "GetCurrentProcessorNumber",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
@@ -698,6 +714,8 @@ pub struct Kernel<M> {
     trace_sink: Sink,
     /// Gets each text from svcOutputDebugString, if set.
     debug_sink: Option<Sink>,
+    /// The modules of the process, for the stop reports.
+    modules: Modules,
     /// The last warnings of the services, and where they also go.
     warnings: VecDeque<String>,
     warning_sink: Option<Sink>,
@@ -707,6 +725,8 @@ pub struct Kernel<M> {
     entropy: Option<[u64; 4]>,
     tasks: Vec<PeriodicTask>,
     hid_input: hid::Input,
+    /// The state of the applet of appletOE.
+    applet: crate::am::Applet,
     nfc_reader: crate::nfp::Reader,
     events: Events,
     screen: Screen,
@@ -783,7 +803,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
-        crate::am::register(&mut registry, &crate::am::Applet::default());
+        let applet = crate::am::Applet::default();
+        crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
@@ -831,12 +852,14 @@ impl<M: UserMemory> Kernel<M> {
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
             debug_sink: None,
+            modules: Modules::default(),
             warnings: VecDeque::new(),
             warning_sink: None,
             clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
             tasks: Vec::new(),
             hid_input,
+            applet,
             nfc_reader,
             events: Events::default(),
             screen,
@@ -855,6 +878,11 @@ impl<M: UserMemory> Kernel<M> {
     /// The controller input of hid, which a host input source sets.
     pub fn hid_input(&self) -> hid::Input {
         self.hid_input.clone()
+    }
+
+    /// The applet of appletOE, whose console mode the host sets.
+    pub fn applet(&self) -> crate::am::Applet {
+        self.applet.clone()
     }
 
     /// The NFC reader of nfp:user, on which the host puts an amiibo.
@@ -1259,7 +1287,52 @@ impl<M: UserMemory> Kernel<M> {
         let address = vcpu.reg(Reg::x(1))?;
         let size = vcpu.reg(Reg::x(2))?.min(BREAK_DATA_LIMIT);
         let data = read_user_bytes(&self.memory, address, size).unwrap_or_default();
-        Err(Error::Break { reason, data })
+        let places = self.stop_site(vcpu)?;
+        Err(Error::Break {
+            reason,
+            data,
+            places,
+        })
+    }
+
+    /// The places of the thread at an SVC, by `Modules::describe`: the svc
+    /// (ELR_EL1 - 4), the call that X30 returns to, then the call of each
+    /// frame record of the chain from X29 (a frame record is the old X29
+    /// and X30: AAPCS64, Procedure Call Standard for the Arm 64-bit
+    /// Architecture). A call is 4 bytes before its return address. X30 is
+    /// left out when the first record holds it: the function saved it
+    /// there. The chain ends at `FRAME_LIMIT` return addresses, or at a
+    /// frame pointer that is 0, not aligned to 8, not above the last one,
+    /// or that EL0 cannot read.
+    fn stop_site(&self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        let pc = vcpu.sys_reg(SysReg::ELR_EL1)?;
+        let link = vcpu.reg(Reg::x(30))?;
+        let mut returns = vec![link];
+        let mut frame = vcpu.reg(Reg::x(29))?;
+        while returns.len() < FRAME_LIMIT && frame != 0 && frame.is_multiple_of(8) {
+            let Ok(record) = read_user_bytes(&self.memory, frame, 16) else {
+                break;
+            };
+            let next = u64::from_le_bytes(record[..8].try_into().unwrap());
+            returns.push(u64::from_le_bytes(record[8..].try_into().unwrap()));
+            if next <= frame {
+                break;
+            }
+            frame = next;
+        }
+        if returns.get(1) == Some(&link) {
+            returns.remove(0);
+        }
+        Ok(std::iter::once(pc)
+            .chain(returns)
+            .filter(|&address| address != 0)
+            .map(|address| self.modules.describe(address.wrapping_sub(4)))
+            .collect())
+    }
+
+    /// Gives the reports of the kernel the modules of the process.
+    pub fn set_modules(&mut self, modules: Modules) {
+        self.modules = modules;
     }
 
     /// svcMapPhysicalMemory, with the checks of Eden in their order
@@ -1533,8 +1606,12 @@ impl<M: UserMemory> Kernel<M> {
         };
         self.next_thread += 1;
         // A new thread gets a zeroed thread-local region (Ryujinx
-        // KThread.Initialize).
-        self.memory.write(tls, &[0; TLS_SIZE as usize])?;
+        // KThread.Initialize), with its handle (Eden svc_thread.cpp,
+        // CreateThread).
+        let mut region = [0; TLS_SIZE as usize];
+        let handle_at = TLS_THREAD_HANDLE_OFFSET as usize;
+        region[handle_at..handle_at + 4].copy_from_slice(&handle.to_le_bytes());
+        self.memory.write(tls, &region)?;
         let thread = Thread {
             context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
             deadline: None,
@@ -1593,6 +1670,29 @@ impl<M: UserMemory> Kernel<M> {
         reply(vcpu, RESULT_SUCCESS)
     }
 
+    /// svcSetThreadPriority, with the checks of Eden in their order
+    /// (svc_thread.cpp, SetThreadPriority): a priority of 0 to 0x3f and of
+    /// the priority mask (InvalidPriority), then a thread handle
+    /// (InvalidHandle). The thread can then preempt the thread of its core,
+    /// or the thread of a higher priority on its core can preempt it.
+    /// Smac has no priority inheritance, so the base priority is the
+    /// priority.
+    fn set_thread_priority(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let priority = vcpu.reg(Reg::x(1))? as u32;
+        if priority > u32::from(LOWEST_PRIORITY) || self.settings.priority_mask & 1 << priority == 0
+        {
+            return reply(vcpu, RESULT_INVALID_PRIORITY);
+        }
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        self.scheduler.set_priority(id, priority as u8);
+        let home = self.scheduler.core(id).unwrap();
+        self.wake_core(home);
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
     /// The ID of a thread: its `ThreadId`, which is unique in the process.
     /// Ryujinx (Syscall.cs, GetThreadId) gives InvalidHandle for a handle
     /// that is not a thread.
@@ -1607,10 +1707,12 @@ impl<M: UserMemory> Kernel<M> {
 
     /// svcSetThreadCoreMask, with the checks of Eden in their order
     /// (svc_thread.cpp, SetThreadCoreMask, and k_thread.cpp,
-    /// KThread::SetCoreMask). A thread of Smac runs only on its ideal core,
-    /// so the call moves the thread to its new ideal core. The affinity
-    /// mask is checked, and Smac does not keep it. A thread with no ideal
-    /// core (-1) is an error that says so.
+    /// KThread::SetCoreMask). A thread of Smac runs only on one core, so
+    /// the call moves the thread to its new ideal core. With no ideal core
+    /// (-1), the thread stays on its core if the mask has it, else it
+    /// moves to the highest core of the mask, as in Eden; Horizon can move
+    /// such a thread between the cores of the mask later. The affinity
+    /// mask is checked, and Smac does not keep it.
     fn set_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let mut ideal = vcpu.reg(Reg::x(1))? as u32 as i32;
@@ -1642,9 +1744,12 @@ impl<M: UserMemory> Kernel<M> {
                 current
             }
             IDEAL_CORE_DONT_CARE => {
-                return Err(Error::Unsupported(
-                    "svcSetThreadCoreMask with no ideal core (-1)".to_string(),
-                ));
+                let current = self.scheduler.core(id).unwrap();
+                if mask & 1 << current != 0 {
+                    current
+                } else {
+                    63 - mask.leading_zeros() as usize
+                }
             }
             // The process core mask has only cores of Smac.
             ideal => ideal as usize,
@@ -2030,6 +2135,10 @@ impl<M: UserMemory> Kernel<M> {
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
             SVC_GET_THREAD_ID => self.get_thread_id(vcpu, core)?,
+            SVC_SET_THREAD_PRIORITY => self.set_thread_priority(vcpu, core)?,
+            // The index of the core, as in Eden (svc_processor.cpp). Smac
+            // numbers its cores as the cores of the NPDM.
+            SVC_GET_CURRENT_PROCESSOR_NUMBER => reply(vcpu, core as u32)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),

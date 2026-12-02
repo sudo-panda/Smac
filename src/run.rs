@@ -107,9 +107,11 @@ impl Controllers {
         }
     }
 
-    /// Gives the players their controllers in `input`.
-    pub fn connect(&self, input: &hid::Input) {
+    /// Gives the players their controllers in `input`, and puts hid and the
+    /// applet in docked or handheld mode.
+    pub fn connect(&self, input: &hid::Input, applet: &crate::am::Applet) {
         input.set_docked(self.docked);
+        applet.set_docked(self.docked);
         input.connect_mouse(self.mouse);
         for player in 0..PLAYERS {
             let controller = self
@@ -164,6 +166,7 @@ pub fn emulate(
     let vm = Vm::new()?;
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
+    kernel.set_modules(program.modules.clone());
     fsp::register(kernel.registry_mut(), romfs);
     // The application areas of amiibo keep the program ID.
     kernel.nfc_reader().set_program_id(program.program_id);
@@ -212,7 +215,7 @@ pub fn start(
         let sink_wake = Arc::clone(&wake);
         let result = emulate(program, limit, |kernel| {
             let input = kernel.hid_input();
-            controllers.connect(&input);
+            controllers.connect(&input, &kernel.applet());
             controllers.place_amiibo(&kernel.nfc_reader());
             let client = dsu::spawn(&input, controllers.dsu())?;
             kept = Some((client, setup(&input)?));
@@ -271,6 +274,20 @@ mod tests {
             error.contains("key_retail.bin: amiibo keys have 160 bytes, not 10"),
             "{error}"
         );
+    }
+
+    /// The docked setting of the input config reaches the applet.
+    #[test]
+    fn the_docked_setting_reaches_the_applet() {
+        let folder = std::env::temp_dir().join(format!("smac-run-docked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("input.toml"), "docked = false\n").unwrap();
+        let controllers = Controllers::load(&folder, None).unwrap();
+        let applet = crate::am::Applet::default();
+        assert!(applet.docked());
+        controllers.connect(&hid::Input::default(), &applet);
+        assert!(!applet.docked());
     }
 
     /// A player with a DSU slot gets the slot, and the sensors of its

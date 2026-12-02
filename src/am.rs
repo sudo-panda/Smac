@@ -25,6 +25,16 @@ const MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
 /// FocusState InFocus (libnx AppletFocusState_InFocus).
 const FOCUS_STATE_IN_FOCUS: u8 = 1;
 
+/// The modes of the console. Docked: OperationMode Console (libnx
+/// AppletOperationMode_Console) and PerformanceMode Boost (libnx
+/// ApmPerformanceMode_Boost). Handheld: Handheld and Normal. Eden gives
+/// them from its docked setting (common_state_getter.cpp,
+/// apm_controller.cpp).
+const OPERATION_MODE_HANDHELD: u8 = 0;
+const OPERATION_MODE_CONSOLE: u8 = 1;
+const PERFORMANCE_MODE_NORMAL: u32 = 0;
+const PERFORMANCE_MODE_BOOST: u32 = 1;
+
 /// The Result code of ReceiveMessage when no message waits (Switchbrew
 /// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
 const RESULT_NO_MESSAGES: u32 = 0x680;
@@ -46,6 +56,7 @@ impl Default for Applet {
         Applet {
             state: Arc::new(Mutex::new(AppletState {
                 focus_state_changed: true,
+                handheld: false,
                 ..AppletState::default()
             })),
         }
@@ -57,12 +68,18 @@ struct AppletState {
     /// The events of the applet, which their first use creates.
     suspended_tick_changed: Option<EventId>,
     gpu_error_detected: Option<EventId>,
+    operation_mode_refresh: Option<EventId>,
     /// The event that is signaled while a message waits.
     message: Option<EventId>,
     /// True until ReceiveMessage gives FocusStateChanged.
     focus_state_changed: bool,
     /// False if the application turned off the FocusStateChanged message.
     focus_notification_disabled: bool,
+    /// True if the console is in handheld mode, not docked: the docked
+    /// setting of the input config (`crate::profile::InputConfig`), which
+    /// hid also follows. Docked by default, as on Eden on desktops
+    /// (settings.h, use_docked_mode).
+    handheld: bool,
 }
 
 impl AppletState {
@@ -111,7 +128,9 @@ const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
 /// warning (the exception for undocumented Switch 2 calls in the rules of
 /// Smac).
 fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
-    let value = if data.iter().all(|&byte| byte == 0) {
+    let value = if data.is_empty() {
+        "no output".to_string()
+    } else if data.iter().all(|&byte| byte == 0) {
         let unit = if data.len() == 1 { "byte" } else { "bytes" };
         format!("{} zero {unit}", data.len())
     } else {
@@ -138,6 +157,16 @@ fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<
 }
 
 impl Applet {
+    /// Puts the console in docked mode, or in handheld mode.
+    pub fn set_docked(&self, docked: bool) {
+        self.lock().handheld = !docked;
+    }
+
+    /// True in docked mode.
+    pub fn docked(&self) -> bool {
+        !self.lock().handheld
+    }
+
     fn lock(&self) -> MutexGuard<'_, AppletState> {
         self.state
             .lock()
@@ -303,6 +332,30 @@ impl CommonStateGetter {
         })
     }
 
+    /// GetOperationMode (5): the OperationMode (u8) of the console.
+    fn get_operation_mode(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mode = match self.applet.lock().handheld {
+            true => OPERATION_MODE_HANDHELD,
+            false => OPERATION_MODE_CONSOLE,
+        };
+        Ok(Reply {
+            data: vec![mode],
+            ..Reply::default()
+        })
+    }
+
+    /// GetPerformanceMode (6): the PerformanceMode (u32) of the console.
+    fn get_performance_mode(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mode = match self.applet.lock().handheld {
+            true => PERFORMANCE_MODE_NORMAL,
+            false => PERFORMANCE_MODE_BOOST,
+        };
+        Ok(Reply {
+            data: mode.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// GetCurrentFocusState (9): the FocusState (u8), always InFocus.
     fn get_current_focus_state(
         &mut self,
@@ -354,6 +407,16 @@ impl Service for CommonStateGetter {
             id: 1,
             name: "ReceiveMessage",
             handler: CommonStateGetter::receive_message,
+        },
+        Command {
+            id: 5,
+            name: "GetOperationMode",
+            handler: CommonStateGetter::get_operation_mode,
+        },
+        Command {
+            id: 6,
+            name: "GetPerformanceMode",
+            handler: CommonStateGetter::get_performance_mode,
         },
         Command {
             id: 9,
@@ -459,6 +522,35 @@ impl SelfController {
         )
     }
 
+    /// SetOperationModeChangedNotification (11) and
+    /// SetPerformanceModeChangedNotification (12): a u8 bool that turns the
+    /// OperationModeChanged or PerformanceModeChanged message on or off
+    /// (Eden self_controller.cpp and lifecycle_manager.h). Smac does not
+    /// change the operation mode or the performance mode, so no such
+    /// message comes, and the settings change nothing.
+    fn set_mode_changed_notification(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController mode changed notification")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SetRestartMessageEnabled (14): a u8 bool that turns the Resume
+    /// message on or off (Eden self_controller.cpp and lifecycle_manager.h,
+    /// SetResumeNotificationEnabled). The application gets Resume after a
+    /// suspension; Smac does not suspend it, so the setting changes
+    /// nothing.
+    fn set_restart_message_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<1>(request, "ISelfController SetRestartMessageEnabled")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
     /// chooses if the application is suspended out of focus (Eden
     /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
@@ -506,9 +598,24 @@ impl Service for SelfController {
     const NAME: &'static str = "ISelfController";
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
+            id: 11,
+            name: "SetOperationModeChangedNotification",
+            handler: SelfController::set_mode_changed_notification,
+        },
+        Command {
+            id: 12,
+            name: "SetPerformanceModeChangedNotification",
+            handler: SelfController::set_mode_changed_notification,
+        },
+        Command {
             id: 13,
             name: "SetFocusHandlingMode",
             handler: SelfController::set_focus_handling_mode,
+        },
+        Command {
+            id: 14,
+            name: "SetRestartMessageEnabled",
+            handler: SelfController::set_restart_message_enabled,
         },
         Command {
             id: 16,
@@ -539,7 +646,24 @@ impl Interface for ApplicationFunctions {
     }
 }
 
+/// The LanguageCode of American English: the ASCII "en-US" with zeros
+/// after it, in a u64 (Switchbrew Settings_services page, LanguageCode).
+const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
+
 impl ApplicationFunctions {
+    /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
+    /// the application uses. Eden gives the system language if the NACP of
+    /// the application supports it, and allows all languages with no NACP
+    /// (application_functions.cpp). Smac reads no NACP and has no language
+    /// setting yet: it gives American English, the default system language
+    /// of Eden (settings.h, language_index).
+    fn get_desired_language(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: LANGUAGE_CODE_EN_US.to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// Command 320 ([20.0.0+]): Switchbrew gives no name and no arguments.
     /// Lichii and Eglantine give a u16 of 0 and say that the meaning is
     /// unknown (src/core/hle/service/am/service/application_functions.cpp,
@@ -553,6 +677,21 @@ impl ApplicationFunctions {
     /// meaning is unknown (application_functions.cpp, Unknown321).
     fn unknown_321(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         undocumented(context, "IApplicationFunctions 321", vec![0])
+    }
+
+    /// Command 210 ([20.0.0+]): Switchbrew gives no name and no arguments.
+    /// Lichii and Eglantine give a copy handle to an event of the applet,
+    /// which they call GetOperationModeRefreshEvent as a guess, and Lichii
+    /// signals it when the operation or performance mode changes
+    /// (application_functions.cpp, lifecycle_manager.cpp). Smac does not
+    /// change the modes, so the event stays clear.
+    fn unknown_210(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "IApplicationFunctions 210 has no public documentation of its arguments and output; \
+             Smac gives an event that stays clear, as Lichii and Eglantine do"
+                .to_string(),
+        );
+        event_reply(context, &mut self.applet.lock().operation_mode_refresh)
     }
 
     /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
@@ -572,9 +711,19 @@ impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
+            id: 21,
+            name: "GetDesiredLanguage",
+            handler: ApplicationFunctions::get_desired_language,
+        },
+        Command {
             id: 130,
             name: "GetGpuErrorDetectedSystemEvent",
             handler: ApplicationFunctions::get_gpu_error_detected_system_event,
+        },
+        Command {
+            id: 210,
+            name: "Unknown210",
+            handler: ApplicationFunctions::unknown_210,
         },
         Command {
             id: 320,
@@ -585,6 +734,71 @@ impl Service for ApplicationFunctions {
             id: 321,
             name: "Unknown321",
             handler: ApplicationFunctions::unknown_321,
+        },
+    ];
+}
+
+/// IGraphicsScalingParametersFunctions ([S2]). Switchbrew names its
+/// commands and gives no arguments.
+pub struct GraphicsScalingParametersFunctions {
+    _applet: Applet,
+}
+
+impl Interface for GraphicsScalingParametersFunctions {
+    fn new(applet: Applet) -> Self {
+        GraphicsScalingParametersFunctions { _applet: applet }
+    }
+}
+
+impl GraphicsScalingParametersFunctions {
+    /// GetGraphicsScalingParameters (10): Lichii and Eglantine give 12
+    /// bytes: a u32 scale of 10, then two u32 of 0 whose meaning is
+    /// unknown (graphics_scale_controller.h and
+    /// graphics_scaling_parameters_functions.h). Lichii's NX2_NOTES.md
+    /// (row 15) gives 10, 20 and 30 as the scales that programs take.
+    fn get_graphics_scaling_parameters(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let mut data = 10_u32.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        undocumented(
+            context,
+            "IGraphicsScalingParametersFunctions GetGraphicsScalingParameters (10)",
+            data,
+        )
+    }
+
+    /// SetGraphicsScaleChangedNotificationEnabled (1050): Lichii and
+    /// Eglantine take a bool, and give success with no output: the scale
+    /// never changes, so no message comes.
+    fn set_graphics_scale_changed_notification_enabled(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "IGraphicsScalingParametersFunctions SetGraphicsScaleChangedNotificationEnabled (1050)",
+            Vec::new(),
+        )
+    }
+}
+
+impl Service for GraphicsScalingParametersFunctions {
+    const NAME: &'static str = "IGraphicsScalingParametersFunctions";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 10,
+            name: "GetGraphicsScalingParameters",
+            handler: GraphicsScalingParametersFunctions::get_graphics_scaling_parameters,
+        },
+        Command {
+            id: 1050,
+            name: "SetGraphicsScaleChangedNotificationEnabled",
+            handler:
+                GraphicsScalingParametersFunctions::set_graphics_scale_changed_notification_enabled,
         },
     ];
 }
@@ -619,8 +833,6 @@ interfaces! {
     LibraryAppletCreator = "ILibraryAppletCreator";
     /// [S2]: IsCpuOverclockEnabled and SetCpuOverclockEnabled.
     PerformanceFunctions = "IPerformanceFunctions";
-    /// [S2]: GetGraphicsScalingParameters and debug commands.
-    GraphicsScalingParametersFunctions = "IGraphicsScalingParametersFunctions";
     DebugFunctions = "IDebugFunctions";
 }
 
@@ -725,17 +937,36 @@ mod tests {
     }
 
     #[test]
-    fn out_of_focus_suspending_takes_a_bool() {
+    fn notification_and_suspension_settings_take_a_bool() {
         let mut controller = SelfController::new(Applet::default());
-        let enable = Request {
-            data: vec![1],
-            ..request(16)
+        for command in [11, 12, 14, 16] {
+            let enable = Request {
+                data: vec![1],
+                ..request(command)
+            };
+            let reply =
+                Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+            let empty = request(command);
+            assert!(Session::invoke(&mut controller, &mut TestContext::default(), &empty).is_err());
+        }
+    }
+
+    /// The console is docked by default, and handheld after
+    /// set_docked(false).
+    #[test]
+    fn the_modes_follow_the_docked_setting() {
+        let applet = Applet::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let mut modes = || {
+            let operation = Session::invoke(&mut getter, &mut TestContext::default(), &request(5));
+            let performance =
+                Session::invoke(&mut getter, &mut TestContext::default(), &request(6));
+            (operation.unwrap().data, performance.unwrap().data)
         };
-        let reply = Session::invoke(&mut controller, &mut TestContext::default(), &enable).unwrap();
-        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
-        assert!(
-            Session::invoke(&mut controller, &mut TestContext::default(), &request(16)).is_err()
-        );
+        assert_eq!(modes(), (vec![1], 1_u32.to_le_bytes().to_vec()));
+        applet.set_docked(false);
+        assert_eq!(modes(), (vec![0], 0_u32.to_le_bytes().to_vec()));
     }
 
     #[test]
@@ -830,6 +1061,41 @@ mod tests {
                  of its arguments and output; Smac gives 128 zero bytes, as Lichii and Eglantine do"
             ]
         );
+    }
+
+    #[test]
+    fn the_graphics_scale_is_10_as_in_lichii() {
+        let mut context = TestContext::default();
+        let mut functions = GraphicsScalingParametersFunctions::new(Applet::default());
+        let reply = Session::invoke(&mut functions, &mut context, &request(10)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let reply = Session::invoke(&mut functions, &mut context, &request(1050)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.warnings.len(), 2);
+        assert!(context.warnings[1].ends_with("Smac gives no output, as Lichii and Eglantine do"));
+    }
+
+    #[test]
+    fn the_desired_language_is_american_english() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, b"en-US\0\0\0");
+    }
+
+    #[test]
+    fn command_210_gives_an_event_of_the_applet_with_a_warning() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        for _ in 0..2 {
+            let mut functions = ApplicationFunctions::new(applet.clone());
+            let reply = Session::invoke(&mut functions, &mut context, &request(210)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        }
+        assert_eq!(context.events, [false]);
+        assert_eq!(context.warnings.len(), 2);
     }
 
     #[test]

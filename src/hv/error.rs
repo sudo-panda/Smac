@@ -71,9 +71,14 @@ pub enum Error {
     /// The program returned to the loader with a Result code that is not
     /// success.
     ProgramFailed { result: u32 },
-    /// The program stopped itself with svcBreak, with its BreakReason and
-    /// the first bytes of its data.
-    Break { reason: u32, data: Vec<u8> },
+    /// The program stopped itself with svcBreak, with its BreakReason, the
+    /// first bytes of its data, and the places of the call: the svc, then
+    /// the calls of the frame chain (`Kernel::stop_site`).
+    Break {
+        reason: u32,
+        data: Vec<u8>,
+        places: Vec<String>,
+    },
 }
 
 /// The names of the BreakReason values of svcBreak (libnx
@@ -211,7 +216,11 @@ impl fmt::Display for Error {
                 write!(f, "unimplemented {service} command {command}")
             }
             Error::TimeLimit(limit) => write!(f, "the run took longer than {limit:?}"),
-            Error::Break { reason, data } => {
+            Error::Break {
+                reason,
+                data,
+                places,
+            } => {
                 let name = BREAK_REASONS
                     .get(*reason as usize)
                     .map_or_else(|| format!("reason {reason:#x}"), |name| name.to_string());
@@ -219,12 +228,14 @@ impl fmt::Display for Error {
                 // Four bytes are a Result code, as Eden reads them
                 // (svc_exception.cpp, Break).
                 match data.as_slice() {
-                    [] => Ok(()),
-                    &[a, b, c, d] => {
-                        write!(f, ": Result {:#x}", u32::from_le_bytes([a, b, c, d]))
-                    }
-                    bytes => write!(f, ": data {bytes:02x?}"),
+                    [] => {}
+                    &[a, b, c, d] => write!(f, ": Result {:#x}", u32::from_le_bytes([a, b, c, d]))?,
+                    bytes => write!(f, ": data {bytes:02x?}")?,
                 }
+                if !places.is_empty() {
+                    write!(f, "; at {}", places.join(" <- "))?;
+                }
+                Ok(())
             }
             Error::Panicked(message) => {
                 write!(f, "a host thread of the run panicked: {message}")

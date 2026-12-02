@@ -684,6 +684,45 @@ guest_program!(
     "1:  .word 0xd401",
 );
 
+// svcBreak with a frame chain that the program makes: X29 points to a frame
+// record whose return address is label 1, which points to a second record
+// with label 2 and no next record. X30 is label 3. Labels 1, 2 and 3 follow
+// the svc, 4 bytes apart.
+guest_program!(
+    break_in_a_frame_chain,
+    "    sub  sp, sp, #0x40",
+    "    adr  x10, 1f",
+    "    adr  x11, 2f",
+    "    add  x12, sp, #0x20",
+    "    stp  x12, x10, [sp]",
+    "    stp  xzr, x11, [sp, #0x20]",
+    "    mov  x29, sp",
+    "    adr  x30, 3f",
+    "    mov  w0, #0              // Panic",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "1:  nop",
+    "2:  nop",
+    "3:  nop",
+);
+
+// svcBreak with X30 equal to the return address of the first frame
+// record (label 1), as after a function saved X30 in its record.
+guest_program!(
+    break_with_x30_in_the_frame,
+    "    sub  sp, sp, #0x40",
+    "    adr  x10, 1f",
+    "    stp  xzr, x10, [sp]",
+    "    mov  x29, sp",
+    "    mov  x30, x10",
+    "    mov  w0, #0              // Panic",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "1:  nop",
+);
+
 // svcBreak with Assert and 6 bytes of data.
 guest_program!(
     break_with_data,
@@ -1121,15 +1160,49 @@ guest_program!(
     "1:  brk  #0",
 );
 
-// svcSetThreadCoreMask of the main thread with no ideal core (-1).
+// A thread S of priority 0x20 spins on core 1 until a flag at heap + 8 is
+// set. Then svcSetThreadCoreMask of the main thread (core 0) with no ideal
+// core (-1) and the cores 1 and 2: on core 1, S would never let it run.
+// Then a thread of priority 0x3f on core 0 sets a flag, while the main
+// thread spins until it sees the flag. Then it sets the flag of S.
 guest_program!(
     set_thread_core_mask_without_an_ideal_core,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x19]",
+    "    adr  x1, 3f",
+    "    add  x2, x19, #8",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
     "    movz x0, #0xffff, lsl #16",
     "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
     "    mov  w1, #-1",
-    "    mov  x2, #0b11",
+    "    mov  x2, #0b110",
     "    svc  #0x0f",
+    "    mov  x20, x0",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    mov  x9, #1",
+    "    add  x10, x19, #8",
+    "    stlr x9, [x10]",
     "    svc  #0x07",
+    "2:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+    "3:  ldar x9, [x0]",
+    "    cbz  x9, 3b",
+    "    svc  #0x0a",
 );
 
 // The checks of svcArbitrateLock (0x1a), svcArbitrateUnlock (0x1b),
@@ -1181,6 +1254,148 @@ guest_program!(
     "    svc  #0x1d",
     "    ldr  w28, [x9, #8]       // the key: no waiter",
     "    svc  #0x07",
+);
+
+// The main thread reads the word at 0x110 of its thread-local region,
+// then starts a thread on core 1 that writes the same word of its own
+// region to the heap and sets a flag.
+guest_program!(
+    read_the_thread_handles,
+    "    mrs  x9, tpidrro_el0",
+    "    ldr  w19, [x9, #0x110]",
+    "    movz x20, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x20]",
+    "    adr  x1, 2f",
+    "    mov  x2, x20",
+    "    add  x3, x20, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  x21, x1             // the handle of the new thread",
+    "    mov  w0, w21",
+    "    svc  #0x09",
+    "1:  ldar x9, [x20]",
+    "    cbz  x9, 1b",
+    "    ldr  w22, [x20, #8]",
+    "    svc  #0x07",
+    "2:  mrs  x9, tpidrro_el0",
+    "    ldr  w10, [x9, #0x110]",
+    "    str  w10, [x0, #8]",
+    "    mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// svcSetThreadPriority (0xd): W0 the thread, W1 the priority. The main
+// thread (priority 0x2c, core 0) starts a thread of priority 0x2d on core
+// 0, which sets a flag. Then it gives itself priority 0x2e: the other
+// thread runs at once, so the main thread sees the flag after the svc,
+// with no wait. Then GetThreadPriority, and the errors: priority 0x40, the
+// kernel priority 3, and a handle that is not in the table.
+guest_program!(
+    set_thread_priority,
+    "    movz x19, #0x20, lsl #32 // the heap: the flag",
+    "    str  xzr, [x19]",
+    "    adr  x1, 1f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2d",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #0x2e",
+    "    svc  #0x0d",
+    "    mov  x20, x0",
+    "    ldr  x21, [x19]          // the flag, with no wait",
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000",
+    "    svc  #0x0c",
+    "    mov  x22, x1",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000",
+    "    mov  w1, #0x40",
+    "    svc  #0x0d",
+    "    mov  x23, x0",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000",
+    "    mov  w1, #3",
+    "    svc  #0x0d",
+    "    mov  x24, x0",
+    "    mov  w0, #0x1234",
+    "    mov  w1, #0x30",
+    "    svc  #0x0d",
+    "    mov  x25, x0",
+    "    svc  #0x07",
+    "1:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// svcGetCurrentProcessorNumber (0x10) on core 0, then after a move of the
+// main thread to core 2.
+guest_program!(
+    get_current_processor_number,
+    "    svc  #0x10",
+    "    mov  x19, x0",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #2",
+    "    mov  x2, #0b100",
+    "    svc  #0x0f",
+    "    svc  #0x10",
+    "    mov  x20, x0",
+    "    svc  #0x07",
+);
+
+// The main thread (core 0) raises a runnable thread of core 1 above the
+// thread that core 1 runs. A (priority 0x2c, core 1) marks that it runs,
+// then spins until a flag is set. B (priority 0x3f, core 1) sets the flag.
+// The main thread waits until A runs, starts B, and gives B priority
+// 0x20: core 1 must stop A for B, or A spins for ever.
+guest_program!(
+    raise_a_thread_of_another_core,
+    "    movz x19, #0x20, lsl #32 // the heap: [0] A runs, [8] the flag",
+    "    stp  xzr, xzr, [x19]",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    adr  x1, 4f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w20, w1             // B",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    mov  w0, w20",
+    "    mov  w1, #0x20",
+    "    svc  #0x0d",
+    "    mov  x21, x0",
+    "    add  x10, x19, #8",
+    "5:  ldar x9, [x10]",
+    "    cbz  x9, 5b",
+    "    svc  #0x07",
+    "2:  mov  x9, #1             // A",
+    "    stlr x9, [x0]",
+    "    add  x10, x0, #8",
+    "3:  ldar x9, [x10]",
+    "    cbz  x9, 3b",
+    "    svc  #0x0a",
+    "4:  mov  x9, #1             // B",
+    "    add  x10, x0, #8",
+    "    stlr x9, [x10]",
+    "    svc  #0x0a",
 );
 
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
@@ -1751,7 +1966,8 @@ mod needs_vm {
 
     use super::common::{
         NRO_BSS_SIZE, NRO_BSS_VA, NRO_DATA_BYTE, NRO_DATA_VA, NRO_PROGRAM_VA, NRO_RO_BYTE,
-        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with, run_nro_with_trace,
+        NRO_RO_VA, Run, nro, one_vm, resident_bytes, run_nro, run_nro_with, run_nro_with_setup,
+        run_nro_with_trace,
     };
     use super::{
         entry_state, memory, print_kernel_code, print_read_only, read_kernel_code,
@@ -2122,15 +2338,48 @@ mod needs_vm {
         let run = run_nro(&nro(super::break_that_only_notifies())).unwrap();
         assert_eq!(run.result.unwrap().x[19], 0);
         let run = run_nro(&nro(super::break_with_a_result())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "the program stopped with svcBreak (Panic): Result 0xd401"
+        let error = run.result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("the program stopped with svcBreak (Panic): Result 0xd401; at "),
+            "{error}"
         );
         let run = run_nro(&nro(super::break_with_data())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]"
+        let error = run.result.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]; at "
+            ),
+            "{error}"
         );
+    }
+
+    /// The error of svcBreak names the svc, then the call of X30 and of
+    /// each frame record, as module + offset. A call is 4 bytes before its
+    /// return address: with the svc at S, X30 gives S + 8, the first
+    /// record S and the second S + 4.
+    #[test]
+    fn break_names_the_calls_of_the_frame_chain() {
+        let bytes = nro(super::break_in_a_frame_chain());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).unwrap();
+        let offsets: Vec<u64> = places
+            .split(" <- ")
+            .map(|place| {
+                let offset = place.strip_prefix("nro+0x").expect(place);
+                u64::from_str_radix(offset, 16).unwrap()
+            })
+            .collect();
+        let svc = offsets[0];
+        assert_eq!(offsets, [svc, svc + 8, svc, svc + 4]);
+        // X30 that the first record holds comes once.
+        let bytes = nro(super::break_with_x30_in_the_frame());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).unwrap();
+        assert_eq!(places.split(" <- ").count(), 2, "{places}");
     }
 
     #[test]
@@ -2406,13 +2655,14 @@ mod needs_vm {
         );
     }
 
+    /// With no ideal core, a thread whose core is not in the mask moves to
+    /// the highest core of the mask, as in Eden (core 2, not core 1, where
+    /// a thread of a higher priority spins), and its old core runs other
+    /// threads.
     #[test]
-    fn a_thread_without_an_ideal_core_is_unsupported() {
+    fn a_thread_without_an_ideal_core_moves_into_its_mask() {
         let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unsupported: svcSetThreadCoreMask with no ideal core (-1)"
-        );
+        assert_eq!(run.result.unwrap().x[20], 0);
     }
 
     /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,
@@ -2427,6 +2677,42 @@ mod needs_vm {
         let x = run.result.unwrap().x;
         assert_eq!(x[19..23], [0xcc01, 0xd401, 0, 0xe401]);
         assert_eq!(x[23..29], [0xcc01, 0, 0xea01, 0, 1, 0]);
+    }
+
+    /// Each thread finds its handle at 0x110 of its thread-local region, as
+    /// in Eden: 1 for the main thread, and the handle of svcCreateThread
+    /// for a new thread.
+    #[test]
+    fn a_thread_finds_its_handle_in_its_thread_local_region() {
+        let run = run_nro(&nro(super::read_the_thread_handles())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19], 1);
+        assert_eq!(x[22], x[21]);
+        assert_ne!(x[21], 0);
+    }
+
+    /// A thread that lowers its priority below a runnable thread of its
+    /// core lets that thread run at once. The errors of Eden:
+    /// InvalidPriority (0xe001) and InvalidHandle (0xe401).
+    #[test]
+    fn set_thread_priority_lets_a_thread_of_a_higher_priority_run() {
+        let run = run_nro(&nro(super::set_thread_priority())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..26], [0, 1, 0x2e, 0xe001, 0xe001, 0xe401]);
+    }
+
+    #[test]
+    fn get_current_processor_number_gives_the_core_of_the_thread() {
+        let run = run_nro(&nro(super::get_current_processor_number())).unwrap();
+        assert_eq!(run.result.unwrap().x[19..21], [0, 2]);
+    }
+
+    /// A runnable thread that gets a higher priority than the running
+    /// thread of its core, from another core, preempts it at once.
+    #[test]
+    fn a_raised_thread_preempts_the_thread_of_its_core() {
+        let run = run_nro(&nro(super::raise_a_thread_of_another_core())).unwrap();
+        assert_eq!(run.result.unwrap().x[21], 0);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
