@@ -21,6 +21,7 @@ use crate::mmu::{Access, GRANULE};
 use crate::npdm::Npdm;
 use crate::nro::Nro;
 use crate::nso::Nso;
+use crate::scheduler::CORE_COUNT;
 use crate::version::HORIZON_VERSION;
 
 /// Memory that the loader maps: `size` bytes at `va`. The first bytes are
@@ -60,16 +61,25 @@ pub struct ProcessSettings {
     pub startup_memory: u64,
     /// The memory that the kernel takes from the process for its own data.
     pub system_resource_size: u64,
+    /// The cores and the priorities that threads of the process can use, a
+    /// bit for each (svcGetInfo CoreMask and PriorityMask).
+    pub core_mask: u64,
+    pub priority_mask: u64,
 }
 
 /// The settings of an NRO process before the loader adds its startup
-/// memory: an NRO has no NPDM, and it is a Switch 1 program.
+/// memory: an NRO has no NPDM, and it is a Switch 1 program. Without an
+/// NPDM to limit them, its threads can use every core, and every priority
+/// but the kernel priorities 0 to 3, which no process has (Eden
+/// k_capabilities.cpp, SetCorePriorityCapability).
 pub const NRO_SETTINGS: ProcessSettings = ProcessSettings {
     console: Console::Switch1,
     main_thread_priority: MAIN_THREAD_PRIORITY,
     main_thread_core: 0,
     startup_memory: 0,
     system_resource_size: 0,
+    core_mask: (1 << CORE_COUNT) - 1,
+    priority_mask: !0xf,
 };
 
 /// A new process: its memory, the entry state of its main thread, and its
@@ -243,6 +253,8 @@ pub fn exefs_image(modules: &[Nso], npdm: &Npdm) -> Image {
             main_thread_core: npdm.main_thread_core,
             startup_memory,
             system_resource_size: u64::from(npdm.system_resource_size),
+            core_mask: npdm.core_mask,
+            priority_mask: npdm.priority_mask,
         },
     }
 }
@@ -640,6 +652,8 @@ mod tests {
                 // Two modules with four mapped pages each, and the stack.
                 startup_memory: 0x8000 + 0x8000,
                 system_resource_size: 0x20_0000,
+                core_mask: 0x3f,
+                priority_mask: !0xf,
             }
         );
         let (_, nro_image) = image(0x1000, 0x1000, 0x1000, 0);

@@ -46,6 +46,10 @@ pub const SVC_EXIT_PROCESS: u16 = 0x07;
 /// Result code, and X1 the address of the heap.
 pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
 
+/// svcGetInfo CoreMask and PriorityMask (Switchbrew SVC page, InfoType).
+const INFO_TYPE_CORE_MASK: u32 = 0;
+const INFO_TYPE_PRIORITY_MASK: u32 = 1;
+
 /// svcGetInfo TotalMemorySize and UsedMemorySize (Switchbrew SVC page,
 /// InfoType).
 const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;
@@ -1010,6 +1014,8 @@ impl<M: UserMemory> Kernel<M> {
             return self.random_entropy(vcpu, handle, sub_type);
         }
         let info = match info_type {
+            INFO_TYPE_CORE_MASK => Some(self.settings.core_mask),
+            INFO_TYPE_PRIORITY_MASK => Some(self.settings.priority_mask),
             INFO_TYPE_TOTAL_MEMORY_SIZE => Some(self.settings.console.total_memory()),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
             // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
@@ -2013,8 +2019,7 @@ mod tests {
             console: Console::Switch2,
             main_thread_priority: 0x31,
             main_thread_core: 3,
-            startup_memory: 0,
-            system_resource_size: 0,
+            ..NRO_SETTINGS
         };
         let mut kernel = Kernel::new(FakeMemory::new(0, 0), settings);
         assert_eq!(kernel.scheduler.running(3), Some(MAIN_THREAD));

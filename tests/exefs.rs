@@ -197,6 +197,22 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo CoreMask (0) and PriorityMask (1) of the current process.
+guest_program!(
+    get_core_and_priority_masks,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #1",
+    "    svc  #0x29",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    svc  #0x07",
+);
+
 // Asks for a heap of 8 GiB - 2 MiB.
 guest_program!(
     heap_of_8_gib_minus_2_mib,
@@ -379,6 +395,19 @@ mod needs_vm {
             [total_non_system, used_non_system],
             [total - system_resource, startup]
         );
+    }
+
+    /// The masks come from the ThreadInfo kernel capability of the NPDM:
+    /// the cores 0 to 5 and the priorities 28 to 59.
+    #[test]
+    fn get_info_gives_the_masks_of_the_npdm() {
+        let npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        let run = run_exefs(&[nso(get_core_and_priority_masks())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0, 0x3f, 0, 0x0fff_ffff_f000_0000]);
     }
 
     /// A heap must leave room for the code and the main thread stack in

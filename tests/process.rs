@@ -316,6 +316,22 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo CoreMask (0) and PriorityMask (1) of the current process.
+guest_program!(
+    get_core_and_priority_masks,
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    mov  x1, #1",
+    "    svc  #0x29",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    svc  #0x07",
+);
+
 guest_program!(
     get_info_of_a_session,
     "    adr  x1, 1f",
@@ -1604,6 +1620,15 @@ mod needs_vm {
             registers.x[19..23],
             [0, HEAP_REGION.start, STACK_REGION.size, 0xe801]
         );
+    }
+
+    /// An NRO has no NPDM: its threads can use the six cores and every
+    /// priority but the kernel priorities 0 to 3.
+    #[test]
+    fn get_info_gives_all_cores_and_priorities_to_an_nro() {
+        let run = run_nro(&nro(super::get_core_and_priority_masks())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0, 0x3f, 0, !0xf]);
     }
 
     #[test]
