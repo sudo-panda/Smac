@@ -607,6 +607,9 @@ pub struct Kernel<M> {
     trace_sink: Sink,
     /// Gets each text from svcOutputDebugString, if set.
     debug_sink: Option<Sink>,
+    /// The last warnings of the services, and where they also go.
+    warnings: VecDeque<String>,
+    warning_sink: Option<Sink>,
     clock: Clock,
     /// The RandomEntropy of svcGetInfo: random bytes from the host, read at
     /// the first request.
@@ -730,6 +733,8 @@ impl<M: UserMemory> Kernel<M> {
             trace: Trace::from_env(),
             trace_sink: Box::new(|line| eprintln!("{line}")),
             debug_sink: None,
+            warnings: VecDeque::new(),
+            warning_sink: None,
             clock: Clock::new(settings.console.counter_frequency()),
             entropy: None,
             tasks: Vec::new(),
@@ -838,6 +843,24 @@ impl<M: UserMemory> Kernel<M> {
             sink(&text);
         }
         push_bounded(&mut self.debug_output, text, DEBUG_OUTPUT_HISTORY);
+    }
+
+    /// The last `DEBUG_OUTPUT_HISTORY` warnings of the services, oldest
+    /// first.
+    pub fn warnings(&self) -> &VecDeque<String> {
+        &self.warnings
+    }
+
+    /// Gives each warning of the services to `sink` too.
+    pub fn set_warning_sink(&mut self, sink: impl FnMut(&str) + Send + 'static) {
+        self.warning_sink = Some(Box::new(sink));
+    }
+
+    fn record_warning(&mut self, text: String) {
+        if let Some(sink) = self.warning_sink.as_mut() {
+            sink(&text);
+        }
+        push_bounded(&mut self.warnings, text, DEBUG_OUTPUT_HISTORY);
     }
 
     /// True after the process ended: with svcExitProcess, with a return to
@@ -1775,6 +1798,7 @@ impl<M: UserMemory> Kernel<M> {
             None
         };
         let mut debug_texts = Vec::new();
+        let mut warnings = Vec::new();
         let server = Server {
             memory: &self.memory,
             handles: &mut self.handles,
@@ -1783,12 +1807,16 @@ impl<M: UserMemory> Kernel<M> {
             clock: self.clock,
             events: &mut self.events,
             debug_texts: &mut debug_texts,
+            warnings: &mut warnings,
         };
         let outcome = self
             .sessions
             .request(id, &message, PROCESS_ID, server, trace)?;
         for text in debug_texts {
             self.record_debug_text(text);
+        }
+        for text in warnings {
+            self.record_warning(text);
         }
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));
@@ -2292,6 +2320,18 @@ mod tests {
         }
         assert_eq!(texts.lock().unwrap().len(), DEBUG_OUTPUT_HISTORY + 1);
         assert_eq!(texts.lock().unwrap()[0], "0");
+    }
+
+    #[test]
+    fn the_warning_sink_gets_each_warning() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        let texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&texts);
+        kernel.set_warning_sink(move |text| sink.lock().unwrap().push(text.to_string()));
+        kernel.record_warning("first".to_string());
+        kernel.record_warning("second".to_string());
+        assert_eq!(*texts.lock().unwrap(), ["first", "second"]);
+        assert_eq!(kernel.warnings(), &["first", "second"]);
     }
 
     #[test]

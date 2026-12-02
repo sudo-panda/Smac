@@ -101,6 +101,20 @@ fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Er
     })
 }
 
+/// The reply of a stub for `call`, which has no public documentation:
+/// `data`, the value that Lichii and Eglantine give. Each call writes a
+/// warning (the exception for undocumented Switch 2 calls in the rules of
+/// Smac).
+fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    context.warn(format!(
+        "{call} has no public documentation; Smac gives {data:02x?}, as Lichii and Eglantine do"
+    ));
+    Ok(Reply {
+        data,
+        ..Reply::default()
+    })
+}
+
 /// A reply with a copy handle to the event in `slot`, which this call
 /// creates if the slot is empty.
 fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<Reply, Error> {
@@ -474,6 +488,21 @@ impl Interface for ApplicationFunctions {
 }
 
 impl ApplicationFunctions {
+    /// Command 320 ([20.0.0+]): Switchbrew gives no name and no arguments.
+    /// Lichii and Eglantine give a u16 of 0 and say that the meaning is
+    /// unknown (src/core/hle/service/am/service/application_functions.cpp,
+    /// Unknown320). Switch 2 programs call it in nn::oe::Initialize.
+    fn unknown_320(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "IApplicationFunctions 320", vec![0; 2])
+    }
+
+    /// Command 321 ([S2][20.0.0+]): Switchbrew gives no name and no
+    /// arguments. Lichii and Eglantine give a u8 of 0 and say that the
+    /// meaning is unknown (application_functions.cpp, Unknown321).
+    fn unknown_321(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "IApplicationFunctions 321", vec![0])
+    }
+
     /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
     /// event that the applet signals when the GPU finds an error (Eden
     /// application_functions.cpp; one event for the applet). Smac does not
@@ -489,11 +518,23 @@ impl ApplicationFunctions {
 
 impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 130,
-        name: "GetGpuErrorDetectedSystemEvent",
-        handler: ApplicationFunctions::get_gpu_error_detected_system_event,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 130,
+            name: "GetGpuErrorDetectedSystemEvent",
+            handler: ApplicationFunctions::get_gpu_error_detected_system_event,
+        },
+        Command {
+            id: 320,
+            name: "Unknown320",
+            handler: ApplicationFunctions::unknown_320,
+        },
+        Command {
+            id: 321,
+            name: "Unknown321",
+            handler: ApplicationFunctions::unknown_321,
+        },
+    ];
 }
 
 /// Declares interfaces that have no commands yet: a command to one of them
@@ -687,6 +728,27 @@ mod tests {
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
         }
         assert_eq!(context.events, [false, false]);
+    }
+
+    /// The undocumented commands 320 and 321 give the values of Lichii and
+    /// Eglantine, and each call writes a warning.
+    #[test]
+    fn undocumented_application_functions_warn() {
+        let mut context = TestContext::default();
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply = Session::invoke(&mut functions, &mut context, &request(320)).unwrap();
+        assert_eq!((reply.result, reply.data), (RESULT_SUCCESS, vec![0, 0]));
+        let reply = Session::invoke(&mut functions, &mut context, &request(321)).unwrap();
+        assert_eq!((reply.result, reply.data), (RESULT_SUCCESS, vec![0]));
+        assert_eq!(
+            context.warnings,
+            [
+                "IApplicationFunctions 320 has no public documentation; Smac gives [00, 00], as \
+                 Lichii and Eglantine do",
+                "IApplicationFunctions 321 has no public documentation; Smac gives [00], as \
+                 Lichii and Eglantine do",
+            ]
+        );
     }
 
     #[test]

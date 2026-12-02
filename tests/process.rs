@@ -521,7 +521,7 @@ guest_program!(
 );
 
 // Gets a session to smac:t with TIPC requests to sm:, then sends it a
-// CMIF Say(7) request.
+// CMIF Say(7) request, or Warn(7) for `service_warning`.
 guest_program!(
     service_debug_text,
     "    adr  x1, 9f",
@@ -554,6 +554,50 @@ guest_program!(
     "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
     "    str  w10, [x9, #16]",
     "    mov  w10, #5",
+    "    str  w10, [x9, #24]",
+    "    mov  w10, #7",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    service_warning,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF Warn(7): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    mov  w10, #6",
     "    str  w10, [x9, #24]",
     "    mov  w10, #7",
     "    str  w10, [x9, #32]",
@@ -1915,6 +1959,16 @@ mod needs_vm {
         let run = run_nro(&nro(super::service_debug_text())).unwrap();
         run.result.unwrap();
         assert_eq!(run.debug_output, ["smac:t says 7"]);
+    }
+
+    /// The warning of a service goes to the warnings of the kernel, not to
+    /// the debug output.
+    #[test]
+    fn a_service_writes_a_warning() {
+        let run = run_nro(&nro(super::service_warning())).unwrap();
+        run.result.unwrap();
+        assert_eq!(run.warnings, ["smac:t warns 7"]);
+        assert!(run.debug_output.is_empty());
     }
 
     #[test]
