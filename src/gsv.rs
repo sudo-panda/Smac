@@ -8,6 +8,8 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
@@ -440,8 +442,15 @@ impl Service for SyncptSession {
 /// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
 /// have no public documentation; Lichii describes them (nx2_gsv.h,
 /// INx2GpuSession).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GpuSession {
+    /// The state that the session shares with its second session (command
+    /// 22).
+    state: Arc<Mutex<GpuState>>,
+}
+
+#[derive(Default)]
+struct GpuState {
     /// The event of each ID, which the first use creates.
     events: [Option<EventId>; GPU_IDS as usize],
 }
@@ -493,6 +502,28 @@ impl GpuSession {
         undocumented(context, "GpuSession 21", Vec::new())
     }
 
+    /// Command 22 (OpenSubSession in Lichii, a guess): a copy handle to a
+    /// second session of the same GPU object, which takes the same
+    /// commands (nx2_gsv.h).
+    fn open_sub_session(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "GpuSession 22 has no public documentation of its arguments and output; \
+             Smac gives a second session to the same GPU object, as Lichii does"
+                .to_string(),
+        );
+        let handle = context.open_session(Box::new(self.clone()))?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GpuState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// The event of the u32 ID of `request`, a request of `command`.
     fn event_of(
         &mut self,
@@ -509,7 +540,8 @@ impl GpuSession {
                     request.data.len()
                 ))
             })?;
-        let slot = self.events.get_mut(id as usize).ok_or_else(|| {
+        let mut state = self.lock();
+        let slot = state.events.get_mut(id as usize).ok_or_else(|| {
             Error::Unsupported(format!(
                 "GpuSession {command} with ID {id}, outside 0 to {}",
                 GPU_IDS - 1
@@ -541,6 +573,11 @@ impl Service for GpuSession {
             id: 21,
             name: "Start (Lichii's guess)",
             handler: GpuSession::start,
+        },
+        Command {
+            id: 22,
+            name: "OpenSubSession (Lichii's guess)",
+            handler: GpuSession::open_sub_session,
         },
     ];
     const TIPC: bool = true;
@@ -761,6 +798,22 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
         );
+    }
+
+    /// The second session shares the events of the IDs.
+    #[test]
+    fn the_sub_session_shares_the_gpu_object() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        Session::invoke(&mut gpu, &mut context, &with_id(12, 3)).unwrap();
+        let reply = Session::invoke(&mut gpu, &mut context, &tipc(22)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        let mut sub = context.objects.pop().unwrap();
+        assert_eq!(sub.service_name(), "GpuSession");
+        let reply = sub.invoke(&mut context, &with_id(12, 3)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        sub.invoke(&mut context, &with_id(21, 3)).unwrap();
+        assert_eq!(context.events, [true]);
     }
 
     /// Start signals the event of its ID.
