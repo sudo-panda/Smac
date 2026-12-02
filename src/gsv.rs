@@ -623,6 +623,26 @@ impl GpuSession {
         undocumented(context, "GpuSession 203", data)
     }
 
+    /// Command 202 (GetGsvPartition in Lichii): takes a u32 and gives the
+    /// GPU address partition of the graphics supervisor as two u64. Lichii
+    /// gives an empty partition, a start of !0 and an end of 0, and says
+    /// that a program takes (0, 0) as one byte at address 0 and stops
+    /// (nx2_gsv.h).
+    fn get_gsv_partition(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 202 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        let data = [u64::MAX, 0].iter().flat_map(|value| value.to_le_bytes());
+        undocumented(context, "GpuSession 202", data.collect())
+    }
+
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
     /// flags and a u64 debug label, and gives a u32 ID of a new graphics
     /// device, which later calls name (nx2_gsv.h). Lichii gives the first
@@ -743,6 +763,11 @@ impl Service for GpuSession {
             id: 41,
             name: "CreateGraphicsDevice (Lichii's name)",
             handler: GpuSession::create_graphics_device,
+        },
+        Command {
+            id: 202,
+            name: "GetGsvPartition (Lichii's name)",
+            handler: GpuSession::get_gsv_partition,
         },
         Command {
             id: 203,
@@ -1421,6 +1446,20 @@ mod tests {
             .collect();
         assert_eq!(reply.data, expected);
         assert!(Session::invoke(&mut gpu, &mut context, &tipc(203)).is_err());
+    }
+
+    #[test]
+    fn the_gsv_partition_is_empty() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..tipc(202)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data[..8], [0xff; 8]);
+        assert_eq!(reply.data[8..], [0; 8]);
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(202)).is_err());
     }
 
     #[test]
