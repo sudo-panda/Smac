@@ -71,6 +71,30 @@ impl AddressSpace {
     }
 }
 
+impl AddressSpace {
+    /// The regions of GET_VA_REGIONS, each as its first address, its page
+    /// size and its number of pages: the small pages from the start to the
+    /// split, and the big pages from the split to the end. For a range
+    /// without a split, these are the regions of Lichii. Eden ends the big
+    /// pages of a range with a split at the end minus the split
+    /// (nvhost_as_gpu.cpp, AllocAsEx); Smac takes the end as an address.
+    pub fn regions(&self) -> [(u64, u32, u64); 2] {
+        let big = u64::from(self.big_page_size);
+        [
+            (
+                self.start,
+                SMALL_PAGE_SIZE as u32,
+                (self.split - self.start) / SMALL_PAGE_SIZE,
+            ),
+            (
+                self.split,
+                self.big_page_size,
+                (self.end - self.split) / big,
+            ),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +131,17 @@ mod tests {
         );
         let space = AddressSpace::new(0, 0x10_0000, 0x80_0000_0000, 0x4_0000_0000).unwrap();
         assert_eq!(space.split, 0x4_0000_0000);
+    }
+
+    #[test]
+    fn the_regions_are_the_small_and_the_big_pages() {
+        let space = AddressSpace::new(0, 0x10_0000, 0x80_0000_0000, 0).unwrap();
+        assert_eq!(
+            space.regions(),
+            [
+                (0x10_0000, 0x1000, 0x7ff_ff00),
+                (0x80_0000_0000, 0x20000, 0x8000)
+            ]
+        );
     }
 }

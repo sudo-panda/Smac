@@ -321,6 +321,13 @@ fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut 
 /// NV_services): 0x28 bytes, write.
 const AS_INITIALIZE_EX: u32 = 0x4028_4109;
 
+/// NVGPU_AS_IOCTL_GET_VA_REGIONS of /dev/nvhost-as-gpu (Switchbrew
+/// NV_services): 0x40 bytes, read and write.
+const AS_GET_VA_REGIONS: u32 = 0xc040_4108;
+
+/// The size of a region of GET_VA_REGIONS.
+const VA_REGION_SIZE: usize = 0x18;
+
 /// The sync point shim ioctl of /dev/nvhost-as-gpu that Switch 2 programs
 /// send (Lichii nvhost_as_gpu.cpp, Nx2GetSyncpointShimInfo): 0x10 bytes,
 /// read.
@@ -509,6 +516,12 @@ impl NvDrv {
             (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
                 self.syncpoint_shim(context, fd, &mut argument)
             }
+            (Device::NvhostAsGpu, None) if number == AS_GET_VA_REGIONS => {
+                self.va_regions(fd, &mut argument, &mut [])
+            }
+            (Device::NvhostAsGpu, Some((_, bytes))) if number == AS_GET_VA_REGIONS => {
+                self.va_regions(fd, &mut argument, bytes)
+            }
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
                 gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                 argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
@@ -579,6 +592,32 @@ impl NvDrv {
         argument[0..8].copy_from_slice(&(space.end - SMALL_PAGE_SIZE).to_le_bytes());
         argument[8..12].copy_from_slice(&4_u32.to_le_bytes());
         argument[12..16].copy_from_slice(&SHIM_SYNCPOINTS.to_le_bytes());
+        NV_SUCCESS
+    }
+
+    /// GET_VA_REGIONS of the address space of `fd`: the argument is a u64
+    /// buffer address, which Eden does not use, the u32 buffer size, a u32
+    /// and two regions, each a u64 first address, a u32 page size, a u32
+    /// and a u64 number of pages (Eden nvhost_as_gpu.h, IoctlGetVaRegions).
+    /// As Eden, Smac sets the buffer size to that of the two regions, and
+    /// through Ioctl3 also writes the regions that fit into the second
+    /// output, `inline` (nvhost_as_gpu.cpp, GetVARegions3). A file without
+    /// an address space gives the NvResult BadValue, as Eden gives.
+    fn va_regions(&mut self, fd: u32, argument: &mut [u8], inline: &mut [u8]) -> u32 {
+        let Some(space) = self.address_spaces.get(&fd) else {
+            return NV_INVALID_VALUE;
+        };
+        argument[8..12].copy_from_slice(&(2 * VA_REGION_SIZE as u32).to_le_bytes());
+        for (index, (address, page_size, pages)) in space.regions().into_iter().enumerate() {
+            let region = &mut argument[0x10 + index * VA_REGION_SIZE..][..VA_REGION_SIZE];
+            region[0..8].copy_from_slice(&address.to_le_bytes());
+            region[8..12].copy_from_slice(&page_size.to_le_bytes());
+            region[12..16].fill(0);
+            region[16..24].copy_from_slice(&pages.to_le_bytes());
+        }
+        let fit = inline.len() / VA_REGION_SIZE * VA_REGION_SIZE;
+        let length = fit.min(2 * VA_REGION_SIZE);
+        inline[..length].copy_from_slice(&argument[0x10..0x10 + length]);
         NV_SUCCESS
     }
 
@@ -1061,6 +1100,33 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// GET_VA_REGIONS gives the small and the big pages.
+    #[test]
+    fn the_va_regions_are_the_pages_of_the_space() {
+        let mut nvdrv = nvdrv();
+        let mut argument = [0xee; 0x40];
+        assert_eq!(
+            nvdrv.va_regions(3, &mut argument, &mut []),
+            NV_INVALID_VALUE
+        );
+        let mut initialize = [0; 0x28];
+        initialize[16..24].copy_from_slice(&0x10_0000_u64.to_le_bytes());
+        initialize[24..32].copy_from_slice(&0x80_0000_0000_u64.to_le_bytes());
+        nvdrv.initialize_address_space(3, &initialize).unwrap();
+        let mut inline = [0xee; 0x20];
+        assert_eq!(nvdrv.va_regions(3, &mut argument, &mut inline), NV_SUCCESS);
+        // One region fits in the second output.
+        assert_eq!(inline[..0x18], argument[0x10..0x28]);
+        assert_eq!(inline[0x18..], [0xee; 8]);
+        assert_eq!(argument[0..8], [0xee; 8]);
+        assert_eq!(argument[8..12], 0x30_u32.to_le_bytes());
+        assert_eq!(argument[0x10..0x18], 0x10_0000_u64.to_le_bytes());
+        assert_eq!(argument[0x18..0x20], [0, 0x10, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(argument[0x20..0x28], 0x7ff_ff00_u64.to_le_bytes());
+        assert_eq!(argument[0x28..0x30], 0x80_0000_0000_u64.to_le_bytes());
+        assert_eq!(argument[0x38..0x40], 0x8000_u64.to_le_bytes());
     }
 
     /// The shim is on the last page of the range of Lichii.
