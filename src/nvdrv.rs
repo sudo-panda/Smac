@@ -264,6 +264,24 @@ fn vsms_mapping(context: &mut dyn Context, inline: &mut [u8]) -> Result<u32, Err
     Ok(NV_SUCCESS)
 }
 
+/// NVGPU_GPU_IOCTL_ZCULL_GET_CTX_SIZE of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services): gives a u32 size.
+const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
+
+/// The size of the zcull context that Eden and Lichii give
+/// (nvhost_ctrl_gpu.cpp, ZCullGetCtxSize).
+const ZCULL_CTX_SIZE: u32 = 1;
+
+/// Writes the warning for `ioctl` of /dev/nvhost-ctrl-gpu, whose values
+/// for the Switch 2 GPU have no public documentation and come from Eden
+/// and Lichii.
+fn gpu_warning(context: &mut dyn Context, ioctl: &str) {
+    context.warn(format!(
+        "nvdrv /dev/nvhost-ctrl-gpu {ioctl}: the Switch 2 GPU has no public documentation; \
+         Smac gives the values of Eden and Lichii"
+    ));
+}
+
 /// A reply with `values` (u32 each) as its output.
 fn reply(values: &[u32]) -> Reply {
     Reply {
@@ -406,6 +424,11 @@ impl NvDrv {
             }
             (Device::NvhostCtrlGpu, Some((_, bytes))) if number == VSMS_MAPPING_3 => {
                 vsms_mapping(context, bytes)?
+            }
+            (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
+                gpu_warning(context, "ZcullGetCtxSize");
+                argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
+                NV_SUCCESS
             }
             _ => return unimplemented(),
         };
@@ -771,6 +794,32 @@ mod tests {
         assert_eq!(vsms_mapping(&mut context, &mut inline).unwrap(), NV_SUCCESS);
         assert_eq!(inline, [0, 0, 0, 0, 0, 1, 0, 1, 0xc0]);
         assert!(vsms_mapping(&mut context, &mut [0xc0]).is_err());
+    }
+
+    /// ZcullGetCtxSize gives 1.
+    #[test]
+    fn the_zcull_context_size_is_1() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        context.regions.push((0x3000, vec![0xee; 4]));
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(ZCULL_GET_CTX_SIZE.to_le_bytes());
+        let ioctl = Request {
+            message_type: 4,
+            command: 1,
+            data,
+            receives: vec![crate::ipc::Buffer {
+                address: 0x3000,
+                size: 4,
+            }],
+            ..Request::default()
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        assert_eq!(context.regions[1].1, 1_u32.to_le_bytes());
+        assert_eq!(context.warnings.len(), 1);
     }
 
     #[test]
