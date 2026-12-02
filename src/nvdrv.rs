@@ -484,6 +484,10 @@ const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 /// (nvhost_ctrl_gpu.cpp, ZCullGetCtxSize).
 const ZCULL_CTX_SIZE: u32 = 1;
 
+/// NVGPU_GPU_IOCTL_ZBC_SET_TABLE of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services): 0x2c bytes, write.
+const ZBC_SET_TABLE: u32 = 0x402c_4703;
+
 /// NVGPU_GPU_IOCTL_ZCULL_GET_INFO of /dev/nvhost-ctrl-gpu (Switchbrew
 /// NV_services): gives ten u32.
 const ZCULL_GET_INFO: u32 = 0x8028_4702;
@@ -758,6 +762,22 @@ impl NvDrv {
                     gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                     argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
                     NV_SUCCESS
+                }
+                // ZBC_SET_TABLE: an entry of the zero bandwidth clear table of
+                // the GPU: four color words, four L2 color words, a depth, a
+                // format and a type (Eden nvhost_ctrl_gpu.h, IoctlZbcSetTable).
+                // Eden gives BadParameter for a type above 2 (1 color, 2
+                // depth), and keeps the entry for the clears of the GPU and for
+                // ZBC_QUERY_TABLE (nvhost_ctrl_gpu.cpp, ZBCSetTable). The null
+                // GPU does no clears, so Smac checks the type and keeps no
+                // table; ZBC_QUERY_TABLE gives an error.
+                (Device::NvhostCtrlGpu, None) if number == ZBC_SET_TABLE => {
+                    let kind = u32::from_le_bytes(argument[0x28..0x2c].try_into().unwrap());
+                    if kind > 2 {
+                        NV_INVALID_PARAMETER
+                    } else {
+                        NV_SUCCESS
+                    }
                 }
                 (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
                     gpu_warning(context, "ZcullGetInfo", "Eden and Lichii");
@@ -2020,6 +2040,39 @@ mod tests {
         assert_eq!(inline[0..0x10], [0; 0x10]);
         assert_eq!(inline[0x10..0x14], 2_u32.to_le_bytes());
         assert_eq!(inline[0x18..0x1c], 1_u32.to_le_bytes());
+    }
+
+    /// ZBC_SET_TABLE takes the types 0 to 2.
+    #[test]
+    fn zbc_set_table_checks_the_type() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(ZBC_SET_TABLE.to_le_bytes());
+        let ioctl = Request {
+            message_type: 4,
+            command: 1,
+            data,
+            sends: vec![crate::ipc::Buffer {
+                address: 0x2000,
+                size: 0x2c,
+            }],
+            ..Request::default()
+        };
+        for (kind, result) in [
+            (1_u32, NV_SUCCESS),
+            (2, NV_SUCCESS),
+            (3, NV_INVALID_PARAMETER),
+        ] {
+            let mut entry = vec![0; 0x2c];
+            entry[0x28..0x2c].copy_from_slice(&kind.to_le_bytes());
+            context.regions.truncate(1);
+            context.regions.push((0x2000, entry));
+            let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
+            assert_eq!(reply.data, result.to_le_bytes());
+        }
     }
 
     #[test]
