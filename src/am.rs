@@ -61,16 +61,22 @@ struct AppletState {
     message: Option<EventId>,
     /// True until ReceiveMessage gives FocusStateChanged.
     focus_state_changed: bool,
+    /// False if the application turned off the FocusStateChanged message.
+    focus_notification_disabled: bool,
 }
 
 impl AppletState {
     /// The next message, which leaves the queue.
     fn pop_message(&mut self) -> Option<u32> {
-        std::mem::take(&mut self.focus_state_changed).then_some(MESSAGE_FOCUS_STATE_CHANGED)
+        if !self.has_message() {
+            return None;
+        }
+        self.focus_state_changed = false;
+        Some(MESSAGE_FOCUS_STATE_CHANGED)
     }
 
     fn has_message(&self) -> bool {
-        self.focus_state_changed
+        self.focus_state_changed && !self.focus_notification_disabled
     }
 
     /// Signals the message event if a message waits, and clears it if
@@ -83,6 +89,16 @@ impl AppletState {
             }
         }
     }
+}
+
+/// The `N` bytes of input of `request` to `command`.
+fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Error> {
+    request.bytes::<N>(0).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{command} with {} bytes of input, not {N}",
+            request.data.len()
+        ))
+    })
 }
 
 /// A reply with a copy handle to the event in `slot`, which this call
@@ -341,13 +357,33 @@ impl WindowController {
     }
 }
 
+impl WindowController {
+    /// AcquireForegroundRights (10): no input or output. The application
+    /// is the only applet and stays in the foreground. Eden succeeds
+    /// (window_controller.cpp).
+    fn acquire_foreground_rights(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
 impl Service for WindowController {
     const NAME: &'static str = "IWindowController";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 1,
-        name: "GetAppletResourceUserId",
-        handler: WindowController::get_applet_resource_user_id,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "GetAppletResourceUserId",
+            handler: WindowController::get_applet_resource_user_id,
+        },
+        Command {
+            id: 10,
+            name: "AcquireForegroundRights",
+            handler: WindowController::acquire_foreground_rights,
+        },
+    ];
 }
 
 /// ISelfController.
@@ -362,6 +398,23 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetFocusHandlingMode (13): three u8 bools. The first turns the
+    /// FocusStateChanged message on or off, as in Eden (self_controller.cpp
+    /// and lifecycle_manager.h, SetFocusStateChangedNotificationEnabled).
+    /// The others choose when the application is suspended. Smac does not
+    /// suspend it, so they change nothing.
+    fn set_focus_handling_mode(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let [notify, _, _] = input::<3>(request, "ISelfController SetFocusHandlingMode")?;
+        let mut state = self.applet.lock();
+        state.focus_notification_disabled = notify == 0;
+        state.update_message_event(context);
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// GetAccumulatedSuspendedTickChangedEvent (91): a copy handle to the
     /// event that the applet signals when the time that it was suspended
     /// changes (Eden self_controller.cpp; one event for the applet). Smac
@@ -377,11 +430,18 @@ impl SelfController {
 
 impl Service for SelfController {
     const NAME: &'static str = "ISelfController";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 91,
-        name: "GetAccumulatedSuspendedTickChangedEvent",
-        handler: SelfController::get_accumulated_suspended_tick_changed_event,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 13,
+            name: "SetFocusHandlingMode",
+            handler: SelfController::set_focus_handling_mode,
+        },
+        Command {
+            id: 91,
+            name: "GetAccumulatedSuspendedTickChangedEvent",
+            handler: SelfController::get_accumulated_suspended_tick_changed_event,
+        },
+    ];
 }
 
 /// IApplicationFunctions.
@@ -524,6 +584,35 @@ mod tests {
         assert_eq!(context.events, [false]);
     }
 
+    /// SetFocusHandlingMode with notify false holds back FocusStateChanged
+    /// and clears the event; notify true gives it again.
+    #[test]
+    fn the_focus_handling_mode_turns_the_focus_message_off_and_on() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let mut controller = SelfController::new(applet);
+        Session::invoke(&mut getter, &mut context, &request(0)).unwrap();
+        let mode = |notify: u8| Request {
+            data: vec![notify, 0, 1],
+            ..request(13)
+        };
+        let reply = Session::invoke(&mut controller, &mut context, &mode(0)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [false]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.result, 0x680);
+        Session::invoke(&mut controller, &mut context, &mode(1)).unwrap();
+        assert_eq!(context.events, [true]);
+        let reply = Session::invoke(&mut getter, &mut context, &request(1)).unwrap();
+        assert_eq!(reply.data, 15_u32.to_le_bytes());
+        let error = Session::invoke(&mut controller, &mut context, &request(13)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: ISelfController SetFocusHandlingMode with 0 bytes of input, not 3"
+        );
+    }
+
     #[test]
     fn exit_to_library_applet_at_the_next_program_succeeds() {
         let reply = Session::invoke(
@@ -578,6 +667,17 @@ mod tests {
         .unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
         assert_eq!(reply.data, 0x51_u64.to_le_bytes());
+    }
+
+    #[test]
+    fn the_application_acquires_the_foreground() {
+        let reply = Session::invoke(
+            &mut WindowController::new(Applet::default()),
+            &mut TestContext::default(),
+            &request(10),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
     }
 
     #[test]
