@@ -17,7 +17,7 @@ use crate::gsv::GraphicsSupervisor;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
-use crate::service::{Command, Context, Registry, Service};
+use crate::service::{Command, Context, Registry, Service, undocumented};
 
 /// AppletMessage FocusStateChanged (Switchbrew Applet_Manager_services
 /// page, AppletMessage; libnx AppletMessage_FocusStateChanged).
@@ -123,29 +123,6 @@ fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Er
 /// for some commands without public documentation: 32 zero words
 /// (src/core/hle/service/service.cpp, StubZeroedWords).
 const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
-
-/// The reply of a stub for `call`, which has no public documentation:
-/// `data`, the value that Lichii and Eglantine give. Each call writes a
-/// warning (the exception for undocumented Switch 2 calls in the rules of
-/// Smac).
-fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
-    let value = if data.is_empty() {
-        "no output".to_string()
-    } else if data.iter().all(|&byte| byte == 0) {
-        let unit = if data.len() == 1 { "byte" } else { "bytes" };
-        format!("{} zero {unit}", data.len())
-    } else {
-        format!("{data:02x?}")
-    };
-    context.warn(format!(
-        "{call} has no public documentation of its arguments and output; Smac gives {value}, \
-         as Lichii and Eglantine do"
-    ));
-    Ok(Reply {
-        data,
-        ..Reply::default()
-    })
-}
 
 /// A reply with a copy handle to the event in `slot`, which this call
 /// creates if the slot is empty.

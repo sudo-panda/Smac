@@ -98,6 +98,29 @@ impl<S: Service> Session for S {
     }
 }
 
+/// The reply of a stub for `call`, which has no public documentation:
+/// `data`, the value that Lichii and Eglantine give. Each call writes a
+/// warning (the exception for undocumented Switch 2 calls in the rules of
+/// Smac).
+pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    let value = if data.is_empty() {
+        "no output".to_string()
+    } else if data.iter().all(|&byte| byte == 0) {
+        let unit = if data.len() == 1 { "byte" } else { "bytes" };
+        format!("{} zero {unit}", data.len())
+    } else {
+        format!("{data:02x?}")
+    };
+    context.warn(format!(
+        "{call} has no public documentation of its arguments and output; Smac gives {value}, \
+         as Lichii and Eglantine do"
+    ));
+    Ok(Reply {
+        data,
+        ..Reply::default()
+    })
+}
+
 /// What a service can ask the kernel to do.
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its
