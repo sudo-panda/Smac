@@ -529,6 +529,16 @@ struct GpuState {
     devices: BTreeSet<u32>,
 }
 
+/// The GPU virtual addresses that Lichii gives to programs for their
+/// allocations (video_core/nx2.h, Nx2GpuVaStart and Nx2GpuVaEnd).
+const GPU_VA_START: u64 = 0x800_0000;
+const GPU_VA_END: u64 = 0xc0_0000_0000;
+
+/// The kind of the GPU virtual address range that Lichii gives with
+/// command 203 (nx2_gsv.h, GetVaRange; it says a kind is below 5, and 0 is
+/// none).
+const GPU_VA_KIND: u64 = 1;
+
 /// The graphics device IDs of command 41: 1 to 63, as Lichii gives (its
 /// table of 64 IDs, without 0, which is not a valid ID).
 const GRAPHICS_DEVICE_IDS: std::ops::RangeInclusive<u32> = 1..=63;
@@ -591,6 +601,26 @@ impl GpuSession {
             )));
         }
         undocumented(context, "GpuSession 33", 1_u32.to_le_bytes().to_vec())
+    }
+
+    /// Command 203 (GetVaRange in Lichii, a guess): takes a u32 and gives
+    /// three u64: a kind, and the start and the size of the GPU virtual
+    /// addresses of the program. Lichii gives kind 1 and the range
+    /// 0x800_0000 to 0xc0_0000_0000 (nx2_gsv.h; video_core/nx2.h).
+    fn get_va_range(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 203 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        let range = [GPU_VA_KIND, GPU_VA_START, GPU_VA_END - GPU_VA_START];
+        let data = range.iter().flat_map(|value| value.to_le_bytes()).collect();
+        undocumented(context, "GpuSession 203", data)
     }
 
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
@@ -713,6 +743,11 @@ impl Service for GpuSession {
             id: 41,
             name: "CreateGraphicsDevice (Lichii's name)",
             handler: GpuSession::create_graphics_device,
+        },
+        Command {
+            id: 203,
+            name: "GetVaRange (Lichii's guess)",
+            handler: GpuSession::get_va_range,
         },
     ];
     const TIPC: bool = true;
@@ -1369,6 +1404,23 @@ mod tests {
         assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
         sub.invoke(&mut context, &with_id(21, 3)).unwrap();
         assert_eq!(context.events, [true]);
+    }
+
+    #[test]
+    fn the_gpu_va_range_is_that_of_lichii() {
+        let mut context = TestContext::default();
+        let request = Request {
+            data: 0_u32.to_le_bytes().to_vec(),
+            ..tipc(203)
+        };
+        let mut gpu = GpuSession::default();
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        let expected: Vec<u8> = [1_u64, 0x800_0000, 0xbf_f800_0000]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(reply.data, expected);
+        assert!(Session::invoke(&mut gpu, &mut context, &tipc(203)).is_err());
     }
 
     #[test]
