@@ -85,8 +85,9 @@ mod needs_devkitpro {
         use smac::keyboard::KeyEvent;
 
         use super::super::common::{
-            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
-            run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup, run_program,
+            DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_feeding,
+            run_nro_with_frames, run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup,
+            run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -461,6 +462,311 @@ mod needs_devkitpro {
                     "handheld: style 0x2, device type 0xc, footer 4, buttons 0x1",
                 ]
             );
+        }
+
+        /// The lines of `output` with the delta time of a six-axis state,
+        /// "delta N ns", as "delta D ns" if N is the measured time between
+        /// two updates of hid: 1 ms to 100 ms.
+        fn with_measured_deltas(output: &[String]) -> Vec<String> {
+            output
+                .iter()
+                .map(|line| {
+                    let Some((head, rest)) = line.split_once("delta ") else {
+                        return line.clone();
+                    };
+                    let (nanoseconds, tail) = rest.split_once(" ns").unwrap();
+                    let measured =
+                        (1_000_000..=100_000_000).contains(&nanoseconds.parse::<u64>().unwrap());
+                    match measured {
+                        true => format!("{head}delta D ns{tail}"),
+                        false => line.clone(),
+                    }
+                })
+                .collect()
+        }
+
+        /// motion reads the six-axis sensors of three players through the
+        /// handles of libnx hidGetSixAxisSensorHandles, after
+        /// StartSixAxisSensor (66), and stops them with StopSixAxisSensor
+        /// (67). Each sensor has its motion in the LIFO of its style: the
+        /// Pro Controller of player 1 in FullKey, the left and the right
+        /// Joy-Con of player 2's pair in JoyDual, and the right Joy-Con of
+        /// player 3 in JoyRight; the delta time is the time between two
+        /// updates. Player 1 does not turn, so its angle is zero and its
+        /// direction is the identity.
+        #[test]
+        fn motion_reaches_the_six_axis_sensors() {
+            use smac::hid::{ControllerType, Motion};
+            let run = run_nro_with_setup(&homebrew::nro("motion"), |kernel| {
+                let input = kernel.hid_input();
+                input.connect(1, Some(ControllerType::JoyConPair)).unwrap();
+                input.connect(2, Some(ControllerType::JoyConRight)).unwrap();
+                let motion = |acceleration, angular_velocity| Motion {
+                    acceleration,
+                    angular_velocity,
+                };
+                input.set_motion(0, 0, motion([0.5, 0.0, -1.0], [0.0; 3]));
+                input.set_motion(1, 0, motion([0.0, 0.0, -1.0], [0.25, 0.0, 0.0]));
+                input.set_motion(1, 1, motion([0.0, 1.0, 0.0], [0.0, 0.0, -0.5]));
+                input.set_motion(2, 0, motion([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]));
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let state = |name: &str, motion: &str| {
+                format!("{name}: 1 state, {motion}, delta D ns, attributes 0x1")
+            };
+            assert_eq!(
+                with_measured_deltas(&run.debug_output),
+                [
+                    state(
+                        "player 1",
+                        "acceleration 0.50 0.00 -1.00, angular velocity 0.00 0.00 0.00"
+                    ),
+                    "player 1: angle 0.00 0.00 0.00, direction 1.00 0.00 0.00 / 0.00 1.00 0.00 \
+                     / 0.00 0.00 1.00"
+                        .into(),
+                    state(
+                        "player 2 left",
+                        "acceleration 0.00 0.00 -1.00, angular velocity 0.25 0.00 0.00"
+                    ),
+                    state(
+                        "player 2 right",
+                        "acceleration 0.00 1.00 0.00, angular velocity 0.00 0.00 -0.50"
+                    ),
+                    state(
+                        "player 3",
+                        "acceleration 0.00 0.00 1.00, angular velocity 1.00 0.00 0.00"
+                    ),
+                    "stopped".into(),
+                ]
+            );
+        }
+
+        /// The motion part of the milestone 14 test: a fake host gamepad
+        /// with SDL sensor data drives the Pro Controller of player 1
+        /// (smac::gamepads), and the program reads the converted motion:
+        /// SDL m/s² and rad/s with y up become g and rotations per second
+        /// with z down. Players 2 and 3 are at rest.
+        #[test]
+        fn gamepad_sensors_reach_the_six_axis_sensors() {
+            use smac::gamepads::{GamepadEvent, GamepadPlayer, Gamepads, SensorKind};
+            use smac::hid::ControllerType;
+            use smac::mapping::Mapping;
+            use std::f32::consts::TAU;
+            let run = run_nro_with_setup(&homebrew::nro("motion"), |kernel| {
+                let input = kernel.hid_input();
+                input.connect(1, Some(ControllerType::JoyConPair)).unwrap();
+                input.connect(2, Some(ControllerType::JoyConRight)).unwrap();
+                let mut gamepads = Gamepads::new(
+                    input,
+                    vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+                );
+                gamepads.handle(GamepadEvent::Added {
+                    id: 1,
+                    name: "Fake Gamepad".into(),
+                });
+                let sensor = |kind, data| GamepadEvent::Sensor {
+                    id: 1,
+                    sensor: 0,
+                    kind,
+                    data,
+                };
+                let gravity = 9.80665;
+                gamepads.handle(sensor(
+                    SensorKind::Accelerometer,
+                    [-gravity / 2.0, gravity, 0.0],
+                ));
+                gamepads.handle(sensor(SensorKind::Gyroscope, [TAU / 4.0, 0.0, -TAU / 2.0]));
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            let output = with_measured_deltas(&run.debug_output);
+            assert_eq!(
+                output[0],
+                "player 1: 1 state, acceleration 0.50 0.00 -1.00, angular velocity 0.25 0.50 \
+                 0.00, delta D ns, attributes 0x1"
+            );
+            assert_eq!(
+                output[4],
+                "player 3: 1 state, acceleration 0.00 0.00 -1.00, angular velocity 0.00 0.00 \
+                 0.00, delta D ns, attributes 0x1"
+            );
+        }
+
+        /// The rumble part of the milestone 14 test: rumble initializes the
+        /// two vibration devices of player 1's Pro Controller
+        /// (CreateActiveVibrationDeviceList 203 and its
+        /// ActivateVibrationDevice 0), which are linear resonant actuators
+        /// (1) on the left (1) and the right (2) (GetVibrationDeviceInfo
+        /// 200). It sends a value to the left device (SendVibrationValue
+        /// 201), then both values (SendVibrationValues 206), of which only
+        /// the right one changes, so the waker of the fake host gamepad runs
+        /// twice. The gamepad gets the motors of Ryujinx: the low-frequency
+        /// motor from the low band of the right device (0.85 * 0xffff), and
+        /// the high-frequency motor from the low band of the left device
+        /// (0.15 * 0xffff).
+        #[test]
+        fn vibration_values_make_the_gamepad_rumble() {
+            use smac::gamepads::{GamepadEvent, GamepadPlayer, Gamepads};
+            use smac::hid::RumbleWaker;
+            use smac::mapping::Mapping;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex};
+            let gamepads = Arc::new(Mutex::new(Gamepads::new(
+                smac::hid::Input::default(),
+                Vec::new(),
+            )));
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let (setup_gamepads, counter) = (Arc::clone(&gamepads), Arc::clone(&wakes));
+            let run = run_nro_with_setup(&homebrew::nro("rumble"), move |kernel| {
+                let mut gamepads = setup_gamepads.lock().unwrap();
+                let wake = move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                };
+                gamepads.set_rumble_waker(Some(RumbleWaker(Arc::new(wake))));
+                let player = GamepadPlayer::new(0, Mapping::default_gamepad());
+                gamepads.set_players(kernel.hid_input(), vec![player]);
+                gamepads.handle(GamepadEvent::Added {
+                    id: 1,
+                    name: "Fake Gamepad".into(),
+                });
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "device 0: type 1, position 1",
+                    "device 1: type 1, position 2",
+                    "sent"
+                ]
+            );
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+            assert_eq!(gamepads.lock().unwrap().rumble(), [(1, 55704, 9830)]);
+        }
+
+        /// The mouse part of the milestone 14 test: a fake host mouse in a
+        /// window of 1280 by 720 pixels (smac::mouse) moves to the middle,
+        /// presses the left button, turns the wheel one line up, moves to
+        /// the top right corner, and releases the button; then the right
+        /// button ends the program. The program activates the mouse
+        /// (ActivateMouse 21), and reads the position, the moves since the
+        /// last entry, the wheel moves and the buttons (libnx
+        /// HidMouseButton) from the mouse LIFO.
+        #[test]
+        fn the_host_mouse_reaches_the_program() {
+            use smac::mapping::MouseButton;
+            use smac::mouse::Mouse;
+            enum Event {
+                Move(f64, f64),
+                Button(MouseButton, bool),
+                Wheel(f32),
+            }
+            let events = vec![
+                Event::Move(640.0, 360.0),
+                Event::Button(MouseButton::Left, true),
+                Event::Wheel(1.0),
+                Event::Move(1279.5, 0.0),
+                Event::Button(MouseButton::Left, false),
+                Event::Button(MouseButton::Right, true),
+            ];
+            let run = run_nro_feeding(&homebrew::nro("mouse"), events, |kernel| {
+                let input = kernel.hid_input();
+                input.connect_mouse(true);
+                let mut mouse = Mouse::new(input);
+                Box::new(move |event| match event {
+                    Event::Move(x, y) => mouse.moved((x, y), (1280, 720)),
+                    Event::Button(button, pressed) => mouse.button(button, pressed),
+                    Event::Wheel(lines) => mouse.wheel((0.0, lines)),
+                })
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "ready",
+                    "x 640, y 360, moved 640 360, wheel 0 0, buttons 0x0",
+                    "x 640, y 360, moved 640 360, wheel 0 0, buttons 0x1",
+                    "x 640, y 360, moved 640 360, wheel 0 1, buttons 0x1",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x1",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x0",
+                    "x 1279, y 0, moved 1279 0, wheel 0 0, buttons 0x2",
+                ]
+            );
+        }
+
+        /// The amiibo part of the milestone 14 test: amiibo initializes
+        /// nfp:user (CreateUserInterface 0, Initialize 0), lists its device,
+        /// the reader of player 1's Pro Controller (ListDevices 2, GetNpadId
+        /// 21), attaches its events (17 and 18) and starts the detection
+        /// (3). The test puts an amiibo on the reader: the program gets the
+        /// activate event, the tag info (13: the UID, the protocol Type A
+        /// and the tag type 2) and, after a mount (5), the model info (16:
+        /// the character ID, variant, series, model number and figure
+        /// type). Then the test takes the amiibo away: the program gets the
+        /// deactivate event, GetModelInfo gives TagRemoved (0xc273), and
+        /// the device state is TagRemoved (3). A mount before a tag gives
+        /// WrongDeviceState (0x9273), a mount of another device type
+        /// InvalidArgument (0x8273), and another device handle
+        /// DeviceNotFound (0x8073). With the tag mounted, the program reads
+        /// the common info (15), makes an application area (12), which a
+        /// second time gives ApplicationAreaExist (0x15073), opens it (7;
+        /// another access ID gives WrongApplicationAreaId, 0x13073), reads
+        /// it (8), writes it (9) and flushes it (10): the file of the amiibo
+        /// gets the area and two writes.
+        #[test]
+        fn an_amiibo_on_the_reader_reaches_the_program() {
+            use smac::amiibo::Amiibo;
+            // A plain dump, made here: the NTAG215 constants, a UID and an
+            // amiibo ID.
+            let mut dump = vec![0_u8; 540];
+            dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+            dump[0x1d4..0x1dc].copy_from_slice(&[0x04, 0x11, 0x22, 0xbb, 0x33, 0x44, 0x55, 0x66]);
+            dump[0x1dc..0x1e4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02]);
+            let amiibo = Amiibo::load(&dump, None).unwrap();
+            let path = std::env::temp_dir().join(format!("smac-amiibo-{}.bin", std::process::id()));
+            std::fs::write(&path, &dump).unwrap();
+            let file = smac::nfp::AmiiboFile {
+                path: path.clone(),
+                keys: None,
+            };
+            let events = vec![Some((amiibo, file)), None];
+            let run = run_nro_feeding(&homebrew::nro("amiibo"), events, |kernel| {
+                let reader = kernel.nfc_reader();
+                reader.set_program_id(Some(0x0100_0000_0000_1000));
+                Box::new(move |amiibo| match amiibo {
+                    Some((amiibo, file)) => reader.place(amiibo, Some(file)),
+                    None => reader.remove(),
+                })
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "devices 1, npad 0, state 1; mount without a tag 0x9273, of another type \
+                     0x8273, other device 0x8073",
+                    "ready",
+                    "found: uid 04112233445566, length 7, protocol 1, type 2; character 0102, \
+                     variant 3, series 7, number 1286, figure type 4",
+                    "common: date 2000-1-1, writes 0, version 0, area size 0xd8",
+                    "area: created 0x0, other ID 0x13073, again 0x15073, read 0xd8 bytes \"hello\"",
+                    "removed: model info 0xc273, state 3",
+                ]
+            );
+            // The flushes wrote the area and two writes to the file.
+            let written = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let amiibo = Amiibo::load(&written, None).unwrap();
+            assert_eq!(amiibo.application_area_id(), Some(0xc0ffee));
+            assert_eq!(&amiibo.application_area()[..8], b"world!\0\0");
+            assert_eq!(written[0x29..0x2b], [0, 2]);
         }
 
         /// The milestone 12 test: a fake host gamepad drives player 1 with a

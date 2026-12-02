@@ -14,6 +14,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::amiibo::Amiibo;
+use crate::gamepads::GamepadPlayer;
 use crate::hid::{self, ControllerType, PLAYERS};
 use crate::hv::Vm;
 use crate::kernel::Kernel;
@@ -23,7 +25,7 @@ use crate::profile::{InputConfig, Profile, Profiles};
 use crate::program::Program;
 use crate::romfs::RomFs;
 use crate::window::Mailbox;
-use crate::{cores, fsp};
+use crate::{cores, dsu, fsp, nfp};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -31,9 +33,15 @@ pub type BoxError = Box<dyn Error + Send + Sync>;
 /// profile of each player that has one.
 pub struct Controllers {
     docked: bool,
+    /// True if the host mouse is the mouse of the program.
+    mouse: bool,
     /// Each player with a profile, its profile, and the name of its
     /// gamepad.
     players: Vec<(usize, Profile, Option<String>)>,
+    /// The players with DSU slots, and their slots.
+    dsu: Vec<(usize, dsu::Source)>,
+    /// The amiibo on the NFC reader at the start, and its file.
+    amiibo: Option<(Amiibo, nfp::AmiiboFile)>,
 }
 
 impl Controllers {
@@ -46,6 +54,7 @@ impl Controllers {
         let config = InputConfig::load(data_dir, program_id)?;
         let profiles = Profiles::new(data_dir);
         let mut players = Vec::new();
+        let mut dsu = Vec::new();
         for (player, settings) in config.players.iter().enumerate() {
             let Some(settings) = settings else {
                 continue;
@@ -77,16 +86,31 @@ impl Controllers {
                 .into());
             }
             players.push((player, profile, settings.device.clone()));
+            dsu.extend(settings.dsu.map(|source| (player, source)));
         }
+        let amiibo = (config.amiibo.as_deref())
+            .map(|name| nfp::load(data_dir, name))
+            .transpose()?;
         Ok(Controllers {
             docked: config.docked,
+            mouse: config.mouse,
             players,
+            dsu,
+            amiibo,
         })
+    }
+
+    /// Puts the amiibo of the input config on `reader`, if it has one.
+    pub fn place_amiibo(&self, reader: &nfp::Reader) {
+        if let Some((amiibo, file)) = &self.amiibo {
+            reader.place(amiibo.clone(), Some(file.clone()));
+        }
     }
 
     /// Gives the players their controllers in `input`.
     pub fn connect(&self, input: &hid::Input) {
         input.set_docked(self.docked);
+        input.connect_mouse(self.mouse);
         for player in 0..PLAYERS {
             let controller = self
                 .players
@@ -108,14 +132,24 @@ impl Controllers {
             .collect()
     }
 
-    /// The players with gamepad profiles, their mappings, and the names
-    /// of their gamepads.
-    pub fn gamepads(&self) -> Vec<(usize, Mapping, Option<String>)> {
+    /// The players with gamepad profiles, with their mappings and the
+    /// names of their gamepads.
+    pub fn gamepads(&self) -> Vec<GamepadPlayer> {
         self.players
             .iter()
             .filter(|(_, profile, _)| profile.mapping.kind == DeviceKind::Gamepad)
-            .map(|(player, profile, device)| (*player, profile.mapping.clone(), device.clone()))
+            .map(|(player, profile, device)| GamepadPlayer {
+                player: *player,
+                mapping: profile.mapping.clone(),
+                device: device.clone(),
+                sensors: !self.dsu.iter().any(|(dsu, _)| dsu == player),
+            })
             .collect()
+    }
+
+    /// The players with DSU slots, and their slots.
+    pub fn dsu(&self) -> &[(usize, dsu::Source)] {
+        &self.dsu
     }
 }
 
@@ -131,6 +165,8 @@ pub fn emulate(
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     fsp::register(kernel.registry_mut(), romfs);
+    // The application areas of amiibo keep the program ID.
+    kernel.nfc_reader().set_program_id(program.program_id);
     kernel.set_debug_sink(|text| println!("{text}"));
     setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
@@ -145,17 +181,19 @@ pub struct BackgroundRun {
     pub mailbox: Mailbox,
     /// The input of the controllers, once the kernel exists.
     pub inputs: mpsc::Receiver<hid::Input>,
+    /// The NFC reader, once the kernel exists.
+    pub readers: mpsc::Receiver<nfp::Reader>,
     /// True when the run ended.
     pub ended: Arc<AtomicBool>,
     pub thread: JoinHandle<Result<(), BoxError>>,
 }
 
 /// Starts `program` on a new thread, until it ends or until `limit`, with
-/// `controllers`. Its frames go to the mailbox. `wake` runs after each
-/// frame, when the input of the controllers is ready, and when the run
-/// ends. `setup` gets the input of the controllers before the run, and
-/// gives a value that the thread keeps until the run ends, such as a
-/// thread that reads host gamepads.
+/// `controllers` and their DSU clients. Its frames go to the mailbox.
+/// `wake` runs after each frame, when the input of the controllers is
+/// ready, and when the run ends. `setup` gets the input of the controllers
+/// before the run, and gives a value that the thread keeps until the run
+/// ends, such as a thread that reads host gamepads.
 pub fn start(
     program: Program,
     limit: Option<Duration>,
@@ -166,6 +204,7 @@ pub fn start(
     let mailbox = Mailbox::default();
     let ended = Arc::new(AtomicBool::new(false));
     let (inputs_sender, inputs) = mpsc::channel();
+    let (readers_sender, readers) = mpsc::channel();
     let (frames, ending) = (mailbox.clone(), Arc::clone(&ended));
     let thread = thread::spawn(move || {
         let mut kept = None;
@@ -173,9 +212,12 @@ pub fn start(
         let result = emulate(program, limit, |kernel| {
             let input = kernel.hid_input();
             controllers.connect(&input);
-            kept = Some(setup(&input)?);
+            controllers.place_amiibo(&kernel.nfc_reader());
+            let client = dsu::spawn(&input, controllers.dsu())?;
+            kept = Some((client, setup(&input)?));
             // The window can end before the program.
             let _ = inputs_sender.send(input);
+            let _ = readers_sender.send(kernel.nfc_reader());
             wake();
             kernel.screen().set_sink(move |frame| {
                 frames.put(frame);
@@ -191,7 +233,69 @@ pub fn start(
     BackgroundRun {
         mailbox,
         inputs,
+        readers,
         ended,
         thread,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The amiibo of the input config loads from the amiibo folder, with
+    /// the keys of the data folder if it has them; a missing dump or bad
+    /// keys are errors that name the file.
+    #[test]
+    fn the_input_config_puts_an_amiibo_on_the_reader() {
+        let folder = std::env::temp_dir().join(format!("smac-run-amiibo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("amiibo")).unwrap();
+        std::fs::write(folder.join("input.toml"), "amiibo = \"figure.bin\"\n").unwrap();
+        let error = Controllers::load(&folder, None).err().unwrap().to_string();
+        assert!(error.contains("figure.bin"), "{error}");
+        let mut dump = vec![0_u8; 540];
+        dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+        std::fs::write(folder.join("amiibo/figure.bin"), &dump).unwrap();
+        std::fs::write(folder.join("amiibo/notes.txt"), "no").unwrap();
+        std::fs::write(folder.join("amiibo/.figure.bin.smac-new"), &dump).unwrap();
+        assert_eq!(nfp::names(&folder).unwrap(), ["figure.bin"]);
+        let controllers = Controllers::load(&folder, None).unwrap();
+        let reader = nfp::Reader::default();
+        controllers.place_amiibo(&reader);
+        assert_eq!(reader.amiibo().unwrap(), Amiibo::load(&dump, None).unwrap());
+        std::fs::write(folder.join("key_retail.bin"), [0; 10]).unwrap();
+        let error = Controllers::load(&folder, None).err().unwrap().to_string();
+        assert!(
+            error.contains("key_retail.bin: amiibo keys have 160 bytes, not 10"),
+            "{error}"
+        );
+    }
+
+    /// A player with a DSU slot gets the slot, and the sensors of its
+    /// gamepad do not give its motion.
+    #[test]
+    fn dsu_slots_replace_the_sensors_of_gamepads() {
+        let folder = std::env::temp_dir().join(format!("smac-run-dsu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("input.toml"),
+            "[players.1]\nprofile = \"gamepad\"\ndsu = { server = \"127.0.0.1:26760\", slot = 2 }\n\n\
+             [players.2]\nprofile = \"gamepad\"\n",
+        )
+        .unwrap();
+        let controllers = Controllers::load(&folder, None).unwrap();
+        let source = dsu::Source {
+            server: "127.0.0.1:26760".parse().unwrap(),
+            slot: 2,
+        };
+        assert_eq!(controllers.dsu(), [(0, source)]);
+        let sensors: Vec<(usize, bool)> = controllers
+            .gamepads()
+            .iter()
+            .map(|player| (player.player, player.sensors))
+            .collect();
+        assert_eq!(sensors, [(0, false), (1, true)]);
     }
 }

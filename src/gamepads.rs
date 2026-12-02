@@ -9,6 +9,15 @@
 //! a gamepad whose config names no gamepad. When a gamepad goes away, its
 //! player gets a gamepad that has no player, if there is one.
 //!
+//! The gyroscope and accelerometer of a gamepad give the motion of the
+//! sensors of its player's controller (hid::Motion): the left and the
+//! right sensor of a combined Joy-Con pair, else the one sensor of the
+//! gamepad.
+//!
+//! The vibration values of a player's controller make its gamepad rumble
+//! (`motors`). A change of a value wakes the SDL thread, which applies the
+//! changes that `Gamepads::rumble` gives.
+//!
 //! `spawn` reads the gamepads with SDL3 on a thread of its own: the sdl3
 //! crate treats the first thread that starts SDL as its main thread, and
 //! SDL handles gamepad events on the thread that pumps its events.
@@ -19,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::hid::Input;
+use crate::hid::{Input, Motion, RumbleWaker, SENSORS, VIBRATION_DEVICES, Vibration};
 use crate::mapping::{GamepadAxis, GamepadButton, HostInput, Mapper, Mapping};
 
 /// An event of a host gamepad, by the ID of the gamepad.
@@ -43,6 +52,59 @@ pub enum GamepadEvent {
         axis: GamepadAxis,
         value: i16,
     },
+    /// The data of a six-axis sensor (below hid::SENSORS) of the gamepad,
+    /// in the units and axes of SDL3 (SDL_sensor.h): m/s² for the
+    /// accelerometer and rad/s for the gyroscope, with x to the right, y up
+    /// and z toward the player.
+    Sensor {
+        id: u32,
+        sensor: usize,
+        kind: SensorKind,
+        data: [f32; 3],
+    },
+}
+
+/// A kind of six-axis sensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorKind {
+    Accelerometer,
+    Gyroscope,
+}
+
+/// How long a rumble lasts: until the next change, as Ryujinx asks SDL for
+/// SDL_HAPTIC_INFINITY (SDL3Gamepad.cs, Rumble), which SDL limits to
+/// SDL_MAX_RUMBLE_DURATION_MS, 0xffff (SDL_sysjoystick.h).
+pub const RUMBLE_DURATION_MS: u32 = 0xffff;
+
+/// The strengths of the low- and the high-frequency motor of a gamepad,
+/// from 0 to 0xffff, for the vibration values of the left and the right
+/// device, as Ryujinx computes them with rumble strengths of 1
+/// (NpadController.cs, ApplyRumble; SDL3Gamepad.cs, Rumble): the low motor
+/// from the right device, mostly its low band, and the high motor from the
+/// left device, mostly its high band.
+pub fn motors([left, right]: [Vibration; VIBRATION_DEVICES]) -> (u16, u16) {
+    let low = (right.amp_low * 0.85 + right.amp_high * 0.15).min(1.0);
+    let high = (left.amp_low * 0.15 + left.amp_high * 0.85).min(1.0);
+    // Truncated, as Ryujinx casts them to ushort.
+    let raw = |strength: f32| (strength * f32::from(u16::MAX)) as u16;
+    (raw(low), raw(high))
+}
+
+/// The standard gravity in m/s² (SDL_STANDARD_GRAVITY).
+const STANDARD_GRAVITY: f32 = 9.80665;
+
+/// The acceleration of SDL `data` in the units and axes of hid, as Eden
+/// converts it (sdl_driver.cpp, UpdateMotion): g, with x and z negated
+/// and y and z swapped.
+fn acceleration([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-x, z, -y].map(|value| value / STANDARD_GRAVITY)
+}
+
+/// The angular velocity of SDL `data` in the units and axes of hid, as
+/// Eden converts it (sdl_driver.cpp, UpdateMotion): rotations per second,
+/// with y and z swapped and the new y negated.
+fn angular_velocity([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x, -z, y].map(|value| value / std::f32::consts::TAU)
 }
 
 /// A player with a gamepad profile.
@@ -54,6 +116,38 @@ struct Player {
     mapper: Mapper,
     /// The ID of its gamepad, if it has one.
     gamepad: Option<u32>,
+    /// The motion of the sensors of its controller.
+    motion: [Motion; SENSORS],
+    /// True if the sensors of the gamepad give the motion.
+    sensors: bool,
+    /// The strengths of the motors of its gamepad.
+    rumble: (u16, u16),
+}
+
+/// A player with a gamepad profile, for `Gamepads`.
+#[derive(Clone, Debug)]
+pub struct GamepadPlayer {
+    /// The number of the player, 0 for player 1.
+    pub player: usize,
+    pub mapping: Mapping,
+    /// The name of the gamepad of the player, or none for any gamepad.
+    pub device: Option<String>,
+    /// True if the sensors of the gamepad give the motion of the player's
+    /// controller; false if another source gives it, such as DSU.
+    pub sensors: bool,
+}
+
+impl GamepadPlayer {
+    /// `player` with `mapping`, any gamepad, and the sensors of the
+    /// gamepad.
+    pub fn new(player: usize, mapping: Mapping) -> GamepadPlayer {
+        GamepadPlayer {
+            player,
+            mapping,
+            device: None,
+            sensors: true,
+        }
+    }
 }
 
 /// The players with gamepad profiles, and their gamepads.
@@ -63,17 +157,21 @@ pub struct Gamepads {
     players: Vec<Player>,
     /// The gamepads, by ID and name, in the order in which they came.
     gamepads: Vec<(u32, String)>,
+    /// The gamepads that must stop their rumble.
+    stops: Vec<u32>,
+    /// The rumble waker of the input of the players.
+    waker: Option<RumbleWaker>,
 }
 
 impl Gamepads {
-    /// The players `players`: each with its number (0 for player 1), its
-    /// mapping, and the name of its gamepad or none for any gamepad. They
-    /// set their controllers in `input`.
-    pub fn new(input: Input, players: Vec<(usize, Mapping, Option<String>)>) -> Gamepads {
+    /// The players `players`, which set their controllers in `input`.
+    pub fn new(input: Input, players: Vec<GamepadPlayer>) -> Gamepads {
         let mut gamepads = Gamepads {
             input,
             players: Vec::new(),
             gamepads: Vec::new(),
+            stops: Vec::new(),
+            waker: None,
         };
         gamepads.set_players(gamepads.input.clone(), players);
         gamepads
@@ -82,15 +180,26 @@ impl Gamepads {
     /// Replaces the players with `players`, which set their controllers in
     /// `input`, for example for the next run of a program. The gamepads
     /// that are there go to them.
-    pub fn set_players(&mut self, input: Input, players: Vec<(usize, Mapping, Option<String>)>) {
+    pub fn set_players(&mut self, input: Input, players: Vec<GamepadPlayer>) {
+        // The gamepads of the old players stop their rumble.
+        for player in &self.players {
+            if let Some(id) = player.gamepad.filter(|_| player.rumble != (0, 0)) {
+                self.stops.push(id);
+            }
+        }
+        self.input.set_rumble_waker(None);
+        input.set_rumble_waker(self.waker.clone());
         self.input = input;
         self.players = players
             .into_iter()
-            .map(|(player, mapping, device)| Player {
-                player,
-                device,
-                mapper: Mapper::new(mapping),
+            .map(|player| Player {
+                player: player.player,
+                device: player.device,
+                mapper: Mapper::new(player.mapping),
                 gamepad: None,
+                motion: [Motion::default(); SENSORS],
+                sensors: player.sensors,
+                rumble: (0, 0),
             })
             .collect();
         self.assign();
@@ -125,6 +234,37 @@ impl Gamepads {
         }
     }
 
+    /// Sets the function that runs after each change of a vibration value
+    /// of the players, or none.
+    pub fn set_rumble_waker(&mut self, waker: Option<RumbleWaker>) {
+        self.input.set_rumble_waker(waker.clone());
+        self.waker = waker;
+    }
+
+    /// The changes of rumble since the last call: each gamepad and the
+    /// strengths of its low- and high-frequency motors.
+    pub fn rumble(&mut self) -> Vec<(u32, u16, u16)> {
+        let mut changes: Vec<(u32, u16, u16)> = self.stops.drain(..).map(|id| (id, 0, 0)).collect();
+        for player in &mut self.players {
+            let Some(id) = player.gamepad else {
+                continue;
+            };
+            let motors = motors(self.input.vibration(player.player));
+            if motors != player.rumble {
+                player.rumble = motors;
+                changes.push((id, motors.0, motors.1));
+            }
+        }
+        changes
+    }
+
+    /// The player of the gamepad `id`.
+    fn player_of(&mut self, id: u32) -> Option<&mut Player> {
+        self.players
+            .iter_mut()
+            .find(|player| player.gamepad == Some(id))
+    }
+
     /// Takes an event of a gamepad.
     pub fn handle(&mut self, event: GamepadEvent) {
         let (id, value) = match event {
@@ -156,6 +296,28 @@ impl Gamepads {
                 ];
                 (id, Some(halves))
             }
+            GamepadEvent::Sensor {
+                id,
+                sensor,
+                kind,
+                data,
+            } => {
+                // One NaN would stay in the orientation of hid.
+                if !data.iter().all(|value| value.is_finite()) {
+                    return;
+                }
+                let Some(player) = self.player_of(id).filter(|player| player.sensors) else {
+                    return;
+                };
+                let motion = &mut player.motion[sensor];
+                match kind {
+                    SensorKind::Accelerometer => motion.acceleration = acceleration(data),
+                    SensorKind::Gyroscope => motion.angular_velocity = angular_velocity(data),
+                }
+                let (number, motion) = (player.player, *motion);
+                self.input.set_motion(number, sensor, motion);
+                return;
+            }
         };
         let Some(player) = self
             .players
@@ -166,10 +328,16 @@ impl Gamepads {
         };
         let removed = value.is_none();
         match value {
-            // The gamepad was removed.
+            // The gamepad was removed: the controller stops, and is at rest
+            // if the gamepad gave its motion.
             None => {
                 player.gamepad = None;
                 player.mapper.release_all();
+                player.rumble = (0, 0);
+                player.motion = [Motion::default(); SENSORS];
+                if player.sensors {
+                    self.input.reset_motion(player.player);
+                }
             }
             Some(values) => {
                 for (input, value) in values {
@@ -244,12 +412,48 @@ fn axis(axis: sdl3::gamepad::Axis) -> GamepadAxis {
     }
 }
 
+/// The sensor (below hid::SENSORS) and the kind of the SDL sensor
+/// `sensor` of a gamepad with left and right sensors if `pair`, or none if
+/// the sensor is not one of its own. SDL gives a combined Joy-Con pair
+/// left and right sensors, and also the right ones as its gyroscope and
+/// accelerometer (SDL_hidapi_switch.c and SDL_hidapi_switch2.c, "Use the
+/// right sensor in the combined Joy-Con pair"). Another gamepad has its
+/// own gyroscope and accelerometer; a left one is that of an extension,
+/// such as the Nunchuk of a Wii remote (SDL_hidapi_wii.c).
+fn sensor(sensor: sdl3::sensor::SensorType, pair: bool) -> Option<(usize, SensorKind)> {
+    use SensorKind::{Accelerometer, Gyroscope};
+    use sdl3::sensor::SensorType as S;
+    Some(match (sensor, pair) {
+        (S::Accelerometer, false) => (0, Accelerometer),
+        (S::Gyroscope, false) => (0, Gyroscope),
+        (S::AccelerometerLeft, true) => (0, Accelerometer),
+        (S::GyroscopeLeft, true) => (0, Gyroscope),
+        (S::AccelerometerRight, true) => (1, Accelerometer),
+        (S::GyroscopeRight, true) => (1, Gyroscope),
+        _ => return None,
+    })
+}
+
+/// Turns on the sensors that `gamepad` has, and tells whether it has left
+/// and right ones, as a combined Joy-Con pair has.
+fn enable_sensors(gamepad: &sdl3::gamepad::Gamepad) -> bool {
+    use sdl3::sensor::SensorType as S;
+    // SDL gives an error for a sensor that the gamepad does not have.
+    let enable = |sensor| gamepad.sensor_set_enabled(sensor, true).is_ok();
+    enable(S::Accelerometer);
+    enable(S::Gyroscope);
+    let left = enable(S::AccelerometerLeft) | enable(S::GyroscopeLeft);
+    let right = enable(S::AccelerometerRight) | enable(S::GyroscopeRight);
+    left && right
+}
+
 /// Starts SDL on a new thread, which gives the events of the gamepads to
 /// `gamepads` until it drops, and also to `observer` if there is one, for
-/// example for "press a button to bind". An error of SDL at the start is an
-/// error. SDL can start on one thread for each process (the sdl3 crate), so
-/// a program that runs several programs keeps one thread and gives it new
-/// players (Gamepads::set_players).
+/// example for "press a button to bind": all events but those of the
+/// sensors, which come hundreds of times a second. An error of SDL at the
+/// start is an error. SDL can start on one thread for each process (the
+/// sdl3 crate), so a program that runs several programs keeps one thread
+/// and gives it new players (Gamepads::set_players).
 pub fn spawn(
     gamepads: Arc<Mutex<Gamepads>>,
     observer: Option<mpsc::Sender<GamepadEvent>>,
@@ -265,7 +469,7 @@ pub fn spawn(
                 let pump = sdl.event_pump()?;
                 Ok((sdl, subsystem, pump))
             });
-            let (_sdl, subsystem, mut pump) = match sdl {
+            let (sdl, subsystem, mut pump) = match sdl {
                 Ok(sdl) => {
                     let _ = started.send(Ok(()));
                     sdl
@@ -275,10 +479,42 @@ pub fn spawn(
                     return;
                 }
             };
-            // The open gamepads, which SDL reads while they are open.
-            let mut open = HashMap::new();
+            // A change of a vibration value wakes the thread with a user
+            // event, which an SDL event queue takes from any thread.
+            if let Ok(events) = sdl.event() {
+                let sender = events.event_sender();
+                let wake = move || {
+                    // The queue can be full; the next event applies the
+                    // change.
+                    let _ = sender.push_event(sdl3::event::Event::User {
+                        timestamp: 0,
+                        window_id: 0,
+                        type_: sdl3::sys::events::SDL_EVENT_USER.0,
+                        code: 0,
+                        data1: std::ptr::null_mut(),
+                        data2: std::ptr::null_mut(),
+                    });
+                };
+                let mut gamepads = gamepads.lock().unwrap_or_else(PoisonError::into_inner);
+                gamepads.set_rumble_waker(Some(RumbleWaker(Arc::new(wake))));
+            }
+            // The open gamepads, which SDL reads while they are open, and
+            // whether each has left and right sensors.
+            let mut open: HashMap<u32, (sdl3::gamepad::Gamepad, bool)> = HashMap::new();
             while !stopping.load(Ordering::Relaxed) {
-                let Some(event) = pump.wait_event_timeout(WAIT) else {
+                let event = pump.wait_event_timeout(WAIT);
+                // After each event or wait: a gamepad without rumble, or that
+                // went away, gives an error, which changes nothing.
+                let changes = gamepads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .rumble();
+                for (id, low, high) in changes {
+                    if let Some((gamepad, _)) = open.get_mut(&id) {
+                        let _ = gamepad.set_rumble(low, high, RUMBLE_DURATION_MS);
+                    }
+                }
+                let Some(event) = event else {
                     continue;
                 };
                 use sdl3::event::Event;
@@ -289,7 +525,8 @@ pub fn spawn(
                         };
                         let name = gamepad.name().unwrap_or_default();
                         let id = u32::from(which);
-                        open.insert(id, gamepad);
+                        let pair = enable_sensors(&gamepad);
+                        open.insert(id, (gamepad, pair));
                         GamepadEvent::Added { id, name }
                     }
                     Event::GamepadRemoved { which, .. } => {
@@ -316,15 +553,34 @@ pub fn spawn(
                         axis: self::axis(axis),
                         value,
                     },
+                    Event::GamepadSensorUpdated {
+                        which,
+                        sensor,
+                        data,
+                        ..
+                    } => {
+                        let id = u32::from(which);
+                        let pair = open.get(&id).is_some_and(|(_, pair)| *pair);
+                        let Some((sensor, kind)) = self::sensor(sensor, pair) else {
+                            continue;
+                        };
+                        GamepadEvent::Sensor {
+                            id,
+                            sensor,
+                            kind,
+                            data,
+                        }
+                    }
                     _ => continue,
                 };
+                let observed = !matches!(event, GamepadEvent::Sensor { .. });
                 // The observer gets the event after the gamepads, so it sees
                 // a new gamepad in their names.
                 gamepads
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .handle(event.clone());
-                if let Some(observer) = &observer {
+                if let Some(observer) = observer.as_ref().filter(|_| observed) {
                     // The observer can end before the thread.
                     let _ = observer.send(event);
                 }
@@ -367,8 +623,11 @@ mod tests {
     fn gamepads_drive_their_players() {
         let input = Input::default();
         let players = vec![
-            (0, remapped(), Some("Pad A".to_string())),
-            (3, Mapping::default_gamepad(), None),
+            GamepadPlayer {
+                device: Some("Pad A".into()),
+                ..GamepadPlayer::new(0, remapped())
+            },
+            GamepadPlayer::new(3, Mapping::default_gamepad()),
         ];
         let mut gamepads = Gamepads::new(input.clone(), players);
         let button = |id, button, pressed| GamepadEvent::Button {
@@ -410,13 +669,12 @@ mod tests {
     fn named_players_come_first() {
         let input = Input::default();
         let players = vec![
-            (0, Mapping::default_gamepad(), None),
-            (
-                1,
-                Mapping::default_gamepad(),
-                Some("Pro Controller".to_string()),
-            ),
-            (2, Mapping::default_gamepad(), None),
+            GamepadPlayer::new(0, Mapping::default_gamepad()),
+            GamepadPlayer {
+                device: Some("Pro Controller".into()),
+                ..GamepadPlayer::new(1, Mapping::default_gamepad())
+            },
+            GamepadPlayer::new(2, Mapping::default_gamepad()),
         ];
         let mut gamepads = Gamepads::new(input.clone(), players);
         let add = |id, name: &str| GamepadEvent::Added {
@@ -452,6 +710,159 @@ mod tests {
         drop(thread);
     }
 
+    /// The sensors of a gamepad give the motion of its player's
+    /// controller, in g and rotations per second in the axes of hid; when
+    /// the gamepad goes away, the controller is at rest.
+    #[test]
+    fn sensors_give_the_motion_of_the_controller() {
+        use std::f32::consts::TAU;
+        let input = Input::default();
+        let mut gamepads = Gamepads::new(
+            input.clone(),
+            vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+        );
+        gamepads.handle(GamepadEvent::Added {
+            id: 3,
+            name: "Pad".into(),
+        });
+        let sensor = |sensor, kind, data| GamepadEvent::Sensor {
+            id: 3,
+            sensor,
+            kind,
+            data,
+        };
+        // At rest, SDL gives 1 g up along y.
+        gamepads.handle(sensor(
+            0,
+            SensorKind::Accelerometer,
+            [0.0, STANDARD_GRAVITY, 0.0],
+        ));
+        gamepads.handle(sensor(
+            0,
+            SensorKind::Gyroscope,
+            [TAU, TAU / 2.0, -TAU / 4.0],
+        ));
+        let motion = input.motion(0, 0);
+        assert_eq!(motion.acceleration, [0.0, 0.0, -1.0]);
+        assert_eq!(motion.angular_velocity, [1.0, 0.25, 0.5]);
+        gamepads.handle(sensor(
+            1,
+            SensorKind::Accelerometer,
+            [-STANDARD_GRAVITY, 0.0, 0.0],
+        ));
+        assert_eq!(input.motion(0, 1).acceleration, [1.0, 0.0, 0.0]);
+        assert_eq!(input.motion(0, 0), motion);
+        // Data that is not finite does not change the motion.
+        gamepads.handle(sensor(0, SensorKind::Gyroscope, [f32::NAN, 0.0, 0.0]));
+        assert_eq!(input.motion(0, 0), motion);
+        gamepads.handle(GamepadEvent::Removed { id: 3 });
+        assert_eq!(input.motion(0, 0), Motion::default());
+        assert_eq!(input.motion(0, 1), Motion::default());
+        // The gamepad of a player whose motion comes from DSU does not
+        // change it.
+        let player = GamepadPlayer {
+            sensors: false,
+            ..GamepadPlayer::new(0, Mapping::default_gamepad())
+        };
+        gamepads.set_players(input.clone(), vec![player]);
+        gamepads.handle(GamepadEvent::Added {
+            id: 3,
+            name: "Pad".into(),
+        });
+        let dsu = Motion {
+            acceleration: [1.0, 0.0, 0.0],
+            angular_velocity: [0.5; 3],
+        };
+        input.set_motion(0, 0, dsu);
+        gamepads.handle(sensor(0, SensorKind::Gyroscope, [TAU, 0.0, 0.0]));
+        gamepads.handle(GamepadEvent::Removed { id: 3 });
+        assert_eq!(input.motion(0, 0), dsu);
+    }
+
+    /// A combined Joy-Con pair has left and right sensors: its own
+    /// gyroscope and accelerometer repeat the right ones, so they are not
+    /// used. Another gamepad has one sensor.
+    #[test]
+    fn sdl_sensors_map_to_the_sensors_of_the_controller() {
+        use sdl3::sensor::SensorType as S;
+        assert_eq!(
+            sensor(S::Gyroscope, false),
+            Some((0, SensorKind::Gyroscope))
+        );
+        assert_eq!(
+            sensor(S::Accelerometer, false),
+            Some((0, SensorKind::Accelerometer))
+        );
+        assert_eq!(sensor(S::Gyroscope, true), None);
+        // A Wii remote has the left accelerometer of its Nunchuk.
+        assert_eq!(sensor(S::AccelerometerLeft, false), None);
+        assert_eq!(
+            sensor(S::GyroscopeLeft, true),
+            Some((0, SensorKind::Gyroscope))
+        );
+        assert_eq!(
+            sensor(S::AccelerometerRight, true),
+            Some((1, SensorKind::Accelerometer))
+        );
+        assert_eq!(sensor(S::Unknown, false), None);
+    }
+
+    /// The motors follow Ryujinx: the low-frequency motor from the right
+    /// device, 0.85 of its low band and 0.15 of its high band, and the
+    /// high-frequency motor from the left device, 0.15 of its low band and
+    /// 0.85 of its high band, at most 1, truncated to 0 to 0xffff.
+    #[test]
+    fn vibration_values_give_motor_strengths() {
+        let value = |amp_low, amp_high| Vibration {
+            amp_low,
+            amp_high,
+            ..Vibration::default()
+        };
+        assert_eq!(motors([Vibration::default(); 2]), (0, 0));
+        assert_eq!(motors([value(0.0, 1.0), value(1.0, 0.0)]), (55704, 55704));
+        assert_eq!(motors([value(1.0, 0.0), value(0.0, 1.0)]), (9830, 9830));
+        assert_eq!(motors([value(1.0, 1.0), value(2.0, 2.0)]), (65535, 65535));
+    }
+
+    /// Rumble gives each change of the motors of a gamepad once; a gamepad
+    /// of the old players stops when new players come.
+    #[test]
+    fn rumble_gives_the_changes_of_the_motors() {
+        let input = Input::default();
+        let mut gamepads = Gamepads::new(
+            input.clone(),
+            vec![GamepadPlayer::new(0, Mapping::default_gamepad())],
+        );
+        gamepads.handle(GamepadEvent::Added {
+            id: 5,
+            name: "Pad".into(),
+        });
+        assert_eq!(gamepads.rumble(), []);
+        input.set_vibration(
+            0,
+            1,
+            Vibration {
+                amp_low: 1.0,
+                ..Vibration::default()
+            },
+        );
+        assert_eq!(gamepads.rumble(), [(5, 55704, 0)]);
+        assert_eq!(gamepads.rumble(), []);
+        // A gamepad that comes back rumbles again.
+        gamepads.handle(GamepadEvent::Removed { id: 5 });
+        gamepads.handle(GamepadEvent::Added {
+            id: 5,
+            name: "Pad".into(),
+        });
+        assert_eq!(gamepads.rumble(), [(5, 55704, 0)]);
+        gamepads.set_players(
+            Input::default(),
+            vec![GamepadPlayer::new(1, Mapping::default_gamepad())],
+        );
+        assert_eq!(gamepads.rumble(), [(5, 0, 0)]);
+        assert_eq!(gamepads.rumble(), []);
+    }
+
     /// New players get the gamepads that are there.
     #[test]
     fn new_players_get_the_gamepads() {
@@ -462,7 +873,10 @@ mod tests {
         });
         assert_eq!(gamepads.names(), ["Pad"]);
         let input = Input::default();
-        gamepads.set_players(input.clone(), vec![(1, Mapping::default_gamepad(), None)]);
+        gamepads.set_players(
+            input.clone(),
+            vec![GamepadPlayer::new(1, Mapping::default_gamepad())],
+        );
         gamepads.handle(GamepadEvent::Button {
             id: 4,
             button: GamepadButton::East,

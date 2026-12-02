@@ -11,6 +11,10 @@ target/
 *.xcz
 *.nup
 *.rdc
+# The user's amiibo keys, whole or as their two halves.
+key_retail.bin
+unfixed-info.bin
+locked-secret.bin
 
 # Game folders are allowed only for test homebrew that we build from source.
 exefs/

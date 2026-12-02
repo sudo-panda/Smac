@@ -165,6 +165,7 @@ fn run_headless(
     let (sender, writer) = frame_writer(folder)?;
     let result = smac::run::emulate(program, limit, |kernel| {
         controllers.connect(&kernel.hid_input());
+        controllers.place_amiibo(&kernel.nfc_reader());
         // The writer ends only after the run.
         kernel.screen().set_sink(move |frame| {
             let _ = sender.send(frame);

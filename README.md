@@ -151,6 +151,50 @@ profiles `keyboard` and `gamepad` need no file. Only
 player 1 can have a handheld controller, and only in handheld mode
 (`docked = false`). Joy-Con 2 controllers use the Joy-Con types.
 
+A gamepad with a gyroscope and an accelerometer gives the motion of its
+player's controller: a Joy-Con pair gets the left and the right sensors
+of a combined pair. A controller without a source of motion is at rest,
+face up. The vibration of a controller makes its gamepad rumble, with the
+low- and high-frequency motors that SDL3 gives.
+
+A DSU server (the cemuhook protocol, for example a phone app or a driver
+of a controller that SDL cannot read) can give the motion of a player's
+controller in place of the sensors of its gamepad. Give the player the IP
+address and port of the server, and the slot of the controller (0 to 3):
+
+```toml
+[players.1]
+profile = "keyboard"
+dsu = { server = "127.0.0.1:26760", slot = 0 }
+```
+
+Smac reads DSU servers only in a run with a window. The settings window
+keeps the DSU slot of a player; edit `input.toml` to change it.
+
+With `mouse = true` at the top of `input.toml` (or "Mouse for the game" in
+the settings window), the host mouse is the USB mouse of the programs: the
+pointer on a 1280 by 720 screen in the middle of the window, the buttons,
+and the moves of a mouse wheel. It is off by default, as in Ryujinx and
+yuzu. The Joy-Con 2 mouse mode of Switch 2 games uses hid commands whose
+data no public documentation describes, so those commands give an error
+that names them.
+
+### Amiibo
+
+The NFC reader of player 1's controller can hold an amiibo: a dump that
+you made of your own figure, in the folder `amiibo` of the data folder.
+`amiibo = "<file name>"` at the top of `input.toml` puts it on the reader
+at the start, and the Games page of the settings window puts one on the
+reader, or takes it away, while a game runs.
+
+A dump from a figure is encrypted. To read and write its owner data (the
+application area of a game), Smac needs your own amiibo keys as
+`key_retail.bin` in the data folder; without them, a game gets only the
+character of the amiibo, and other uses stop with an error that names the
+file. A decrypted ("plain") dump, as `amiitool -d` writes it, needs no
+keys. Smac writes the changes of a game back to the dump, in its format.
+The register info (the owner's Mii and the nickname) is not available yet.
+
 ## Build
 
 You need a Mac with Apple silicon, [rustup](https://rustup.rs), and the Xcode
@@ -214,6 +258,11 @@ This repository must stay clean. This rule has priority over all other rules.
 - The repository contains no game files, no data extracted from games, no
   keys and no firmware. This includes tests, fixtures, docs, comments, commit
   messages and pull request text.
+- Smac needs no keys and no firmware of the Switch. The one exception is
+  amiibo: with the user's own amiibo keys (`key_retail.bin` in the data
+  folder), Smac reads and writes the dumps that the user made of their own
+  figures. The keys and the dumps never go into the repository; tests make
+  their keys and dumps in code.
 - The repository contains no Nintendo code and no code decompiled or
   disassembled from Nintendo software. Smac is implemented from public
   documentation (the [Switchbrew wiki](https://switchbrew.org), the
@@ -224,8 +273,8 @@ This repository must stay clean. This rule has priority over all other rules.
 - Logs, traces and dumps from commercial games do not go into the repository,
   issues or pull requests.
 
-The pre-commit hook in `.githooks/` rejects key files, game containers, NUP
-packages, GPU captures, `exefs/` and `romfs/` folders outside
+The pre-commit hook in `.githooks/` rejects key files, amiibo keys, game
+containers, NUP packages, GPU captures, `exefs/` and `romfs/` folders outside
 `tests/homebrew/`, files larger than 5 MiB, and lines that look like key
 entries. It cannot see into compressed files. CI runs the same hook on the whole tree. The hook is a
 second check, not the only check.

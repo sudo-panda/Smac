@@ -8,20 +8,26 @@ publish = false
 [workspace]
 
 [workspace.dependencies]
+aes = "0.9.4"
 cc = "1.12.0"
+ctr = "0.10.1"
 egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+hmac = "0.13.0"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false }
 objc2-quartz-core = { version = "0.3.2", default-features = false }
-sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source-static"] }
+sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source-static", "hidapi"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.3"
 toml = "1.2.3"
 winit = { version = "=0.31.0-beta.4", default-features = false }
 
 [dependencies]
+aes = { workspace = true }
+ctr = { workspace = true }
+hmac = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }

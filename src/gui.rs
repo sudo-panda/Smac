@@ -21,9 +21,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::amiibo::Amiibo;
 use crate::config::{self, Config, Game};
 use crate::hid::{ControllerType, PLAYERS};
 use crate::mapping::{DeviceKind, HostInput, Target};
+use crate::nfp::{self, AmiiboFile};
 use crate::profile::{BUILT_IN, InputConfig, PlayerConfig, Profile, Profiles};
 
 /// A half of a gamepad axis binds when it moves past half its range.
@@ -57,6 +59,8 @@ pub struct Settings {
     pub profile_names: Vec<String>,
     /// The games of the games folder.
     pub games: Vec<Game>,
+    /// The file names of the amiibo dumps of the amiibo folder.
+    pub amiibo_names: Vec<String>,
     pub page: Page,
     /// The profile of the player of the page.
     pub editor: Option<Editor>,
@@ -81,6 +85,7 @@ impl Settings {
             profiles,
             input: InputConfig::load(data_dir, None)?,
             games: Vec::new(),
+            amiibo_names: Vec::new(),
             page: Page::Player(0),
             editor: None,
             config,
@@ -89,6 +94,7 @@ impl Settings {
             start_error: None,
         };
         settings.games = settings.read_games().unwrap_or_default();
+        settings.amiibo_names = nfp::names(data_dir).unwrap_or_default();
         // A bad profile of player 1 must not keep the user out of the
         // settings that can fix it.
         settings.start_error = settings.open_player(0).err();
@@ -138,12 +144,16 @@ impl Settings {
     }
 
     /// Gives the player of the page the profile `name`, or no controller,
-    /// and saves the input config. The player keeps its gamepad.
+    /// and saves the input config. The player keeps its gamepad and its
+    /// DSU slot.
     pub fn set_profile(&mut self, name: Option<&str>) -> Result<(), String> {
         let player = self.player()?;
         let device = self.input.players[player]
             .as_ref()
             .and_then(|settings| settings.device.clone());
+        let dsu = self.input.players[player]
+            .as_ref()
+            .and_then(|settings| settings.dsu);
         let profile = name.map(|name| self.profiles.load(name)).transpose()?;
         if let Some(profile) = &profile {
             check_player(player, profile, &self.input)?;
@@ -151,6 +161,7 @@ impl Settings {
         self.input.players[player] = name.map(|name| PlayerConfig {
             profile: name.to_string(),
             device: device.filter(|_| profile.as_ref().is_some_and(is_gamepad)),
+            dsu,
         });
         self.input.save(&self.data_dir, None)?;
         self.open_player(player)
@@ -175,6 +186,35 @@ impl Settings {
         }
         settings.device = device;
         self.input.save(&self.data_dir, None)
+    }
+
+    /// Connects the host mouse as the mouse of the programs, or not, and
+    /// saves the input config.
+    pub fn set_mouse(&mut self, mouse: bool) -> Result<(), String> {
+        self.input.mouse = mouse;
+        self.input.save(&self.data_dir, None)
+    }
+
+    /// Lists the amiibo dumps of the amiibo folder again.
+    pub fn read_amiibo_names(&mut self) -> Result<(), String> {
+        self.amiibo_names = nfp::names(&self.data_dir)?;
+        Ok(())
+    }
+
+    /// Puts the amiibo with the file name `name` on the reader, or none,
+    /// and saves the input config. It gives the amiibo and its file, for
+    /// the reader of a run; a dump that does not load is an error, and the
+    /// config stays.
+    pub fn set_amiibo(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<Option<(Amiibo, AmiiboFile)>, String> {
+        let amiibo = name
+            .map(|name| nfp::load(&self.data_dir, name))
+            .transpose()?;
+        self.input.amiibo = name.map(str::to_string);
+        self.input.save(&self.data_dir, None)?;
+        Ok(amiibo)
     }
 
     /// Sets docked mode or handheld mode, and saves the input config.
@@ -513,6 +553,40 @@ mod tests {
         assert!(settings.save_profile("x").is_err());
     }
 
+    /// The amiibo setting lists the dumps of the amiibo folder, and puts
+    /// one on the reader; a missing dump is an error, and the config stays.
+    #[test]
+    fn the_amiibo_setting_is_saved() {
+        let folder = data_dir("amiibo");
+        fs::create_dir_all(folder.join("amiibo")).unwrap();
+        let mut dump = vec![0_u8; 540];
+        dump[0x02..0x08].copy_from_slice(&[0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee]);
+        fs::write(folder.join("amiibo/figure.bin"), &dump).unwrap();
+        let mut settings = Settings::load(&folder).unwrap();
+        assert_eq!(settings.amiibo_names, ["figure.bin"]);
+        let (amiibo, file) = settings.set_amiibo(Some("figure.bin")).unwrap().unwrap();
+        assert_eq!(amiibo, Amiibo::load(&dump, None).unwrap());
+        assert_eq!(file.path, folder.join("amiibo/figure.bin"));
+        assert_eq!(
+            InputConfig::load(&folder, None).unwrap().amiibo.as_deref(),
+            Some("figure.bin")
+        );
+        assert!(settings.set_amiibo(Some("gone.bin")).is_err());
+        assert_eq!(settings.input.amiibo.as_deref(), Some("figure.bin"));
+        assert!(settings.set_amiibo(None).unwrap().is_none());
+        assert_eq!(InputConfig::load(&folder, None).unwrap().amiibo, None);
+    }
+
+    /// The mouse setting goes to the input config.
+    #[test]
+    fn the_mouse_setting_is_saved() {
+        let folder = data_dir("mouse");
+        let mut settings = Settings::load(&folder).unwrap();
+        assert!(!settings.input.mouse);
+        settings.set_mouse(true).unwrap();
+        assert!(InputConfig::load(&folder, None).unwrap().mouse);
+    }
+
     /// Unsaved changes stay after the games page, and go with a reload.
     #[test]
     fn edits_stay_on_the_page_of_their_player() {
@@ -547,6 +621,23 @@ mod tests {
             settings.delete_profile("Keyboard").unwrap_err(),
             "\"Keyboard\" is a built-in profile"
         );
+    }
+
+    /// A new profile keeps the DSU slot of the player.
+    #[test]
+    fn players_keep_their_dsu_slots() {
+        let folder = data_dir("dsu");
+        fs::write(
+            folder.join("input.toml"),
+            "[players.1]\nprofile = \"keyboard\"\ndsu = { server = \"127.0.0.1:26760\", slot = 1 }\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(&folder).unwrap();
+        settings.set_profile(Some("gamepad")).unwrap();
+        let config = InputConfig::load(&folder, None).unwrap();
+        let player = config.players[0].as_ref().unwrap();
+        assert_eq!(player.profile, "gamepad");
+        assert_eq!(player.dsu.unwrap().slot, 1);
     }
 
     #[test]

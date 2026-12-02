@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
+use crate::dsu::{self, Source};
 use crate::hid::{ControllerType, PLAYERS};
 use crate::mapping::{DeviceKind, HostInput, Mapping, StickSettings, TRIGGER_THRESHOLD, Target};
 
@@ -333,6 +334,9 @@ pub struct PlayerConfig {
     /// The name of the gamepad of a player with a gamepad profile, or none
     /// for any gamepad.
     pub device: Option<String>,
+    /// The DSU slot that gives the motion of the player's controller in
+    /// place of the sensors of its gamepad.
+    pub dsu: Option<Source>,
 }
 
 /// The controllers of the players.
@@ -340,6 +344,12 @@ pub struct PlayerConfig {
 pub struct InputConfig {
     /// True in docked mode, false in handheld mode.
     pub docked: bool,
+    /// True if the host mouse is the mouse of the programs. Off by default,
+    /// as in Ryujinx (EnableMouse) and yuzu (mouse_enabled).
+    pub mouse: bool,
+    /// The file name of the amiibo on the NFC reader at the start, in the
+    /// folder `amiibo` of the data folder.
+    pub amiibo: Option<String>,
     /// The settings of players 1 to 8; a player without settings has no
     /// controller.
     pub players: [Option<PlayerConfig>; PLAYERS],
@@ -352,9 +362,12 @@ impl Default for InputConfig {
         players[0] = Some(PlayerConfig {
             profile: "keyboard".into(),
             device: None,
+            dsu: None,
         });
         InputConfig {
             docked: true,
+            mouse: false,
+            amiibo: None,
             players,
         }
     }
@@ -368,6 +381,17 @@ fn player_number(key: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("there is no player \"{key}\": use 1 to {PLAYERS}"))
 }
 
+/// `name` if it is the name of a file, without a folder.
+fn check_amiibo_name(name: String) -> Result<String, String> {
+    let file = Path::new(&name).file_name().and_then(|file| file.to_str());
+    match file == Some(name.as_str()) && !name.starts_with('.') {
+        true => Ok(name),
+        false => Err(format!(
+            "the amiibo \"{name}\" is not the name of a file in the amiibo folder"
+        )),
+    }
+}
+
 fn docked_by_default() -> bool {
     true
 }
@@ -378,6 +402,39 @@ struct PlayerFile {
     profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsu: Option<DsuFile>,
+}
+
+/// A DSU slot: the server as an IP address and a port, and the slot.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DsuFile {
+    server: String,
+    slot: u8,
+}
+
+impl DsuFile {
+    fn source(&self) -> Result<Source, String> {
+        let server = self.server.parse().map_err(|_| {
+            format!(
+                "the DSU server \"{}\" is not an IP address and a port, such as 127.0.0.1:{}",
+                self.server,
+                dsu::DEFAULT_PORT
+            )
+        })?;
+        if self.slot >= dsu::SLOTS {
+            return Err(format!(
+                "there is no DSU slot {}: use 0 to {}",
+                self.slot,
+                dsu::SLOTS - 1
+            ));
+        }
+        Ok(Source {
+            server,
+            slot: self.slot,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -385,6 +442,10 @@ struct PlayerFile {
 struct InputFile {
     #[serde(default = "docked_by_default")]
     docked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mouse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    amiibo: Option<String>,
     /// The players, by their numbers from 1 to 8.
     #[serde(default)]
     players: BTreeMap<String, PlayerFile>,
@@ -428,13 +489,17 @@ impl InputConfig {
             for (number, player) in file.players {
                 let index = player_number(&number)?;
                 check_name(&player.profile)?;
+                let dsu = player.dsu.as_ref().map(DsuFile::source).transpose()?;
                 players[index - 1] = Some(PlayerConfig {
                     profile: player.profile,
                     device: player.device,
+                    dsu,
                 });
             }
             Ok(InputConfig {
                 docked: file.docked,
+                mouse: file.mouse,
+                amiibo: file.amiibo.map(check_amiibo_name).transpose()?,
                 players,
             })
         };
@@ -446,6 +511,8 @@ impl InputConfig {
     pub fn save(&self, data_dir: &Path, program_id: Option<u64>) -> Result<(), String> {
         let file = InputFile {
             docked: self.docked,
+            mouse: self.mouse,
+            amiibo: self.amiibo.clone(),
             players: self
                 .players
                 .iter()
@@ -455,6 +522,10 @@ impl InputConfig {
                     let file = PlayerFile {
                         profile: player.profile.clone(),
                         device: player.device.clone(),
+                        dsu: player.dsu.map(|source| DsuFile {
+                            server: source.server.to_string(),
+                            slot: source.slot,
+                        }),
                     };
                     Some(((index + 1).to_string(), file))
                 })
@@ -646,11 +717,22 @@ mod tests {
         );
         let mut config = InputConfig {
             docked: false,
+            mouse: true,
+            amiibo: Some("Link.bin".into()),
             ..InputConfig::default()
         };
         config.players[3] = Some(PlayerConfig {
             profile: "gamepad".into(),
             device: Some("Pro Controller".into()),
+            dsu: None,
+        });
+        config.players[4] = Some(PlayerConfig {
+            profile: "keyboard".into(),
+            device: None,
+            dsu: Some(Source {
+                server: "127.0.0.1:26760".parse().unwrap(),
+                slot: 1,
+            }),
         });
         config.save(&folder, None).unwrap();
         assert_eq!(InputConfig::load(&folder, None).unwrap(), config);
@@ -664,5 +746,32 @@ mod tests {
         .unwrap();
         let error = InputConfig::load(&folder, None).unwrap_err();
         assert!(error.contains("there is no player \"9\""), "{error}");
+        let dsu = |server: &str, slot: u8| {
+            let text = format!(
+                "[players.1]\nprofile = \"keyboard\"\ndsu = {{ server = \"{server}\", slot = {slot} }}\n"
+            );
+            fs::write(folder.join("input.toml"), text).unwrap();
+            InputConfig::load(&folder, None)
+        };
+        let source = dsu("[::1]:26760", 3).unwrap().players[0]
+            .as_ref()
+            .unwrap()
+            .dsu;
+        assert_eq!(source.unwrap().server, "[::1]:26760".parse().unwrap());
+        let error = dsu("localhost", 0).unwrap_err();
+        assert!(error.contains("the DSU server \"localhost\" is not an IP address and a port, such as 127.0.0.1:26760"), "{error}");
+        fs::write(folder.join("input.toml"), "amiibo = \"../keys.bin\"\n").unwrap();
+        let error = InputConfig::load(&folder, None).unwrap_err();
+        assert!(
+            error.contains(
+                "the amiibo \"../keys.bin\" is not the name of a file in the amiibo folder"
+            ),
+            "{error}"
+        );
+        let error = dsu("127.0.0.1:26760", 4).unwrap_err();
+        assert!(
+            error.contains("there is no DSU slot 4: use 0 to 3"),
+            "{error}"
+        );
     }
 }
