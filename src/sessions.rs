@@ -736,6 +736,10 @@ mod tests {
             unreachable!()
         }
 
+        fn set_gpu_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            unreachable!()
+        }
+
         fn map_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
             unreachable!()
         }

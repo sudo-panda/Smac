@@ -739,6 +739,14 @@ impl UserMemory for ProcessMemory<'_> {
         Ok(old)
     }
 
+    fn set_gpu_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        let mut map = lock(&self.map);
+        Ok(match map.set_gpu_attribute(va, size, mask, value) {
+            Ok(()) => RESULT_SUCCESS,
+            Err(result) => result,
+        })
+    }
+
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         if mask & ATTRIBUTE_UNCACHED != 0 {
             // Uncached changes the cache attributes of the stage 1 pages,

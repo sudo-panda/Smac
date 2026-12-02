@@ -85,6 +85,11 @@ pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 /// X1 the size, W2 the mask and W3 the value. W0 returns a Result code.
 pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
 
+/// svcSetGpuMemoryAttribute, [S2] on the Switchbrew SVC page. Lichii gives
+/// its arguments (svc.cpp, svc 0x80): X0 is the address, X1 the size, W2
+/// the mask and W3 the value of GpuAccessible. W0 returns a Result code.
+pub const SVC_SET_GPU_MEMORY_ATTRIBUTE: u16 = 0x80;
+
 /// svcMapMemory and svcUnmapMemory (`svc 0x4` and `svc 0x5` in libnx
 /// svc.s). X0 is the destination, X1 the source and X2 the size. W0
 /// returns a Result code.
@@ -364,6 +369,11 @@ pub trait UserMemory {
     /// Result code.
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
 
+    /// svcSetGpuMemoryAttribute for `size` bytes at `va`: changes
+    /// GpuAccessible in `mask` to its value in `value`, and gives the
+    /// Result code.
+    fn set_gpu_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error>;
+
     /// svcMapMemory of `size` bytes from `src` to `dst`: changes the memory
     /// map and the page tables, and gives the Result code.
     fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error>;
@@ -474,6 +484,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         (**self).set_attribute(va, size, mask, value)
+    }
+
+    fn set_gpu_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
+        (**self).set_gpu_attribute(va, size, mask, value)
     }
 
     fn map_memory(&self, dst: u64, src: u64, size: u64) -> Result<u32, Error> {
@@ -592,6 +606,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_HEAP_SIZE => "SetHeapSize",
         SVC_SET_MEMORY_PERMISSION => "SetMemoryPermission",
         SVC_SET_MEMORY_ATTRIBUTE => "SetMemoryAttribute",
+        SVC_SET_GPU_MEMORY_ATTRIBUTE => "SetGpuMemoryAttribute",
         SVC_MAP_MEMORY => "MapMemory",
         SVC_UNMAP_MEMORY => "UnmapMemory",
         SVC_QUERY_MEMORY => "QueryMemory",
@@ -1391,6 +1406,16 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
+    fn set_gpu_memory_attribute(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let mask = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(3))? as u32;
+        let result = self.memory.set_gpu_attribute(address, size, mask, value)?;
+        vcpu.set_reg(Reg::x(0), result.into())?;
+        Ok(Control::Continue)
+    }
+
     fn map_or_unmap_memory(&mut self, vcpu: &mut Vcpu<'_>, map: bool) -> Result<Control, Error> {
         let dst = vcpu.reg(Reg::x(0))?;
         let src = vcpu.reg(Reg::x(1))?;
@@ -2128,6 +2153,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_SET_HEAP_SIZE => self.set_heap_size(vcpu)?,
             SVC_SET_MEMORY_PERMISSION => self.set_memory_permission(vcpu)?,
             SVC_SET_MEMORY_ATTRIBUTE => self.set_memory_attribute(vcpu)?,
+            SVC_SET_GPU_MEMORY_ATTRIBUTE => self.set_gpu_memory_attribute(vcpu)?,
             SVC_MAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ true)?,
             SVC_UNMAP_MEMORY => self.map_or_unmap_memory(vcpu, /* map= */ false)?,
             SVC_QUERY_MEMORY => self.query_memory(vcpu)?,
@@ -2552,6 +2578,10 @@ mod tests {
         }
 
         fn set_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn set_gpu_attribute(&self, _: u64, _: u64, _: u32, _: u32) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
 

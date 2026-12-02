@@ -241,6 +241,39 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSetGpuMemoryAttribute (0x80) on the first page of the data segment:
+// X20 is the Result of the set, W21 the attribute from svcQueryMemory, X22
+// the Result of the clear, and X23 the Result for the mask of Uncached.
+guest_program!(
+    set_gpu_attribute,
+    "    movz x19, #0x800, lsl #16",
+    "    movk x19, #0x3000        // NRO_DATA_VA",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x20",
+    "    mov  x3, #0x20",
+    "    svc  #0x80",
+    "    mov  x20, x0",
+    "    sub  sp, sp, #0x30",
+    "    mov  x0, sp",
+    "    mov  x2, x19",
+    "    svc  #0x06",
+    "    ldr  w21, [sp, #0x14]    // MemoryAttribute",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x20",
+    "    mov  x3, #0",
+    "    svc  #0x80",
+    "    mov  x22, x0",
+    "    mov  x0, x19",
+    "    mov  x1, #0x1000",
+    "    mov  x2, #0x8",
+    "    mov  x3, #0",
+    "    svc  #0x80",
+    "    mov  x23, x0",
+    "    svc  #0x07",
+);
+
 guest_program!(
     make_uncached,
     "    movz x0, #0x800, lsl #16",
@@ -2250,6 +2283,15 @@ mod needs_vm {
         // ResultSuccess, InvalidCurrentMemory, the PermissionLocked
         // attribute, then InvalidCombination.
         assert_eq!(registers.x[20..24], [0, 0xd401, 0x10, 0xe801]);
+    }
+
+    #[test]
+    fn set_gpu_memory_attribute_sets_gpu_accessible() {
+        let run = run_nro(&nro(super::set_gpu_attribute())).unwrap();
+        let registers = run.result.unwrap();
+        // ResultSuccess, GpuAccessible, ResultSuccess, then
+        // InvalidCombination.
+        assert_eq!(registers.x[20..24], [0, 0x20, 0, 0xe801]);
     }
 
     #[test]

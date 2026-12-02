@@ -39,7 +39,15 @@ pub const ATTRIBUTE_IPC_LOCKED: u32 = 1 << 1;
 pub const ATTRIBUTE_DEVICE_SHARED: u32 = 1 << 2;
 pub const ATTRIBUTE_UNCACHED: u32 = 1 << 3;
 pub const ATTRIBUTE_PERMISSION_LOCKED: u32 = 1 << 4;
+/// Bit 5: the GPU can use the memory, in Lichii's name (svc_types.h,
+/// MemoryAttribute::GpuAccessible). svcSetGpuMemoryAttribute sets it.
+pub const ATTRIBUTE_GPU_ACCESSIBLE: u32 = 1 << 5;
 const ATTRIBUTE_ALL: u32 = 0x7f;
+
+/// The attributes that svcSetMemoryAttribute and svcSetGpuMemoryAttribute
+/// set: Lichii's KMemoryAttribute::SetMask (k_memory_block.h).
+const ATTRIBUTE_SET_MASK: u32 =
+    ATTRIBUTE_UNCACHED | ATTRIBUTE_PERMISSION_LOCKED | ATTRIBUTE_GPU_ACCESSIBLE;
 
 /// MemoryState bit 8: svcSetMemoryPermission can change the permission.
 const FLAG_CAN_REPROTECT: u32 = 1 << 8;
@@ -557,19 +565,53 @@ impl MemoryMap {
         if mask & ATTRIBUTE_PERMISSION_LOCKED != value & ATTRIBUTE_PERMISSION_LOCKED {
             return Err(RESULT_INVALID_COMBINATION);
         }
+        self.change_attribute(address, end, mask, value)
+    }
+
+    /// svcSetGpuMemoryAttribute ([S2]): sets GpuAccessible in `mask` to its
+    /// value in `value` for `size` bytes at `address`, or gives the Result
+    /// code of the error. The checks are those of Lichii (svc.cpp, svc
+    /// 0x80; k_page_table_base.cpp, SetMemoryAttribute): the address and
+    /// the size, a mask and a value with only GpuAccessible, then the range
+    /// and its state, as for Uncached.
+    pub fn set_gpu_attribute(
+        &mut self,
+        address: u64,
+        size: u64,
+        mask: u32,
+        value: u32,
+    ) -> Result<(), u32> {
+        let end = check_address_and_size(address, size)?;
+        if mask | value != mask || mask & !ATTRIBUTE_GPU_ACCESSIBLE != 0 {
+            return Err(RESULT_INVALID_COMBINATION);
+        }
+        self.change_attribute(address, end, mask, value)
+    }
+
+    /// Sets the attributes in `mask` to their values in `value` from
+    /// `address` to `end`, if the range is in the map, its state allows the
+    /// change, and it has no attribute other than those that the calls set
+    /// and DeviceShared (Lichii k_page_table_base.cpp, SetMemoryAttribute).
+    fn change_attribute(
+        &mut self,
+        address: u64,
+        end: u64,
+        mask: u32,
+        value: u32,
+    ) -> Result<(), u32> {
         if !self.contains(address, end) {
             return Err(RESULT_INVALID_CURRENT_MEMORY);
         }
         let mut state = 0;
-        if mask & ATTRIBUTE_UNCACHED != 0 {
+        if mask & (ATTRIBUTE_UNCACHED | ATTRIBUTE_GPU_ACCESSIBLE) != 0 {
             state |= FLAG_CAN_CHANGE_ATTRIBUTE;
         }
         if mask & ATTRIBUTE_PERMISSION_LOCKED != 0 {
             state |= FLAG_CAN_PERMISSION_LOCK;
         }
-        // The attributes that the call sets, and DeviceShared, may be set
+        // The attributes that the calls set, and DeviceShared, may be set
         // and may differ between the parts. No other attribute is allowed.
-        let ignored = changeable | ATTRIBUTE_DEVICE_SHARED;
+        let ignored = ATTRIBUTE_SET_MASK | ATTRIBUTE_DEVICE_SHARED;
         let check = RangeCheck {
             state_mask: state,
             state,
@@ -1380,6 +1422,44 @@ mod tests {
             .unwrap();
         assert_eq!(heap.query(0x1000_0000).attribute, 0);
         assert_eq!(range(&heap, 0x1000_0000), (0x1000_0000, 0x2000));
+    }
+
+    /// GpuAccessible sets and clears on memory that can change its
+    /// attributes, and only it.
+    #[test]
+    fn set_gpu_attribute_sets_and_clears_gpu_accessible() {
+        let mut heap = MemoryMap::new(SPACE, REGIONS);
+        heap.map(
+            0x1000_0000,
+            0x2000,
+            MemoryState::NORMAL,
+            Permission::READ_WRITE,
+        );
+        let gpu = ATTRIBUTE_GPU_ACCESSIBLE;
+        heap.set_gpu_attribute(0x1000_0000, 0x1000, gpu, gpu)
+            .unwrap();
+        assert_eq!(heap.query(0x1000_0000).attribute, 0x20);
+        // svcSetMemoryAttribute ignores GpuAccessible in the range.
+        heap.set_attribute(0x1000_0000, 0x2000, ATTRIBUTE_UNCACHED, 0)
+            .unwrap();
+        heap.set_gpu_attribute(0x1000_0000, 0x1000, gpu, 0).unwrap();
+        assert_eq!(heap.query(0x1000_0000).attribute, 0);
+        assert_eq!(
+            heap.set_gpu_attribute(0x1000_0000, 0x1000, ATTRIBUTE_UNCACHED, 0),
+            Err(RESULT_INVALID_COMBINATION)
+        );
+        assert_eq!(
+            heap.set_gpu_attribute(0x1000_0000, 0x1000, 0, gpu),
+            Err(RESULT_INVALID_COMBINATION)
+        );
+        assert_eq!(
+            heap.set_gpu_attribute(0x1000_0001, 0x1000, gpu, gpu),
+            Err(RESULT_INVALID_ADDRESS)
+        );
+        assert_eq!(
+            heap.set_gpu_attribute(0x1000_2000, 0x1000, gpu, gpu),
+            Err(RESULT_INVALID_CURRENT_MEMORY)
+        );
     }
 
     /// Eden ignores PermissionLocked when it compares the parts, so a lock
