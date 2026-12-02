@@ -636,9 +636,7 @@ impl GraphicsSupervisor {
     }
 
     /// Commands 4 and 101: Lichii gives success and no output (nx2_gsv.h,
-    /// INx2GraphicsSystemSession::Stub), and calls 4 Boot as a guess. The
-    /// program calls 4 first, after svcGetInfo RemoteMemoryUsage and
-    /// RemoteMemoryUsagePeak.
+    /// INx2GraphicsSystemSession::Stub), and calls 4 Boot as a guess.
     fn no_output(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("GraphicsSupervisor {}", request.command);
         undocumented(context, &call, Vec::new())
@@ -1247,6 +1245,12 @@ impl GpuSession {
             .clone()
             .find(|id| !state.devices.contains(id))
         else {
+            drop(state);
+            context.warn(
+                "GpuSession 41 has no public documentation; Smac gives OutOfResource when all \
+                 the IDs are used, as Lichii does"
+                    .to_string(),
+            );
             return Ok(Reply::with_result(RESULT_OUT_OF_RESOURCE));
         };
         state.devices.insert(id);
@@ -2240,6 +2244,7 @@ mod tests {
         }
         let reply = Session::invoke(&mut gpu, &mut context, &create(0)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_OUT_OF_RESOURCE));
+        assert_eq!(context.warnings.len(), 64);
         let error = Session::invoke(&mut gpu, &mut context, &create(1)).unwrap_err();
         assert_eq!(
             error.to_string(),
