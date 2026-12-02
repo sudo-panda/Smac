@@ -140,6 +140,11 @@ fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<
 }
 
 impl Applet {
+    /// What the graphics supervisor of the applet shares with the kernel.
+    pub fn graphics(&self) -> &Graphics {
+        &self.graphics
+    }
+
     /// Puts the console in docked mode, or in handheld mode.
     pub fn set_docked(&self, docked: bool) {
         self.lock().handheld = !docked;

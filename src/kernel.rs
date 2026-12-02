@@ -801,8 +801,9 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, appletOE, hid with its update task,
-    /// nfp:user with the task of its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, appletOE with the vertical sync task of
+    /// its graphics, hid with its update task, nfp:user with the task of
+    /// its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -813,10 +814,10 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
-        let nvmap = crate::nvdrv::Nvmap::default();
-        let applet = crate::am::Applet::new(crate::gsv::Graphics {
-            nvmap: nvmap.clone(),
-        });
+        let graphics = crate::gsv::Graphics::default();
+        let nvmap = graphics.nvmap.clone();
+        let vsync_task = graphics.vsync.task();
+        let applet = crate::am::Applet::new(graphics);
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
@@ -879,6 +880,7 @@ impl<M: UserMemory> Kernel<M> {
         kernel.add_periodic_task(hid::UPDATE_PERIOD, hid_task);
         kernel.add_periodic_task(crate::nfp::READER_PERIOD, nfp_task);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
+        kernel.add_periodic_task(compositor::VSYNC_PERIOD, vsync_task);
         kernel
     }
 
@@ -2659,6 +2661,19 @@ mod tests {
         kernel.run_due_tasks(late).unwrap();
         assert_eq!(kernel.memory.updates.borrow().len(), 2);
         assert_eq!(kernel.next_task(), Some(late + period));
+    }
+
+    /// The vertical sync task of the kernel signals the vsync events of the
+    /// graphics of the applet.
+    #[test]
+    fn the_vertical_sync_signals_the_vsync_events() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        let event = kernel.events.create();
+        kernel.applet.graphics().vsync.add(event);
+        kernel
+            .run_due_tasks(Instant::now() + compositor::VSYNC_PERIOD)
+            .unwrap();
+        assert!(kernel.events.is_signaled(event));
     }
 
     fn pattern(size: usize) -> Vec<u8> {

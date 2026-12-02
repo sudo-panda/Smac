@@ -13,14 +13,47 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
+use crate::kernel::{Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
 use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
-/// objects of nvdrv.
+/// objects of nvdrv, and the events of the vertical sync.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
+    pub vsync: Vsync,
+}
+
+/// The events that the kernel signals at each vertical sync of the
+/// display: the native events of the vi2 sessions that fire on each
+/// vertical sync (Lichii nx2_gsv.h, SetVsyncSlot).
+#[derive(Clone, Default)]
+pub struct Vsync(Arc<Mutex<Vec<EventId>>>);
+
+impl Vsync {
+    /// Adds `event`, if it is not in the list.
+    pub fn add(&self, event: EventId) {
+        let mut events = self.lock();
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+
+    /// The task that signals the events, for each vertical sync.
+    pub fn task(&self) -> Task {
+        let vsync = self.clone();
+        Box::new(move |context: &mut TaskContext<'_>| {
+            for &event in vsync.lock().iter() {
+                context.signal_event(event);
+            }
+            Ok(())
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<EventId>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// The GraphicsSupervisor session of the application.
@@ -191,7 +224,7 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 305",
             "a vi2 session",
-            Box::new(Vi2Session),
+            Box::new(Vi2Session::new(self.graphics.vsync.clone())),
         )
     }
 
@@ -620,7 +653,16 @@ impl Service for GpuSession {
 /// The TIPC session of vi2, the display service of the Switch 2, from
 /// GraphicsSupervisor 305. Its commands have no public documentation;
 /// Lichii describes them (nx2_gsv.h, INx2Vi2Session).
-pub struct Vi2Session;
+#[derive(Default)]
+pub struct Vi2Session {
+    vsync: Vsync,
+    /// The native event of each slot, which the first use creates.
+    native_events: [Option<EventId>; NATIVE_EVENTS],
+}
+
+/// The number of native event slots of a vi2 session (Lichii nx2_gsv.h,
+/// m_native_events).
+const NATIVE_EVENTS: usize = 8;
 
 /// The number of timestamp recorders that Lichii gives (nx2_gsv.h,
 /// GetTimestampRecorderCount).
@@ -631,6 +673,55 @@ const TIMESTAMP_RECORDERS: u32 = 7;
 const LAYER_BUFFER_SLOTS: u64 = 0x7fff;
 
 impl Vi2Session {
+    /// A session whose native events fire with `vsync`.
+    pub fn new(vsync: Vsync) -> Vi2Session {
+        Vi2Session {
+            vsync,
+            ..Vi2Session::default()
+        }
+    }
+
+    /// Command 31 (AcquireNativeEvent in Lichii): takes a u32 slot below 8
+    /// and gives a copy handle to the event of the slot. Lichii says that
+    /// commands 261 to 272 bind a slot to a source of display events, and
+    /// that a slot that is not bound fires on each vertical sync
+    /// (nx2_gsv.h). Smac signals the event at each vertical sync of the
+    /// kernel.
+    fn acquire_native_event(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let slot = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 31 with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        let event = self.native_events.get_mut(slot as usize).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "Vi2Session 31 with slot {slot}, not below {NATIVE_EVENTS}"
+            ))
+        })?;
+        let event = *event.get_or_insert_with(|| {
+            let event = context.create_event();
+            self.vsync.add(event);
+            event
+        });
+        context.warn(
+            "Vi2Session 31 has no public documentation of its arguments and output; \
+             Smac gives an event that fires at each vertical sync, as Lichii does"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
     fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         handshake(context, request, "Vi2Session")
     }
@@ -723,6 +814,11 @@ impl Service for Vi2Session {
             id: 11,
             name: "Unknown11",
             handler: Vi2Session::command_11,
+        },
+        Command {
+            id: 31,
+            name: "AcquireNativeEvent (Lichii's name)",
+            handler: Vi2Session::acquire_native_event,
         },
         Command {
             id: 51,
@@ -983,14 +1079,43 @@ mod tests {
     fn vi2_command_11_gives_new_events() {
         let mut context = TestContext::default();
         for event in [0, 1] {
-            let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(11)).unwrap();
+            let reply =
+                Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(11)).unwrap();
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
         }
         assert_eq!(context.events, [false, false]);
         for command in [51, 101, 111, 201, 251] {
-            let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(command)).unwrap();
+            let reply =
+                Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(command)).unwrap();
             assert_eq!(reply.data, [0; 128]);
         }
+    }
+
+    /// A native event slot has one event, which fires with the vertical
+    /// sync.
+    #[test]
+    fn native_events_fire_at_each_vertical_sync() {
+        let mut context = TestContext::default();
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        for (slot, event) in [(0, 0), (7, 1), (0, 0)] {
+            let request = Request {
+                data: u32::to_le_bytes(slot).to_vec(),
+                ..tipc(31)
+            };
+            let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
+        }
+        assert_eq!(*vsync.lock(), [EventId(0), EventId(1)]);
+        let slot_8 = Request {
+            data: 8_u32.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        let error = Session::invoke(&mut vi2, &mut context, &slot_8).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: Vi2Session 31 with slot 8, not below 8"
+        );
     }
 
     #[test]
@@ -1000,9 +1125,9 @@ mod tests {
             data: 7_u64.to_le_bytes().to_vec(),
             ..tipc(212)
         };
-        let reply = Session::invoke(&mut Vi2Session, &mut context, &layer).unwrap();
+        let reply = Session::invoke(&mut Vi2Session::default(), &mut context, &layer).unwrap();
         assert_eq!(reply.data, 0x7fff_u64.to_le_bytes());
-        assert!(Session::invoke(&mut Vi2Session, &mut context, &tipc(212)).is_err());
+        assert!(Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(212)).is_err());
     }
 
     #[test]
