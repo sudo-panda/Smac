@@ -118,6 +118,8 @@ pub struct NvDrv {
     allocated_gpfifos: BTreeSet<u32>,
     /// The classes of the objects of each channel file (ALLOC_OBJ_CTX).
     channel_objects: BTreeMap<u32, BTreeSet<u32>>,
+    /// The user data of each channel file (SET_USER_DATA).
+    channel_user_data: BTreeMap<u32, u64>,
     devices: BTreeMap<u32, Device>,
     next_fd: u32,
     /// The events of QueryEvent, by file and event ID.
@@ -150,6 +152,7 @@ pub fn session(graphics: &Graphics) -> NvDrv {
         channel_syncpoints: BTreeMap::new(),
         allocated_gpfifos: BTreeSet::new(),
         channel_objects: BTreeMap::new(),
+        channel_user_data: BTreeMap::new(),
         devices: BTreeMap::new(),
         next_fd: 0,
         events: BTreeMap::new(),
@@ -378,6 +381,11 @@ const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
 /// (Switchbrew NV_services): 24 bytes, read and write.
 const SET_ERROR_NOTIFIER: u32 = 0xc018_480c;
 
+/// NVGPU_IOCTL_CHANNEL_SET_USER_DATA and GET_USER_DATA of the channel
+/// devices (Switchbrew NV_services): 8 bytes, write and read.
+const SET_USER_DATA: u32 = 0x4008_4714;
+const GET_USER_DATA: u32 = 0x8008_4715;
+
 /// The engine object classes of the GPU characteristics: 2D, 3D
 /// (AMPERE_B), compute (AMPERE_COMPUTE_B), inline to memory, DMA copy
 /// (AMPERE_DMA_COPY_B) and GPFIFO (AMPERE_CHANNEL_GPFIFO_A).
@@ -602,6 +610,19 @@ impl NvDrv {
             // Smac makes no errors, so it does not keep the memory; Eden
             // also only gives success.
             (Device::NvhostGpu, None) if number == SET_ERROR_NOTIFIER => NV_SUCCESS,
+            // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
+            // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
+            // SetClientData and GetClientData).
+            (Device::NvhostGpu, None) if number == SET_USER_DATA => {
+                let data = u64::from_le_bytes(argument[0..8].try_into().unwrap());
+                self.channel_user_data.insert(fd, data);
+                NV_SUCCESS
+            }
+            (Device::NvhostGpu, None) if number == GET_USER_DATA => {
+                let data = self.channel_user_data.get(&fd).copied().unwrap_or(0);
+                argument.copy_from_slice(&data.to_le_bytes());
+                NV_SUCCESS
+            }
             (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                 self.bind_channel_to_group(fd, &argument)?
             }
@@ -1384,6 +1405,37 @@ mod tests {
         let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         assert_eq!(context.regions[2].1, [7; 24]);
+    }
+
+    /// A channel keeps its user data.
+    #[test]
+    fn a_channel_keeps_its_user_data() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        context
+            .regions
+            .push((0x2000, 0x1234_5678_9abc_u64.to_le_bytes().to_vec()));
+        context.regions.push((0x3000, vec![0xee; 8]));
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let ioctl = |number: u32| {
+            let mut data = 0_u32.to_le_bytes().to_vec();
+            data.extend(number.to_le_bytes());
+            Request {
+                message_type: 4,
+                command: 1,
+                data,
+                sends: vec![buffer(0x2000, 8)],
+                receives: vec![buffer(0x3000, 8)],
+                ..Request::default()
+            }
+        };
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl(GET_USER_DATA)).unwrap();
+        assert_eq!(context.regions[2].1, [0; 8]);
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl(SET_USER_DATA)).unwrap();
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl(GET_USER_DATA)).unwrap();
+        assert_eq!(context.regions[2].1, 0x1234_5678_9abc_u64.to_le_bytes());
     }
 
     /// A channel has one object of each class of the GPU.
