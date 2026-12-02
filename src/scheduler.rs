@@ -81,6 +81,23 @@ impl Scheduler {
         self.threads.get(&id).map(|thread| thread.state)
     }
 
+    /// Gives a thread `priority`. A runnable thread goes behind the other
+    /// runnable threads of its new priority, as in Eden
+    /// (KPriorityQueue::ChangePriority). The same priority changes
+    /// nothing (Eden KThread::RestorePriority).
+    pub fn set_priority(&mut self, id: ThreadId, priority: u8) {
+        assert!(priority <= LOWEST_PRIORITY);
+        if self.threads[&id].priority == priority {
+            return;
+        }
+        let queued = self.take_queue_position();
+        let thread = self.threads.get_mut(&id).expect("a thread of the process");
+        thread.priority = priority;
+        if thread.state == State::Runnable {
+            thread.queued = queued;
+        }
+    }
+
     pub fn priority(&self, id: ThreadId) -> Option<u8> {
         self.threads.get(&id).map(|thread| thread.priority)
     }
@@ -255,6 +272,29 @@ mod tests {
         let mut scheduler = started(&[(3, 0x2c, 0), (4, 0x2c, 2)]);
         scheduler.set_core(ThreadId(3), 2);
         assert_eq!(scheduler.take_next(2), Some(ThreadId(4)));
+    }
+
+    /// A runnable thread that gets a higher priority than the running
+    /// thread of its core preempts it, behind the threads of its new
+    /// priority.
+    #[test]
+    fn a_new_priority_can_preempt() {
+        let mut scheduler = started(&[(1, 0x2c, 0), (2, 0x30, 0), (3, 0x20, 0)]);
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(3)));
+        scheduler.stop_running(0, State::Waiting);
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
+        assert!(!scheduler.should_preempt(0));
+        scheduler.set_priority(ThreadId(2), 0x2b);
+        assert!(scheduler.should_preempt(0));
+        assert_eq!(scheduler.priority(ThreadId(2)), Some(0x2b));
+    }
+
+    /// The same priority keeps the place of a runnable thread.
+    #[test]
+    fn the_same_priority_keeps_the_queue() {
+        let mut scheduler = started(&[(1, 0x2c, 0), (2, 0x2c, 0)]);
+        scheduler.set_priority(ThreadId(1), 0x2c);
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
     }
 
     #[test]

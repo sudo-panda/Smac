@@ -207,6 +207,10 @@ pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 /// code.
 pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
 
+/// svcSetThreadPriority (`svc 0xd` in libnx svc.s). W0 is the thread
+/// handle and W1 the priority. W0 returns a Result code.
+pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
+
 /// svcGetThreadId (`svc 0x25` in libnx svc.s). W1 is the thread handle. W0
 /// returns a Result code, and X1 the thread ID.
 pub const SVC_GET_THREAD_ID: u16 = 0x25;
@@ -584,6 +588,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_START_THREAD => "StartThread",
         SVC_GET_THREAD_PRIORITY => "GetThreadPriority",
         SVC_GET_THREAD_ID => "GetThreadId",
+        SVC_SET_THREAD_PRIORITY => "SetThreadPriority",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
@@ -1651,6 +1656,29 @@ impl<M: UserMemory> Kernel<M> {
         reply(vcpu, RESULT_SUCCESS)
     }
 
+    /// svcSetThreadPriority, with the checks of Eden in their order
+    /// (svc_thread.cpp, SetThreadPriority): a priority of 0 to 0x3f and of
+    /// the priority mask (InvalidPriority), then a thread handle
+    /// (InvalidHandle). The thread can then preempt the thread of its core,
+    /// or the thread of a higher priority on its core can preempt it.
+    /// Smac has no priority inheritance, so the base priority is the
+    /// priority.
+    fn set_thread_priority(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let priority = vcpu.reg(Reg::x(1))? as u32;
+        if priority > u32::from(LOWEST_PRIORITY) || self.settings.priority_mask & 1 << priority == 0
+        {
+            return reply(vcpu, RESULT_INVALID_PRIORITY);
+        }
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        self.scheduler.set_priority(id, priority as u8);
+        let home = self.scheduler.core(id).unwrap();
+        self.wake_core(home);
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
     /// The ID of a thread: its `ThreadId`, which is unique in the process.
     /// Ryujinx (Syscall.cs, GetThreadId) gives InvalidHandle for a handle
     /// that is not a thread.
@@ -2088,6 +2116,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
             SVC_GET_THREAD_ID => self.get_thread_id(vcpu, core)?,
+            SVC_SET_THREAD_PRIORITY => self.set_thread_priority(vcpu, core)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),

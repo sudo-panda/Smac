@@ -1252,6 +1252,102 @@ guest_program!(
     "    svc  #0x0a",
 );
 
+// svcSetThreadPriority (0xd): W0 the thread, W1 the priority. The main
+// thread (priority 0x2c, core 0) starts a thread of priority 0x2d on core
+// 0, which sets a flag. Then it gives itself priority 0x2e: the other
+// thread runs at once, so the main thread sees the flag after the svc,
+// with no wait. Then GetThreadPriority, and the errors: priority 0x40, the
+// kernel priority 3, and a handle that is not in the table.
+guest_program!(
+    set_thread_priority,
+    "    movz x19, #0x20, lsl #32 // the heap: the flag",
+    "    str  xzr, [x19]",
+    "    adr  x1, 1f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2d",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000         // CUR_THREAD_HANDLE",
+    "    mov  w1, #0x2e",
+    "    svc  #0x0d",
+    "    mov  x20, x0",
+    "    ldr  x21, [x19]          // the flag, with no wait",
+    "    movz x1, #0xffff, lsl #16",
+    "    movk x1, #0x8000",
+    "    svc  #0x0c",
+    "    mov  x22, x1",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000",
+    "    mov  w1, #0x40",
+    "    svc  #0x0d",
+    "    mov  x23, x0",
+    "    movz x0, #0xffff, lsl #16",
+    "    movk x0, #0x8000",
+    "    mov  w1, #3",
+    "    svc  #0x0d",
+    "    mov  x24, x0",
+    "    mov  w0, #0x1234",
+    "    mov  w1, #0x30",
+    "    svc  #0x0d",
+    "    mov  x25, x0",
+    "    svc  #0x07",
+    "1:  mov  x9, #1",
+    "    stlr x9, [x0]",
+    "    svc  #0x0a",
+);
+
+// The main thread (core 0) raises a runnable thread of core 1 above the
+// thread that core 1 runs. A (priority 0x2c, core 1) marks that it runs,
+// then spins until a flag is set. B (priority 0x3f, core 1) sets the flag.
+// The main thread waits until A runs, starts B, and gives B priority
+// 0x20: core 1 must stop A for B, or A spins for ever.
+guest_program!(
+    raise_a_thread_of_another_core,
+    "    movz x19, #0x20, lsl #32 // the heap: [0] A runs, [8] the flag",
+    "    stp  xzr, xzr, [x19]",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "1:  ldar x9, [x19]",
+    "    cbz  x9, 1b",
+    "    adr  x1, 4f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x20, lsl #12",
+    "    mov  w4, #0x3f",
+    "    mov  w5, #1",
+    "    svc  #0x08",
+    "    mov  w20, w1             // B",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    mov  w0, w20",
+    "    mov  w1, #0x20",
+    "    svc  #0x0d",
+    "    mov  x21, x0",
+    "    add  x10, x19, #8",
+    "5:  ldar x9, [x10]",
+    "    cbz  x9, 5b",
+    "    svc  #0x07",
+    "2:  mov  x9, #1             // A",
+    "    stlr x9, [x0]",
+    "    add  x10, x0, #8",
+    "3:  ldar x9, [x10]",
+    "    cbz  x9, 3b",
+    "    svc  #0x0a",
+    "4:  mov  x9, #1             // B",
+    "    add  x10, x0, #8",
+    "    stlr x9, [x10]",
+    "    svc  #0x0a",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs; then svcCreateThread with the
@@ -2542,6 +2638,24 @@ mod needs_vm {
         assert_eq!(x[19], 1);
         assert_eq!(x[22], x[21]);
         assert_ne!(x[21], 0);
+    }
+
+    /// A thread that lowers its priority below a runnable thread of its
+    /// core lets that thread run at once. The errors of Eden:
+    /// InvalidPriority (0xe001) and InvalidHandle (0xe401).
+    #[test]
+    fn set_thread_priority_lets_a_thread_of_a_higher_priority_run() {
+        let run = run_nro(&nro(super::set_thread_priority())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[20..26], [0, 1, 0x2e, 0xe001, 0xe001, 0xe401]);
+    }
+
+    /// A runnable thread that gets a higher priority than the running
+    /// thread of its core, from another core, preempts it at once.
+    #[test]
+    fn a_raised_thread_preempts_the_thread_of_its_core() {
+        let run = run_nro(&nro(super::raise_a_thread_of_another_core())).unwrap();
+        assert_eq!(run.result.unwrap().x[21], 0);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority
