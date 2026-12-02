@@ -315,6 +315,20 @@ impl CommonStateGetter {
         })
     }
 
+    /// SetCpuBoostMode (66, [6.0.0+]): a u32 CpuBoostMode (libnx
+    /// ApmCpuBoostMode: normal, fast load, or power saving). Eden passes it
+    /// to apm:sys, which changes the clocks of the console
+    /// (common_state_getter.cpp). Smac does not emulate the clocks, so the
+    /// mode changes nothing.
+    fn set_cpu_boost_mode(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<4>(request, "ICommonStateGetter SetCpuBoostMode")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled (900,
     /// [11.0.0+]): no input or output. Eden keeps the setting for the next
     /// program that the application starts (common_state_getter.cpp).
@@ -345,6 +359,11 @@ impl Service for CommonStateGetter {
             id: 9,
             name: "GetCurrentFocusState",
             handler: CommonStateGetter::get_current_focus_state,
+        },
+        Command {
+            id: 66,
+            name: "SetCpuBoostMode",
+            handler: CommonStateGetter::set_cpu_boost_mode,
         },
         Command {
             id: 900,
@@ -717,6 +736,19 @@ mod tests {
         assert!(
             Session::invoke(&mut controller, &mut TestContext::default(), &request(16)).is_err()
         );
+    }
+
+    #[test]
+    fn the_cpu_boost_mode_takes_a_u32() {
+        let mut getter = CommonStateGetter::new(Applet::default());
+        let fast_load = Request {
+            data: 1_u32.to_le_bytes().to_vec(),
+            ..request(66)
+        };
+        let reply = Session::invoke(&mut getter, &mut TestContext::default(), &fast_load).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let error = Session::invoke(&mut getter, &mut TestContext::default(), &request(66));
+        assert!(error.is_err());
     }
 
     #[test]
