@@ -82,6 +82,18 @@ pub mod compositor;
 pub mod renderer;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod egui_painter;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod egui_input;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod gui;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod run;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod window;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -109,6 +121,8 @@ pub mod profile;
 pub mod gamepads;
 
 pub mod data_dir;
+
+pub mod config;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nvdrv;

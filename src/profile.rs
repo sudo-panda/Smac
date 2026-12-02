@@ -65,6 +65,9 @@ const DEVICES: [(DeviceKind, &str); 2] = [
     (DeviceKind::Gamepad, "gamepad"),
 ];
 
+/// The names of the built-in profiles.
+pub const BUILT_IN: [&str; 2] = ["keyboard", "gamepad"];
+
 /// The longest name of a profile.
 const NAME_LENGTH: usize = 64;
 
@@ -284,6 +287,42 @@ impl Profiles {
             .and_then(|()| fs::write(&path, text))
             .map_err(|error| format!("{}: {error}", path.display()))
     }
+
+    /// The names of the profiles: the built-in profiles and the profile
+    /// files, by name without regard to case.
+    pub fn names(&self) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = BUILT_IN.iter().map(|name| name.to_string()).collect();
+        let bad = |error: std::io::Error| format!("{}: {error}", self.folder.display());
+        let entries = match fs::read_dir(&self.folder) {
+            Ok(entries) => entries.collect::<Result<Vec<_>, _>>().map_err(bad)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(bad(error)),
+        };
+        for entry in entries {
+            let path = entry.path();
+            let name = path.file_stem().and_then(|stem| stem.to_str());
+            let is_toml = path
+                .extension()
+                .is_some_and(|extension| extension == "toml");
+            // macOS file names are the same without regard to case, so
+            // "Keyboard.toml" is the file of the profile "keyboard".
+            if let Some(name) = name.filter(|name| is_toml && check_name(name).is_ok())
+                && !names.iter().any(|known| known.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+        Ok(names)
+    }
+
+    /// Deletes the profile file `name`. A built-in profile that the file
+    /// replaced is the profile `name` again.
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        check_name(name)?;
+        let path = self.path(name);
+        fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))
+    }
 }
 
 /// The settings of a player.
@@ -451,6 +490,26 @@ mod tests {
         for bad in ["0", "9", "01", "+1", " 1", "one"] {
             assert!(player_number(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn profiles_can_be_listed_and_deleted() {
+        let folder = data_dir("list");
+        let profiles = Profiles::new(&folder);
+        assert_eq!(profiles.names().unwrap(), ["gamepad", "keyboard"]);
+        let keyboard = profiles.load("keyboard").unwrap();
+        profiles.save("Zelda pad", &keyboard).unwrap();
+        profiles.save("Keyboard", &keyboard).unwrap();
+        fs::write(folder.join("profiles/notes.txt"), "not a profile").unwrap();
+        assert_eq!(
+            profiles.names().unwrap(),
+            ["gamepad", "keyboard", "Zelda pad"]
+        );
+        profiles.delete("Zelda pad").unwrap();
+        profiles.delete("Keyboard").unwrap();
+        assert_eq!(profiles.names().unwrap(), ["gamepad", "keyboard"]);
+        assert!(profiles.load("keyboard").is_ok());
+        assert!(profiles.delete("gamepad").is_err());
     }
 
     #[test]

@@ -60,6 +60,22 @@ to a PNG file in the folder, `frame-000001.png` and on, and prints the
 SHA-256 hash of its RGBA pixels. The PNG files are not compressed: a 1280
 by 720 frame takes 3.7 MB.
 
+## Settings window
+
+```sh
+cargo run --bin smac-gui
+```
+
+`smac-gui` opens a window with the settings: a page for each player (its
+profile, controller type, gamepad and bindings; "Bind" waits for the next
+key, mouse button or gamepad input, and Escape stops the wait), and a
+page for the games folder, whose games run in the same window. While a
+game runs, F1 shows or hides the settings, and the keys go to the game
+while the settings are hidden. The settings are the files that the next
+section describes: the window edits `input.toml`, and game configs in
+`games/` stay as files. The games folder is in `config.toml` in the data
+folder. The clipboard of macOS is not connected yet.
+
 ## Controls
 
 At the start, player 1 has a Pro Controller with the default keyboard

@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 cc = "1.12.0"
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
@@ -25,14 +26,17 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 
-# The window: winit, and Metal through the objc2 bindings.
+# The window: winit, egui, and Metal through the objc2 bindings.
 [target.'cfg(target_os = "macos")'.dependencies]
+egui = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = ["std", "NSResponder", "NSView", "objc2-quartz-core"] }
 objc2-foundation = { workspace = true, features = ["std", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, features = [
     "std",
     "MTLAllocation",
+    "MTLArgument",
+    "MTLBuffer",
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
@@ -44,6 +48,7 @@ objc2-metal = { workspace = true, features = [
     "MTLRenderPass",
     "MTLRenderPipeline",
     "MTLResource",
+    "MTLSampler",
     "MTLTexture",
     "MTLTypes",
 ] }

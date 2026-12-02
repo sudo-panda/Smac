@@ -78,6 +78,18 @@ const BUTTONS: [(Button, &str, u32); 20] = [
     (Button::RightSr, "right_sr", 27),
 ];
 
+/// The inputs of the controller: the buttons, then the directions of the
+/// left and the right stick.
+pub fn targets() -> Vec<Target> {
+    let buttons = BUTTONS.iter().map(|(button, _, _)| Target::Button(*button));
+    let sticks = [Stick::Left, Stick::Right].into_iter().flat_map(|stick| {
+        DIRECTIONS
+            .iter()
+            .map(move |(direction, _)| Target::Stick(stick, *direction))
+    });
+    buttons.chain(sticks).collect()
+}
+
 /// The direction bits of the left stick: StickLLeft, StickLUp,
 /// StickLRight and StickLDown (bits 16 to 19); the right stick has the four
 /// bits after them.
@@ -631,6 +643,14 @@ mod tests {
 
     fn key(code: &str) -> HostInput {
         HostInput::Key(code.to_string())
+    }
+
+    #[test]
+    fn targets_are_the_buttons_and_the_stick_directions() {
+        let targets = targets();
+        assert_eq!(targets.len(), 20 + 8);
+        assert_eq!(targets[0], Target::Button(Button::A));
+        assert_eq!(targets[27], Target::Stick(Stick::Right, Direction::Right));
     }
 
     #[test]

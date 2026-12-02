@@ -13,6 +13,8 @@ use std::ptr::NonNull;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
+
+use crate::egui_painter::{EguiFrame, EguiPainter};
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
@@ -63,6 +65,12 @@ impl fmt::Display for RenderError {
 }
 
 impl std::error::Error for RenderError {}
+
+impl RenderError {
+    pub fn new(what: impl Into<String>) -> RenderError {
+        RenderError(what.into())
+    }
+}
 
 fn error(what: impl Into<String>) -> RenderError {
     RenderError(what.into())
@@ -229,6 +237,12 @@ impl Renderer {
             .ok_or_else(|| error(format!("no {width} by {height} texture")))
     }
 
+    /// Removes the frame: the renderer draws black under the user
+    /// interface. A command buffer that reads the frame keeps its texture.
+    pub fn clear_frame(&mut self) {
+        self.frame = None;
+    }
+
     /// Makes `pixels`, RGBA rows of a `width` by `height` frame, the frame
     /// that the renderer draws. It waits until the last draw of the frame
     /// before ends.
@@ -247,11 +261,13 @@ impl Renderer {
     }
 
     /// Encodes a draw of the frame into `target`, a texture in
-    /// `TARGET_FORMAT`, and gives the command buffer, which the caller
-    /// commits. Without a frame, the target is black.
+    /// `TARGET_FORMAT`, and of the frame of egui `ui` over it with
+    /// `painter`, and gives the command buffer, which the caller commits.
+    /// Without a frame, the target is black under the user interface.
     pub fn draw(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
+        ui: Option<(&mut EguiPainter, &EguiFrame<'_>)>,
     ) -> Result<CommandBuffer, RenderError> {
         let pass = MTLRenderPassDescriptor::renderPassDescriptor();
         let attachment = color_attachment_of_pass(&pass);
@@ -294,9 +310,21 @@ impl Renderer {
                     4,
                 );
             }
-            self.reading = Some(buffer.clone());
+        }
+        if let Some((painter, frame)) = ui {
+            let size = (target.width() as u32, target.height() as u32);
+            let painted = painter.paint(&self.device, &encoder, frame, size);
+            if painted.is_err() {
+                encoder.endEncoding();
+            }
+            painted?;
         }
         encoder.endEncoding();
+        // Only a buffer that the caller gets can be committed, and waited
+        // for.
+        if self.frame.is_some() {
+            self.reading = Some(buffer.clone());
+        }
         Ok(buffer)
     }
 }
@@ -351,7 +379,7 @@ mod tests {
             let pixels = pixels(width, height);
             renderer.set_frame(width, height, &pixels).unwrap();
             let target = renderer.new_texture(TARGET_FORMAT, width, height).unwrap();
-            let buffer = renderer.draw(&target).unwrap();
+            let buffer = renderer.draw(&target, None).unwrap();
             buffer.commit();
             buffer.waitUntilCompleted();
             let drawn = read_texture(&target, width, height);
@@ -370,7 +398,7 @@ mod tests {
             };
             renderer.set_frame(4, 4, &[0xff; 4 * 4 * 4]).unwrap();
             let target = renderer.new_texture(TARGET_FORMAT, 16, 4).unwrap();
-            let buffer = renderer.draw(&target).unwrap();
+            let buffer = renderer.draw(&target, None).unwrap();
             buffer.commit();
             buffer.waitUntilCompleted();
             let drawn = read_texture(&target, 16, 4);

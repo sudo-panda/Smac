@@ -25,13 +25,13 @@
 //! window, 1 for an error, which goes to standard error, and 2 for a bad
 //! command line.
 
-use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-type BoxError = Box<dyn Error + Send + Sync>;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use smac::run::BoxError;
 
 const USAGE: &str = "usage: smac [--seconds <n>] [--headless <folder>] <path>";
 
@@ -141,120 +141,16 @@ fn frame_writer(
     Ok((sender, writer))
 }
 
-/// Runs `program` until it ends, or until `limit`. `setup` can change the
-/// kernel before the run; its error ends the run before it starts.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn emulate(
-    program: smac::program::Program,
-    limit: Option<Duration>,
-    setup: impl FnOnce(
-        &mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>,
-    ) -> Result<(), BoxError>,
-) -> Result<(), BoxError> {
-    use smac::hv::Vm;
-    use smac::kernel::Kernel;
-    use smac::process::Process;
-    use smac::romfs::RomFs;
-    use smac::{cores, fsp};
-
-    let romfs = program.romfs.as_ref().map(RomFs::from_tree).transpose()?;
-    let vm = Vm::new()?;
-    let process = Process::new(&vm, &program.image)?;
-    let mut kernel = Kernel::new(process.memory(), program.image.settings);
-    fsp::register(kernel.registry_mut(), romfs);
-    kernel.set_debug_sink(|text| println!("{text}"));
-    setup(&mut kernel)?;
-    let (kernel, result) = cores::run(&process, kernel, limit);
-    // The kernel has the sink of the screen.
-    drop(kernel);
-    Ok(result?)
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run(options: Options) -> Result<(), BoxError> {
+    use smac::run::Controllers;
+
     // A program that does not load, or a bad input config, opens no window.
     let program = smac::program::load(&options.path)?;
-    let controllers = Controllers::load(program.program_id)?;
+    let controllers = Controllers::load(&smac::data_dir::data_dir()?, program.program_id)?;
     match options.headless {
         Some(folder) => run_headless(program, options.limit, &controllers, folder),
         None => run_windowed(program, options.limit, controllers),
-    }
-}
-
-/// The controllers of the players: docked or handheld mode, and the
-/// profile of each player that has one, from the input config in the data
-/// folder (smac::profile).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct Controllers {
-    docked: bool,
-    /// Each player with a profile, its profile, and the name of its
-    /// gamepad.
-    players: Vec<(usize, smac::profile::Profile, Option<String>)>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl Controllers {
-    /// The controllers for the program with the program ID `program_id`.
-    fn load(program_id: Option<u64>) -> Result<Controllers, BoxError> {
-        use smac::hid::ControllerType;
-        use smac::mapping::DeviceKind;
-        use smac::profile::{InputConfig, Profiles};
-
-        let data_dir = smac::data_dir::data_dir()?;
-        let config = InputConfig::load(&data_dir, program_id)?;
-        let profiles = Profiles::new(&data_dir);
-        let mut players = Vec::new();
-        for (player, settings) in config.players.iter().enumerate() {
-            let Some(settings) = settings else {
-                continue;
-            };
-            let profile = profiles.load(&settings.profile)?;
-            if profile.controller == ControllerType::Handheld && player != 0 {
-                return Err(format!(
-                    "player {} has the profile \"{}\" of a handheld controller, which only \
-                     player 1 can have",
-                    player + 1,
-                    settings.profile
-                )
-                .into());
-            }
-            if profile.controller == ControllerType::Handheld && config.docked {
-                return Err(format!(
-                    "player 1 has the profile \"{}\" of a handheld controller, which connects \
-                     only in handheld mode: set docked = false in the input config",
-                    settings.profile
-                )
-                .into());
-            }
-            if settings.device.is_some() && profile.mapping.kind != DeviceKind::Gamepad {
-                return Err(format!(
-                    "player {} has a device, but the profile \"{}\" is not a gamepad profile",
-                    player + 1,
-                    settings.profile
-                )
-                .into());
-            }
-            players.push((player, profile, settings.device.clone()));
-        }
-        Ok(Controllers {
-            docked: config.docked,
-            players,
-        })
-    }
-
-    /// Gives the players their controllers in `input`.
-    fn connect(&self, input: &smac::hid::Input) {
-        input.set_docked(self.docked);
-        for player in 0..smac::hid::PLAYERS {
-            let controller = self
-                .players
-                .iter()
-                .find(|(p, _, _)| *p == player)
-                .map(|(_, profile, _)| profile.controller);
-            input
-                .connect(player, controller)
-                .expect("load checks the players");
-        }
     }
 }
 
@@ -263,11 +159,11 @@ impl Controllers {
 fn run_headless(
     program: smac::program::Program,
     limit: Option<Duration>,
-    controllers: &Controllers,
+    controllers: &smac::run::Controllers,
     folder: PathBuf,
 ) -> Result<(), BoxError> {
     let (sender, writer) = frame_writer(folder)?;
-    let result = emulate(program, limit, |kernel| {
+    let result = smac::run::emulate(program, limit, |kernel| {
         controllers.connect(&kernel.hid_input());
         // The writer ends only after the run.
         kernel.screen().set_sink(move |frame| {
@@ -288,64 +184,46 @@ fn run_headless(
 fn run_windowed(
     program: smac::program::Program,
     limit: Option<Duration>,
-    controllers: Controllers,
+    controllers: smac::run::Controllers,
 ) -> Result<(), BoxError> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
 
     use smac::gamepads::Gamepads;
-    use smac::mapping::DeviceKind;
-    use smac::window::{self, Closed, Mailbox, Program};
+    use smac::window::{self, Closed, Program};
     use winit::event_loop::EventLoop;
-
-    let (mut keyboards, mut gamepads) = (Vec::new(), Vec::new());
-    for (player, profile, device) in &controllers.players {
-        let mapping = profile.mapping.clone();
-        match mapping.kind {
-            DeviceKind::Keyboard => keyboards.push((*player, mapping)),
-            DeviceKind::Gamepad => gamepads.push((*player, mapping, device.clone())),
-        }
-    }
 
     let event_loop = EventLoop::new()?;
     let proxy = event_loop.create_proxy();
-    let mailbox = Mailbox::default();
-    let ended = Arc::new(AtomicBool::new(false));
-    let (inputs_sender, inputs) = std::sync::mpsc::channel();
+    let keyboards = controllers.keyboards();
+    let gamepads = controllers.gamepads();
+    let run = smac::run::start(
+        program,
+        limit,
+        controllers,
+        Arc::new(move || proxy.wake_up()),
+        move |input| {
+            // The thread of the gamepads reads them while the program runs.
+            let thread: Box<dyn Any + Send> = match gamepads.is_empty() {
+                true => Box::new(()),
+                false => {
+                    let players = Gamepads::new(input.clone(), gamepads);
+                    Box::new(smac::gamepads::spawn(Arc::new(Mutex::new(players)), None)?)
+                }
+            };
+            Ok(thread)
+        },
+    );
     let side = Program {
-        mailbox: mailbox.clone(),
-        inputs,
+        mailbox: run.mailbox,
+        inputs: run.inputs,
         keyboards,
-        ended: Arc::clone(&ended),
+        ended: run.ended,
     };
-    let emulator = std::thread::spawn(move || {
-        let waker = proxy.clone();
-        // The thread of the gamepads reads them while the program runs.
-        let mut gamepad_thread = None;
-        let result = emulate(program, limit, |kernel| {
-            controllers.connect(&kernel.hid_input());
-            if !gamepads.is_empty() {
-                let players = Gamepads::new(kernel.hid_input(), gamepads);
-                gamepad_thread = Some(smac::gamepads::spawn(players)?);
-            }
-            // The window can end before the program.
-            let _ = inputs_sender.send(kernel.hid_input());
-            proxy.wake_up();
-            kernel.screen().set_sink(move |frame| {
-                mailbox.put(frame);
-                proxy.wake_up();
-            });
-            Ok(())
-        });
-        drop(gamepad_thread);
-        ended.store(true, Ordering::Release);
-        waker.wake_up();
-        result
-    });
     match window::run(event_loop, side)? {
         // The threads of the program end with the process.
         Closed::ByUser => Ok(()),
-        Closed::Ended => emulator.join().expect("the run does not panic"),
+        Closed::Ended => run.thread.join().expect("the run does not panic"),
     }
 }
 

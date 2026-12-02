@@ -14,9 +14,8 @@
 //! SDL handles gamepad events on the thread that pumps its events.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -71,7 +70,21 @@ impl Gamepads {
     /// mapping, and the name of its gamepad or none for any gamepad. They
     /// set their controllers in `input`.
     pub fn new(input: Input, players: Vec<(usize, Mapping, Option<String>)>) -> Gamepads {
-        let players = players
+        let mut gamepads = Gamepads {
+            input,
+            players: Vec::new(),
+            gamepads: Vec::new(),
+        };
+        gamepads.set_players(gamepads.input.clone(), players);
+        gamepads
+    }
+
+    /// Replaces the players with `players`, which set their controllers in
+    /// `input`, for example for the next run of a program. The gamepads
+    /// that are there go to them.
+    pub fn set_players(&mut self, input: Input, players: Vec<(usize, Mapping, Option<String>)>) {
+        self.input = input;
+        self.players = players
             .into_iter()
             .map(|(player, mapping, device)| Player {
                 player,
@@ -80,11 +93,13 @@ impl Gamepads {
                 gamepad: None,
             })
             .collect();
-        Gamepads {
-            input,
-            players,
-            gamepads: Vec::new(),
-        }
+        self.assign();
+    }
+
+    /// The names of the gamepads that are there, in the order in which
+    /// they came.
+    pub fn names(&self) -> Vec<String> {
+        self.gamepads.iter().map(|(_, name)| name.clone()).collect()
     }
 
     /// Gives the gamepads without a player to the players without a
@@ -230,8 +245,15 @@ fn axis(axis: sdl3::gamepad::Axis) -> GamepadAxis {
 }
 
 /// Starts SDL on a new thread, which gives the events of the gamepads to
-/// `gamepads` until it drops. An error of SDL at the start is an error.
-pub fn spawn(mut gamepads: Gamepads) -> Result<GamepadThread, String> {
+/// `gamepads` until it drops, and also to `observer` if there is one, for
+/// example for "press a button to bind". An error of SDL at the start is an
+/// error. SDL can start on one thread for each process (the sdl3 crate), so
+/// a program that runs several programs keeps one thread and gives it new
+/// players (Gamepads::set_players).
+pub fn spawn(
+    gamepads: Arc<Mutex<Gamepads>>,
+    observer: Option<mpsc::Sender<GamepadEvent>>,
+) -> Result<GamepadThread, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (started, start) = mpsc::channel();
     let stopping = Arc::clone(&stop);
@@ -296,7 +318,16 @@ pub fn spawn(mut gamepads: Gamepads) -> Result<GamepadThread, String> {
                     },
                     _ => continue,
                 };
-                gamepads.handle(event);
+                // The observer gets the event after the gamepads, so it sees
+                // a new gamepad in their names.
+                gamepads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .handle(event.clone());
+                if let Some(observer) = &observer {
+                    // The observer can end before the thread.
+                    let _ = observer.send(event);
+                }
             }
         })
         .map_err(|error| format!("no thread for the gamepads: {error}"))?;
@@ -416,7 +447,27 @@ mod tests {
     #[test]
     fn sdl_starts_on_its_own_thread() {
         let gamepads = Gamepads::new(Input::default(), Vec::new());
-        let thread = spawn(gamepads).unwrap();
+        let (observer, _events) = mpsc::channel();
+        let thread = spawn(Arc::new(Mutex::new(gamepads)), Some(observer)).unwrap();
         drop(thread);
+    }
+
+    /// New players get the gamepads that are there.
+    #[test]
+    fn new_players_get_the_gamepads() {
+        let mut gamepads = Gamepads::new(Input::default(), Vec::new());
+        gamepads.handle(GamepadEvent::Added {
+            id: 4,
+            name: "Pad".into(),
+        });
+        assert_eq!(gamepads.names(), ["Pad"]);
+        let input = Input::default();
+        gamepads.set_players(input.clone(), vec![(1, Mapping::default_gamepad(), None)]);
+        gamepads.handle(GamepadEvent::Button {
+            id: 4,
+            button: GamepadButton::East,
+            pressed: true,
+        });
+        assert_eq!(input.get(1).buttons, 1);
     }
 }
