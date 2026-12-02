@@ -725,6 +725,8 @@ pub struct Kernel<M> {
     entropy: Option<[u64; 4]>,
     tasks: Vec<PeriodicTask>,
     hid_input: hid::Input,
+    /// The state of the applet of appletOE.
+    applet: crate::am::Applet,
     nfc_reader: crate::nfp::Reader,
     events: Events,
     screen: Screen,
@@ -801,7 +803,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
-        crate::am::register(&mut registry, &crate::am::Applet::default());
+        let applet = crate::am::Applet::default();
+        crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
         let hid_input = hid::Input::default();
@@ -856,6 +859,7 @@ impl<M: UserMemory> Kernel<M> {
             entropy: None,
             tasks: Vec::new(),
             hid_input,
+            applet,
             nfc_reader,
             events: Events::default(),
             screen,
@@ -874,6 +878,11 @@ impl<M: UserMemory> Kernel<M> {
     /// The controller input of hid, which a host input source sets.
     pub fn hid_input(&self) -> hid::Input {
         self.hid_input.clone()
+    }
+
+    /// The applet of appletOE, whose console mode the host sets.
+    pub fn applet(&self) -> crate::am::Applet {
+        self.applet.clone()
     }
 
     /// The NFC reader of nfp:user, on which the host puts an amiibo.

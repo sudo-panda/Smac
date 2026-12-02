@@ -25,6 +25,16 @@ const MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
 /// FocusState InFocus (libnx AppletFocusState_InFocus).
 const FOCUS_STATE_IN_FOCUS: u8 = 1;
 
+/// The modes of the console. Docked: OperationMode Console (libnx
+/// AppletOperationMode_Console) and PerformanceMode Boost (libnx
+/// ApmPerformanceMode_Boost). Handheld: Handheld and Normal. Eden gives
+/// them from its docked setting (common_state_getter.cpp,
+/// apm_controller.cpp).
+const OPERATION_MODE_HANDHELD: u8 = 0;
+const OPERATION_MODE_CONSOLE: u8 = 1;
+const PERFORMANCE_MODE_NORMAL: u32 = 0;
+const PERFORMANCE_MODE_BOOST: u32 = 1;
+
 /// The Result code of ReceiveMessage when no message waits (Switchbrew
 /// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
 const RESULT_NO_MESSAGES: u32 = 0x680;
@@ -46,6 +56,7 @@ impl Default for Applet {
         Applet {
             state: Arc::new(Mutex::new(AppletState {
                 focus_state_changed: true,
+                handheld: false,
                 ..AppletState::default()
             })),
         }
@@ -57,12 +68,18 @@ struct AppletState {
     /// The events of the applet, which their first use creates.
     suspended_tick_changed: Option<EventId>,
     gpu_error_detected: Option<EventId>,
+    operation_mode_refresh: Option<EventId>,
     /// The event that is signaled while a message waits.
     message: Option<EventId>,
     /// True until ReceiveMessage gives FocusStateChanged.
     focus_state_changed: bool,
     /// False if the application turned off the FocusStateChanged message.
     focus_notification_disabled: bool,
+    /// True if the console is in handheld mode, not docked: the docked
+    /// setting of the input config (`crate::profile::InputConfig`), which
+    /// hid also follows. Docked by default, as on Eden on desktops
+    /// (settings.h, use_docked_mode).
+    handheld: bool,
 }
 
 impl AppletState {
@@ -140,6 +157,16 @@ fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<
 }
 
 impl Applet {
+    /// Puts the console in docked mode, or in handheld mode.
+    pub fn set_docked(&self, docked: bool) {
+        self.lock().handheld = !docked;
+    }
+
+    /// True in docked mode.
+    pub fn docked(&self) -> bool {
+        !self.lock().handheld
+    }
+
     fn lock(&self) -> MutexGuard<'_, AppletState> {
         self.state
             .lock()
@@ -305,6 +332,30 @@ impl CommonStateGetter {
         })
     }
 
+    /// GetOperationMode (5): the OperationMode (u8) of the console.
+    fn get_operation_mode(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mode = match self.applet.lock().handheld {
+            true => OPERATION_MODE_HANDHELD,
+            false => OPERATION_MODE_CONSOLE,
+        };
+        Ok(Reply {
+            data: vec![mode],
+            ..Reply::default()
+        })
+    }
+
+    /// GetPerformanceMode (6): the PerformanceMode (u32) of the console.
+    fn get_performance_mode(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mode = match self.applet.lock().handheld {
+            true => PERFORMANCE_MODE_NORMAL,
+            false => PERFORMANCE_MODE_BOOST,
+        };
+        Ok(Reply {
+            data: mode.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// GetCurrentFocusState (9): the FocusState (u8), always InFocus.
     fn get_current_focus_state(
         &mut self,
@@ -356,6 +407,16 @@ impl Service for CommonStateGetter {
             id: 1,
             name: "ReceiveMessage",
             handler: CommonStateGetter::receive_message,
+        },
+        Command {
+            id: 5,
+            name: "GetOperationMode",
+            handler: CommonStateGetter::get_operation_mode,
+        },
+        Command {
+            id: 6,
+            name: "GetPerformanceMode",
+            handler: CommonStateGetter::get_performance_mode,
         },
         Command {
             id: 9,
@@ -618,6 +679,21 @@ impl ApplicationFunctions {
         undocumented(context, "IApplicationFunctions 321", vec![0])
     }
 
+    /// Command 210 ([20.0.0+]): Switchbrew gives no name and no arguments.
+    /// Lichii and Eglantine give a copy handle to an event of the applet,
+    /// which they call GetOperationModeRefreshEvent as a guess, and Lichii
+    /// signals it when the operation or performance mode changes
+    /// (application_functions.cpp, lifecycle_manager.cpp). Smac does not
+    /// change the modes, so the event stays clear.
+    fn unknown_210(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "IApplicationFunctions 210 has no public documentation of its arguments and output; \
+             Smac gives an event that stays clear, as Lichii and Eglantine do"
+                .to_string(),
+        );
+        event_reply(context, &mut self.applet.lock().operation_mode_refresh)
+    }
+
     /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
     /// event that the applet signals when the GPU finds an error (Eden
     /// application_functions.cpp; one event for the applet). Smac does not
@@ -643,6 +719,11 @@ impl Service for ApplicationFunctions {
             id: 130,
             name: "GetGpuErrorDetectedSystemEvent",
             handler: ApplicationFunctions::get_gpu_error_detected_system_event,
+        },
+        Command {
+            id: 210,
+            name: "Unknown210",
+            handler: ApplicationFunctions::unknown_210,
         },
         Command {
             id: 320,
@@ -871,6 +952,23 @@ mod tests {
         }
     }
 
+    /// The console is docked by default, and handheld after
+    /// set_docked(false).
+    #[test]
+    fn the_modes_follow_the_docked_setting() {
+        let applet = Applet::default();
+        let mut getter = CommonStateGetter::new(applet.clone());
+        let mut modes = || {
+            let operation = Session::invoke(&mut getter, &mut TestContext::default(), &request(5));
+            let performance =
+                Session::invoke(&mut getter, &mut TestContext::default(), &request(6));
+            (operation.unwrap().data, performance.unwrap().data)
+        };
+        assert_eq!(modes(), (vec![1], 1_u32.to_le_bytes().to_vec()));
+        applet.set_docked(false);
+        assert_eq!(modes(), (vec![0], 0_u32.to_le_bytes().to_vec()));
+    }
+
     #[test]
     fn the_cpu_boost_mode_takes_a_u32() {
         let mut getter = CommonStateGetter::new(Applet::default());
@@ -985,6 +1083,19 @@ mod tests {
             Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
         assert_eq!(reply.data, b"en-US\0\0\0");
+    }
+
+    #[test]
+    fn command_210_gives_an_event_of_the_applet_with_a_warning() {
+        let applet = Applet::default();
+        let mut context = TestContext::default();
+        for _ in 0..2 {
+            let mut functions = ApplicationFunctions::new(applet.clone());
+            let reply = Session::invoke(&mut functions, &mut context, &request(210)).unwrap();
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        }
+        assert_eq!(context.events, [false]);
+        assert_eq!(context.warnings.len(), 2);
     }
 
     #[test]
