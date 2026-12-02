@@ -87,11 +87,17 @@ pub struct NvDrv {
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
 pub fn register(registry: &mut Registry, nvmap: &Nvmap) {
     let nvmap = nvmap.clone();
-    registry.register_with(move || NvDrv {
+    registry.register_with(move || session(&nvmap));
+}
+
+/// A new nvdrv session with no open devices, with the nvmap objects
+/// `nvmap`.
+pub fn session(nvmap: &Nvmap) -> NvDrv {
+    NvDrv {
         nvmap: nvmap.clone(),
         devices: BTreeMap::new(),
         next_fd: 0,
-    });
+    }
 }
 
 /// A reply with `values` (u32 each) as its output.

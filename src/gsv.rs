@@ -10,16 +10,51 @@
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
+use crate::nvdrv::{self, Nvmap};
 use crate::service::{Command, Context, Service, undocumented};
+
+/// The parts of the kernel that the graphics sessions share: the nvmap
+/// objects of nvdrv.
+#[derive(Clone, Default)]
+pub struct Graphics {
+    pub nvmap: Nvmap,
+}
 
 /// The GraphicsSupervisor session of the application.
 #[derive(Default)]
 pub struct GraphicsSupervisor {
+    graphics: Graphics,
     /// True after command 11.
     client_handle_registered: bool,
 }
 
 impl GraphicsSupervisor {
+    pub fn new(graphics: Graphics) -> GraphicsSupervisor {
+        GraphicsSupervisor {
+            graphics,
+            client_handle_registered: false,
+        }
+    }
+
+    /// Command 1402 (OpenNvsrvSession in Lichii): a copy handle to a new
+    /// session of nvsrv, the NVIDIA driver server, which takes the
+    /// commands of nvdrv (INvDrvServices). Lichii serves it with its nvdrv,
+    /// ready for the process with no Initialize command (nx2_gsv.h and
+    /// NX2_NOTES.md, row 23). Smac gives an nvdrv session that shares the
+    /// nvmap objects of nvdrv; its Open needs no Initialize.
+    fn command_1402(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.warn(
+            "GraphicsSupervisor 1402 has no public documentation of its arguments and output; \
+             Smac gives an nvdrv session, as Lichii does"
+                .to_string(),
+        );
+        let handle = context.open_session(Box::new(nvdrv::session(&self.graphics.nvmap)))?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
     /// Commands 4 and 101: Lichii gives success and no output (nx2_gsv.h,
     /// INx2GraphicsSystemSession::Stub), and calls 4 Boot as a guess. The
     /// program calls 4 first, after svcGetInfo RemoteMemoryUsage and
@@ -100,6 +135,11 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::no_output,
         },
         Command {
+            id: 1402,
+            name: "OpenNvsrvSession (Lichii's name)",
+            handler: GraphicsSupervisor::command_1402,
+        },
+        Command {
             id: 115,
             name: "QueryGrantedFeatures (Lichii's name)",
             handler: GraphicsSupervisor::command_115,
@@ -168,7 +208,7 @@ mod tests {
     use super::*;
     use crate::kernel::RESULT_SUCCESS;
     use crate::service::Session;
-    use crate::service::testing::TestContext;
+    use crate::service::testing::{self, TestContext};
 
     fn tipc(command: u32) -> Request {
         Request {
@@ -207,6 +247,16 @@ mod tests {
         let reply = Session::invoke(&mut supervisor, &mut context, &features).unwrap();
         assert_eq!(reply.data, 0x1234_5678_9abc_u64.to_le_bytes());
         assert_eq!(context.warnings.len(), 11);
+    }
+
+    #[test]
+    fn command_1402_gives_an_nvdrv_session() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1402)).unwrap();
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        assert_eq!(context.objects[0].service_name(), "nvdrv");
+        assert_eq!(context.warnings.len(), 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::event::EventId;
-use crate::gsv::GraphicsSupervisor;
+use crate::gsv::{Graphics, GraphicsSupervisor};
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
@@ -50,11 +50,21 @@ const RESULT_NO_MESSAGES: u32 = 0x680;
 #[derive(Clone)]
 pub struct Applet {
     state: Arc<Mutex<AppletState>>,
+    /// What the graphics supervisor of the applet shares with the kernel.
+    graphics: Graphics,
 }
 
 impl Default for Applet {
     fn default() -> Applet {
+        Applet::new(Graphics::default())
+    }
+}
+
+impl Applet {
+    /// An applet whose graphics supervisor uses `graphics`.
+    pub fn new(graphics: Graphics) -> Applet {
         Applet {
+            graphics,
             state: Arc::new(Mutex::new(AppletState {
                 focus_state_changed: true,
                 handheld: false,
@@ -494,7 +504,8 @@ impl SelfController {
         context: &mut dyn Context,
         _: &Request,
     ) -> Result<Reply, Error> {
-        let handle = context.open_session(Box::new(GraphicsSupervisor::default()))?;
+        let supervisor = GraphicsSupervisor::new(self.applet.graphics.clone());
+        let handle = context.open_session(Box::new(supervisor))?;
         Ok(Reply {
             copy_handles: vec![handle],
             ..Reply::default()

@@ -803,7 +803,10 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
-        let applet = crate::am::Applet::default();
+        let nvmap = crate::nvdrv::Nvmap::default();
+        let applet = crate::am::Applet::new(crate::gsv::Graphics {
+            nvmap: nvmap.clone(),
+        });
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
@@ -811,7 +814,6 @@ impl<M: UserMemory> Kernel<M> {
         let hid_task = hid::register(&mut registry, &hid_input);
         let nfc_reader = crate::nfp::Reader::default();
         let nfp_task = crate::nfp::register(&mut registry, &nfc_reader, &hid_input);
-        let nvmap = crate::nvdrv::Nvmap::default();
         crate::nvdrv::register(&mut registry, &nvmap);
         let display = crate::vi::Display::default();
         crate::vi::register(&mut registry, &display);
