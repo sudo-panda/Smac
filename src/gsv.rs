@@ -29,6 +29,13 @@ impl GraphicsSupervisor {
         undocumented(context, &call, Vec::new())
     }
 
+    /// Command 126 (GetSessionFlag in Lichii): Lichii gives a u32 of 0,
+    /// "one bit of the session's state (meaning unknown); clear"
+    /// (nx2_gsv.h).
+    fn command_126(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 126", vec![0; 4])
+    }
+
     /// Command 11 (RegisterClientHandle in Lichii): a handle of the client
     /// in the request. Lichii gives success and no output once (nx2_gsv.h).
     /// It gives its generic ResultUnknown for a second call, which is no
@@ -61,6 +68,11 @@ impl Service for GraphicsSupervisor {
             name: "Unknown101",
             handler: GraphicsSupervisor::no_output,
         },
+        Command {
+            id: 126,
+            name: "GetSessionFlag (Lichii's name)",
+            handler: GraphicsSupervisor::command_126,
+        },
     ];
     const TIPC: bool = true;
 }
@@ -90,6 +102,15 @@ mod tests {
         }
         assert_eq!(context.warnings.len(), 2);
         assert!(context.warnings[1].starts_with("GraphicsSupervisor 101 "));
+    }
+
+    #[test]
+    fn the_session_flag_is_clear() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(126)).unwrap();
+        assert_eq!(reply.data, [0; 4]);
+        assert_eq!(context.warnings.len(), 1);
     }
 
     #[test]
