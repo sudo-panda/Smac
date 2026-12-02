@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::event::EventId;
+use crate::gsv::GraphicsSupervisor;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
@@ -506,6 +507,23 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// GetGraphicsSupervisor (2000, [S2]): a handle to a new TIPC session
+    /// of the graphics supervisor (Switchbrew Applet_Manager_services page;
+    /// `crate::gsv`): a session, not an output object. Switchbrew does not
+    /// say how the reply holds the handle; Lichii gives it as a copy handle
+    /// (nx2_gsv.h, ReturnRawSession), which the program reads.
+    fn get_graphics_supervisor(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let handle = context.open_session(Box::new(GraphicsSupervisor))?;
+        Ok(Reply {
+            copy_handles: vec![handle],
+            ..Reply::default()
+        })
+    }
+
     /// SetRtcScreenSharingAudioEnabled (2400, [S2]): Switchbrew gives the
     /// name and no arguments, so the meaning of the arguments and of the
     /// output is unknown. Lichii and Eglantine give success and 32 zero
@@ -626,6 +644,11 @@ impl Service for SelfController {
             id: 91,
             name: "GetAccumulatedSuspendedTickChangedEvent",
             handler: SelfController::get_accumulated_suspended_tick_changed_event,
+        },
+        Command {
+            id: 2000,
+            name: "GetGraphicsSupervisor",
+            handler: SelfController::get_graphics_supervisor,
         },
         Command {
             id: 2400,
@@ -1096,6 +1119,30 @@ mod tests {
         }
         assert_eq!(context.events, [false]);
         assert_eq!(context.warnings.len(), 2);
+    }
+
+    /// The graphics supervisor is a TIPC session whose handle goes in the
+    /// copy handles.
+    #[test]
+    fn the_graphics_supervisor_is_a_tipc_session() {
+        let mut context = TestContext::default();
+        let mut controller = SelfController::new(Applet::default());
+        let reply = Session::invoke(&mut controller, &mut context, &request(2000)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.copy_handles, [testing::session_handle(0)]);
+        assert_eq!(context.objects[0].service_name(), "GraphicsSupervisor");
+        let tipc = Request {
+            message_type: 16,
+            command: 0,
+            ..Request::default()
+        };
+        let error = context.objects[0]
+            .invoke(&mut TestContext::default(), &tipc)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unimplemented GraphicsSupervisor command 0"
+        );
     }
 
     #[test]

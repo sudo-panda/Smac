@@ -109,6 +109,12 @@ pub trait Context {
     /// reply: a new session, or a new object of the domain.
     fn output_object(&mut self, object: Box<dyn Session>);
 
+    /// Opens a new session to `object` with a handle of the client, which
+    /// the service puts in the handles of its reply: a session that is not
+    /// an output object, for example a TIPC session that a CMIF command
+    /// gives.
+    fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error>;
+
     /// Copies `bytes` to the guest virtual address `address` of the
     /// client, for example into a receive buffer of the request.
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
@@ -212,6 +218,12 @@ pub(crate) mod testing {
         0x100 + id.0
     }
 
+    /// The handle that `TestContext::open_session` gives for the object at
+    /// `index` of `objects`.
+    pub fn session_handle(index: usize) -> u32 {
+        0x200 + index as u32
+    }
+
     impl TestContext {
         /// A context with `bytes` at `address`.
         pub fn with_region(address: u64, bytes: Vec<u8>) -> TestContext {
@@ -242,6 +254,11 @@ pub(crate) mod testing {
 
         fn output_object(&mut self, object: Box<dyn Session>) {
             self.objects.push(object);
+        }
+
+        fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error> {
+            self.objects.push(object);
+            Ok(session_handle(self.objects.len() - 1))
         }
 
         fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
@@ -377,6 +394,10 @@ mod tests {
 
         fn warn(&mut self, _: String) {
             unreachable!("the service of the test writes no warning")
+        }
+
+        fn open_session(&mut self, _: Box<dyn Session>) -> Result<u32, Error> {
+            unreachable!("the service of the test opens no session")
         }
     }
 

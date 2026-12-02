@@ -515,6 +515,10 @@ struct ServiceContext<'a> {
 }
 
 impl Context for ServiceContext<'_> {
+    fn open_session(&mut self, object: Box<dyn Session>) -> Result<u32, Error> {
+        self.sessions.open_handle(object, self.handles)
+    }
+
     fn open_service(&mut self, name: &str) -> Result<Option<u32>, Error> {
         let Some(service) = self.registry.open(name) else {
             return Ok(None);

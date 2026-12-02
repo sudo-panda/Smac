@@ -1107,6 +1107,10 @@ mod tests {
         fn warn(&mut self, _: String) {
             unreachable!("the service of the test writes no warning")
         }
+
+        fn open_session(&mut self, _: Box<dyn Session>) -> Result<u32, Error> {
+            unreachable!("the service of the test opens no session")
+        }
     }
 
     /// A plain amiibo made in code, with an application area if `area`.
