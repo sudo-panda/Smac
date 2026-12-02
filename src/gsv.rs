@@ -622,6 +622,10 @@ impl Service for GpuSession {
 /// Lichii describes them (nx2_gsv.h, INx2Vi2Session).
 pub struct Vi2Session;
 
+/// The buffer slots of a layer that Lichii gives as ready: slots 0 to 14
+/// (nx2_gsv.h, GetLayerBufferBits).
+const LAYER_BUFFER_SLOTS: u64 = 0x7fff;
+
 impl Vi2Session {
     fn handshake(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         handshake(context, request, "Vi2Session")
@@ -639,6 +643,23 @@ impl Vi2Session {
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
         undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
+
+    /// Command 212 (GetLayerBufferBits in Lichii): takes a u64 layer and
+    /// gives a u64 with a bit for each buffer slot of the layer that is
+    /// ready. Lichii says the client asks again each second until a bit is
+    /// set, and gives slots 0 to 14 (nx2_gsv.h).
+    fn get_layer_buffer_bits(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        u64_input(request, "Vi2Session 212")?;
+        undocumented(
+            context,
+            "Vi2Session 212",
+            LAYER_BUFFER_SLOTS.to_le_bytes().to_vec(),
+        )
     }
 
     /// Command 11: Lichii gives a copy handle to a new event on each call,
@@ -689,6 +710,11 @@ impl Service for Vi2Session {
             id: 201,
             name: "Unknown201",
             handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 212,
+            name: "GetLayerBufferBits (Lichii's name)",
+            handler: Vi2Session::get_layer_buffer_bits,
         },
     ];
     const TIPC: bool = true;
@@ -925,6 +951,18 @@ mod tests {
             let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(command)).unwrap();
             assert_eq!(reply.data, [0; 128]);
         }
+    }
+
+    #[test]
+    fn the_buffer_slots_0_to_14_are_ready() {
+        let mut context = TestContext::default();
+        let layer = Request {
+            data: 7_u64.to_le_bytes().to_vec(),
+            ..tipc(212)
+        };
+        let reply = Session::invoke(&mut Vi2Session, &mut context, &layer).unwrap();
+        assert_eq!(reply.data, 0x7fff_u64.to_le_bytes());
+        assert!(Session::invoke(&mut Vi2Session, &mut context, &tipc(212)).is_err());
     }
 
     #[test]
