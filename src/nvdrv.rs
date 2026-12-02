@@ -83,6 +83,15 @@ impl Nvmap {
     }
 }
 
+/// The commands that send an ioctl: Ioctl, Ioctl2 with a second input
+/// buffer, and Ioctl3 with a second output buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoctlKind {
+    Ioctl,
+    Ioctl2,
+    Ioctl3,
+}
+
 /// A device that a session opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Device {
@@ -377,6 +386,20 @@ const MAX_SUBCONTEXTS: u32 = 64;
 /// NV_services): 32 bytes, read and write.
 const ALLOC_GPFIFO_EX2: u32 = 0xc020_481a;
 
+/// NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 of the channel devices (Switchbrew
+/// NV_services): 24 bytes, read and write, with the entries in the second
+/// input of Ioctl2.
+const SUBMIT_GPFIFO2: u32 = 0xc018_481b;
+
+/// The size of a GPFIFO entry: two u32 (Linux nvgpu include/uapi/linux/
+/// nvgpu.h, nvgpu_gpfifo).
+const GPFIFO_ENTRY_SIZE: usize = 8;
+
+/// The flags of SUBMIT_GPFIFO (Eden nvhost_gpu.h, IoctlSubmitGpfifo).
+const SUBMIT_FENCE_WAIT: u32 = 1 << 0;
+const SUBMIT_FENCE_INCREMENT: u32 = 1 << 1;
+const SUBMIT_INCREMENT_VALUE: u32 = 1 << 8;
+
 /// NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX of the channel devices (Switchbrew
 /// NV_services): 16 bytes, read and write.
 const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
@@ -538,24 +561,34 @@ impl NvDrv {
     /// in an auto-select input buffer; gives an NvResult, and the argument
     /// in an auto-select output buffer.
     fn ioctl(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
-        self.ioctl_with(context, request, /* inline_output= */ false)
+        self.ioctl_with(context, request, IoctlKind::Ioctl)
+    }
+
+    /// Ioctl2 (11, [3.0.0+], Switchbrew NV_services): Ioctl with a second
+    /// auto-select input buffer (Eden nvdrv_interface.cpp, Ioctl2).
+    fn ioctl2(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        self.ioctl_with(context, request, IoctlKind::Ioctl2)
     }
 
     /// Ioctl3 (12, [3.0.0+], Switchbrew NV_services): Ioctl with a second
     /// auto-select output buffer, which the ioctl also fills (Eden
     /// nvdrv_interface.cpp, Ioctl3).
     fn ioctl3(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
-        self.ioctl_with(context, request, /* inline_output= */ true)
+        self.ioctl_with(context, request, IoctlKind::Ioctl3)
     }
 
-    /// Ioctl, or Ioctl3 if `inline_output`.
+    /// Ioctl, Ioctl2 or Ioctl3.
     fn ioctl_with(
         &mut self,
         context: &mut dyn Context,
         request: &Request,
-        inline_output: bool,
+        kind: IoctlKind,
     ) -> Result<Reply, Error> {
-        let command = if inline_output { "Ioctl3" } else { "Ioctl" };
+        let command = match kind {
+            IoctlKind::Ioctl => "Ioctl",
+            IoctlKind::Ioctl2 => "Ioctl2",
+            IoctlKind::Ioctl3 => "Ioctl3",
+        };
         let fd = input_u32(command, request, 0)?;
         let number = input_u32(command, request, 4)?;
         let device = *self.devices.get(&fd).ok_or_else(|| {
@@ -575,7 +608,7 @@ impl NvDrv {
             context.read(buffer.address, &mut argument)?;
         }
         // The second output buffer of Ioctl3, and its bytes.
-        let inline = if inline_output {
+        let inline = if kind == IoctlKind::Ioctl3 {
             let buffer =
                 auto_select(&request.receives, &request.receive_list, 1).ok_or_else(|| {
                     Error::Unsupported(format!(
@@ -586,104 +619,128 @@ impl NvDrv {
         } else {
             None
         };
+        // The second input buffer of Ioctl2, and its bytes.
+        let inline_input = if kind == IoctlKind::Ioctl2 {
+            let buffer = auto_select(&request.sends, &request.pointers, 1).ok_or_else(|| {
+                Error::Unsupported(format!("nvdrv Ioctl2 {number:#x} without its second input"))
+            })?;
+            let mut bytes = vec![0; buffer.size as usize];
+            context.read(buffer.address, &mut bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
         let unimplemented = || {
             Err(Error::Unimplemented(format!(
                 "nvdrv {} ioctl {number:#x}{}",
                 device.path(),
-                if inline_output { " through Ioctl3" } else { "" }
+                match kind {
+                    IoctlKind::Ioctl => "",
+                    IoctlKind::Ioctl2 => " through Ioctl2",
+                    IoctlKind::Ioctl3 => " through Ioctl3",
+                }
             )))
         };
         let mut inline = inline;
-        let result = match (device, inline.as_mut()) {
-            (Device::Nvmap, None) => self.nvmap_ioctl(number, &mut argument)?,
-            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_CHARACTERISTICS_3 => {
-                get_characteristics(context, &mut argument, bytes)?
+        let result = if let Some(input) = &inline_input {
+            match device {
+                Device::NvhostGpu if number == SUBMIT_GPFIFO2 => {
+                    self.submit_gpfifo(fd, &mut argument, input)?
+                }
+                _ => return unimplemented(),
             }
-            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_TPC_MASKS_3 => {
-                get_tpc_masks(context, &mut argument, bytes)
+        } else {
+            match (device, inline.as_mut()) {
+                (Device::Nvmap, None) => self.nvmap_ioctl(number, &mut argument)?,
+                (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_CHARACTERISTICS_3 => {
+                    get_characteristics(context, &mut argument, bytes)?
+                }
+                (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_TPC_MASKS_3 => {
+                    get_tpc_masks(context, &mut argument, bytes)
+                }
+                (Device::NvhostCtrlGpu, Some((_, bytes))) if number == VSMS_MAPPING_3 => {
+                    vsms_mapping(context, bytes)?
+                }
+                (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_ENGINE_INFO_3 => {
+                    get_engine_info(context, &mut argument, bytes)
+                }
+                (Device::NvhostAsGpu, None) if number == AS_INITIALIZE_EX => {
+                    self.initialize_address_space(fd, &argument)?
+                }
+                (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
+                    self.open_channel(fd, &argument)?
+                }
+                (Device::NvhostGpu, None) if number == ALLOC_GPFIFO_EX2 => {
+                    self.allocate_gpfifo(fd, &mut argument)
+                }
+                (Device::NvhostGpu, None) if number == ALLOC_OBJ_CTX => {
+                    self.allocate_object(fd, &mut argument)?
+                }
+                // SET_ERROR_NOTIFIER: a u64 offset, a u64 size and the u32 nvmap
+                // handle of memory where the GPU writes the errors of the
+                // channel (Eden nvhost_gpu.h, IoctlSetErrorNotifier). The GPU of
+                // Smac makes no errors, so it does not keep the memory; Eden
+                // also only gives success.
+                (Device::NvhostGpu, None) if number == SET_ERROR_NOTIFIER => NV_SUCCESS,
+                // SET_TIMEOUT: the u32 time after which the work of the channel
+                // fails. The work of the GPU of Smac completes at once, so it
+                // never fails; Eden also only gives success (nvhost_gpu.cpp,
+                // ChannelSetTimeout).
+                (Device::NvhostGpu, None) if number == SET_TIMEOUT => NV_SUCCESS,
+                // [S2] SET_PREEMPTION_MODE: the u32 preemption modes of the
+                // graphics and the compute work of the channel. The GPU of Smac
+                // does not preempt work, so the modes change nothing.
+                (Device::NvhostGpu, None) if number == SET_PREEMPTION_MODE => NV_SUCCESS,
+                // ZCULL_BIND: the u64 GPU address and the u32 mode of the zcull
+                // buffer of the channel (Eden nvhost_gpu.h, IoctlZCullBind).
+                // The GPU of Smac draws nothing, so it does not use zcull; Eden
+                // keeps the values and gives success.
+                (Device::NvhostGpu, None) if number == ZCULL_BIND => NV_SUCCESS,
+                // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
+                // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
+                // SetClientData and GetClientData).
+                (Device::NvhostGpu, None) if number == SET_USER_DATA => {
+                    let data = u64::from_le_bytes(argument[0..8].try_into().unwrap());
+                    self.channel_user_data.insert(fd, data);
+                    NV_SUCCESS
+                }
+                (Device::NvhostGpu, None) if number == GET_USER_DATA => {
+                    let data = self.channel_user_data.get(&fd).copied().unwrap_or(0);
+                    argument.copy_from_slice(&data.to_le_bytes());
+                    NV_SUCCESS
+                }
+                (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
+                    self.bind_channel_to_group(fd, &argument)?
+                }
+                // [S2] SET_TIMESLICE: the u32 time slice of the group. The work
+                // of the GPU of Smac completes at once, so time slices change
+                // nothing.
+                (Device::NvhostTsgGpu, None) if number == TSG_SET_TIMESLICE => NV_SUCCESS,
+                (Device::NvhostAsGpu, None) if number == AS_BIND_CHANNEL => {
+                    self.bind_channel(fd, &argument)?
+                }
+                (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
+                    self.syncpoint_shim(context, fd, &mut argument)
+                }
+                (Device::NvhostAsGpu, None) if number == AS_GET_VA_REGIONS => {
+                    self.va_regions(fd, &mut argument, &mut [])
+                }
+                (Device::NvhostAsGpu, Some((_, bytes))) if number == AS_GET_VA_REGIONS => {
+                    self.va_regions(fd, &mut argument, bytes)
+                }
+                (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
+                    gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
+                    argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
+                    NV_SUCCESS
+                }
+                (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
+                    gpu_warning(context, "ZcullGetInfo", "Eden and Lichii");
+                    let info = ZCULL_INFO.iter().flat_map(|value| value.to_le_bytes());
+                    argument.copy_from_slice(&info.collect::<Vec<u8>>());
+                    NV_SUCCESS
+                }
+                _ => return unimplemented(),
             }
-            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == VSMS_MAPPING_3 => {
-                vsms_mapping(context, bytes)?
-            }
-            (Device::NvhostCtrlGpu, Some((_, bytes))) if number == GET_ENGINE_INFO_3 => {
-                get_engine_info(context, &mut argument, bytes)
-            }
-            (Device::NvhostAsGpu, None) if number == AS_INITIALIZE_EX => {
-                self.initialize_address_space(fd, &argument)?
-            }
-            (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
-                self.open_channel(fd, &argument)?
-            }
-            (Device::NvhostGpu, None) if number == ALLOC_GPFIFO_EX2 => {
-                self.allocate_gpfifo(fd, &mut argument)
-            }
-            (Device::NvhostGpu, None) if number == ALLOC_OBJ_CTX => {
-                self.allocate_object(fd, &mut argument)?
-            }
-            // SET_ERROR_NOTIFIER: a u64 offset, a u64 size and the u32 nvmap
-            // handle of memory where the GPU writes the errors of the
-            // channel (Eden nvhost_gpu.h, IoctlSetErrorNotifier). The GPU of
-            // Smac makes no errors, so it does not keep the memory; Eden
-            // also only gives success.
-            (Device::NvhostGpu, None) if number == SET_ERROR_NOTIFIER => NV_SUCCESS,
-            // SET_TIMEOUT: the u32 time after which the work of the channel
-            // fails. The work of the GPU of Smac completes at once, so it
-            // never fails; Eden also only gives success (nvhost_gpu.cpp,
-            // ChannelSetTimeout).
-            (Device::NvhostGpu, None) if number == SET_TIMEOUT => NV_SUCCESS,
-            // [S2] SET_PREEMPTION_MODE: the u32 preemption modes of the
-            // graphics and the compute work of the channel. The GPU of Smac
-            // does not preempt work, so the modes change nothing.
-            (Device::NvhostGpu, None) if number == SET_PREEMPTION_MODE => NV_SUCCESS,
-            // ZCULL_BIND: the u64 GPU address and the u32 mode of the zcull
-            // buffer of the channel (Eden nvhost_gpu.h, IoctlZCullBind).
-            // The GPU of Smac draws nothing, so it does not use zcull; Eden
-            // keeps the values and gives success.
-            (Device::NvhostGpu, None) if number == ZCULL_BIND => NV_SUCCESS,
-            // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
-            // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
-            // SetClientData and GetClientData).
-            (Device::NvhostGpu, None) if number == SET_USER_DATA => {
-                let data = u64::from_le_bytes(argument[0..8].try_into().unwrap());
-                self.channel_user_data.insert(fd, data);
-                NV_SUCCESS
-            }
-            (Device::NvhostGpu, None) if number == GET_USER_DATA => {
-                let data = self.channel_user_data.get(&fd).copied().unwrap_or(0);
-                argument.copy_from_slice(&data.to_le_bytes());
-                NV_SUCCESS
-            }
-            (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
-                self.bind_channel_to_group(fd, &argument)?
-            }
-            // [S2] SET_TIMESLICE: the u32 time slice of the group. The work
-            // of the GPU of Smac completes at once, so time slices change
-            // nothing.
-            (Device::NvhostTsgGpu, None) if number == TSG_SET_TIMESLICE => NV_SUCCESS,
-            (Device::NvhostAsGpu, None) if number == AS_BIND_CHANNEL => {
-                self.bind_channel(fd, &argument)?
-            }
-            (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
-                self.syncpoint_shim(context, fd, &mut argument)
-            }
-            (Device::NvhostAsGpu, None) if number == AS_GET_VA_REGIONS => {
-                self.va_regions(fd, &mut argument, &mut [])
-            }
-            (Device::NvhostAsGpu, Some((_, bytes))) if number == AS_GET_VA_REGIONS => {
-                self.va_regions(fd, &mut argument, bytes)
-            }
-            (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
-                gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
-                argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
-                NV_SUCCESS
-            }
-            (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
-                gpu_warning(context, "ZcullGetInfo", "Eden and Lichii");
-                let info = ZCULL_INFO.iter().flat_map(|value| value.to_le_bytes());
-                argument.copy_from_slice(&info.collect::<Vec<u8>>());
-                NV_SUCCESS
-            }
-            _ => return unimplemented(),
         };
         if let Some((buffer, bytes)) = inline.filter(|_| direction & IOC_READ != 0) {
             context.write(buffer.address, &bytes)?;
@@ -767,6 +824,65 @@ impl NvDrv {
         argument[12..16].copy_from_slice(&id.to_le_bytes());
         argument[16..20].copy_from_slice(&value.to_le_bytes());
         NV_SUCCESS
+    }
+
+    /// SUBMIT_GPFIFO2 of the channel `fd` through Ioctl2: a u64 address
+    /// that Ioctl2 does not use, the u32 number of GPFIFO entries, u32 flags
+    /// and a fence of a u32 sync point ID and a u32 value (Eden
+    /// nvhost_gpu.h, IoctlSubmitGpfifo), and the entries, 8 bytes each, in
+    /// the second input. The fence rules are those of Eden (nvhost_gpu.cpp,
+    /// SubmitGPFIFOImpl): with FENCE_WAIT (bit 0) the work waits for the
+    /// fence, and INCREMENT_VALUE (bit 8) with it gives the NvResult
+    /// InvalidParameter; the fence becomes the sync point of the channel,
+    /// whose maximum grows by 2 for FENCE_INCREMENT (bit 1) and by the value
+    /// of the fence for INCREMENT_VALUE; the flags become 0.
+    ///
+    /// The GPU of Smac does not run the entries: the work completes at
+    /// once, and the value of the sync point is its maximum. So a wait for
+    /// a fence of a channel is already over. A wait for another sync point
+    /// gives an error.
+    fn submit_gpfifo(
+        &mut self,
+        fd: u32,
+        argument: &mut [u8],
+        entries: &[u8],
+    ) -> Result<u32, Error> {
+        let u32_at = |argument: &[u8], offset: usize| {
+            u32::from_le_bytes(argument[offset..offset + 4].try_into().unwrap())
+        };
+        let count = u32_at(argument, 8) as usize;
+        let flags = u32_at(argument, 12);
+        let (fence_id, fence_value) = (u32_at(argument, 16), u32_at(argument, 20));
+        if entries.len() < count * GPFIFO_ENTRY_SIZE {
+            return Err(Error::Unsupported(format!(
+                "nvdrv SUBMIT_GPFIFO2 of {count} entries with {} bytes of entries",
+                entries.len()
+            )));
+        }
+        if flags & SUBMIT_FENCE_WAIT != 0 {
+            if flags & SUBMIT_INCREMENT_VALUE != 0 {
+                return Ok(NV_INVALID_PARAMETER);
+            }
+            if !self.channel_syncpoints.values().any(|&id| id == fence_id) {
+                return Err(Error::Unsupported(format!(
+                    "nvdrv SUBMIT_GPFIFO2 that waits for the sync point {fence_id}, which no \
+                     channel has"
+                )));
+            }
+        }
+        let syncpoint = self.channel_syncpoints[&fd];
+        let mut increment = 0;
+        if flags & SUBMIT_FENCE_INCREMENT != 0 {
+            increment += 2;
+        }
+        if flags & SUBMIT_INCREMENT_VALUE != 0 {
+            increment += fence_value;
+        }
+        let value = self.syncpoints.submit(syncpoint, increment);
+        argument[12..16].fill(0);
+        argument[16..20].copy_from_slice(&syncpoint.to_le_bytes());
+        argument[20..24].copy_from_slice(&value.to_le_bytes());
+        Ok(NV_SUCCESS)
     }
 
     /// ALLOC_OBJ_CTX of the channel `fd`: the u32 class of an engine
@@ -1131,6 +1247,11 @@ impl Service for NvDrv {
             id: 4,
             name: "QueryEvent",
             handler: NvDrv::query_event,
+        },
+        Command {
+            id: 11,
+            name: "Ioctl2",
+            handler: NvDrv::ioctl2,
         },
         Command {
             id: 12,
@@ -1502,6 +1623,59 @@ mod tests {
         crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl(SET_USER_DATA)).unwrap();
         crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl(GET_USER_DATA)).unwrap();
         assert_eq!(context.regions[2].1, 0x1234_5678_9abc_u64.to_le_bytes());
+    }
+
+    /// SUBMIT_GPFIFO2 gives the fence of the channel, and its work
+    /// completes at once.
+    #[test]
+    fn a_submission_gives_the_fence_of_the_channel() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        for _ in 0..2 {
+            context.regions.clear();
+            let open = open_request(&mut context, "/dev/nvhost-gpu");
+            crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        }
+        let submit = |flags: u32, fence: (u32, u32)| {
+            let mut argument = [0; 24];
+            argument[8..12].copy_from_slice(&2_u32.to_le_bytes());
+            argument[12..16].copy_from_slice(&flags.to_le_bytes());
+            argument[16..20].copy_from_slice(&fence.0.to_le_bytes());
+            argument[20..24].copy_from_slice(&fence.1.to_le_bytes());
+            argument
+        };
+        let entries = [0; 16];
+        // FENCE_INCREMENT on channel 1, whose sync point is 2.
+        let mut argument = submit(2, (0, 0));
+        assert_eq!(
+            nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(argument[12..24], [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
+        // FENCE_WAIT for the fence of channel 0, FENCE_INCREMENT and
+        // INCREMENT_VALUE of 3.
+        let mut argument = submit(0x103, (1, 0));
+        assert_eq!(
+            nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap(),
+            NV_INVALID_PARAMETER
+        );
+        let mut argument = submit(0x102, (1, 3));
+        nvdrv.submit_gpfifo(1, &mut argument, &entries).unwrap();
+        assert_eq!(argument[20..24], 7_u32.to_le_bytes());
+        let mut argument = submit(1, (1, 0));
+        assert_eq!(
+            nvdrv.submit_gpfifo(0, &mut argument, &entries).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(argument[16..24], [1, 0, 0, 0, 0, 0, 0, 0]);
+        let mut argument = submit(1, (26, 0));
+        assert!(nvdrv.submit_gpfifo(0, &mut argument, &entries).is_err());
+        let mut argument = submit(0, (0, 0));
+        assert!(
+            nvdrv
+                .submit_gpfifo(0, &mut argument, &entries[..8])
+                .is_err()
+        );
     }
 
     /// A channel has one object of each class of the GPU.

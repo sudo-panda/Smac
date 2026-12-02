@@ -48,6 +48,17 @@ impl SyncPoints {
         Some(id as u32)
     }
 
+    /// Adds `amount` to the maximum of the sync point `id`, for new work of
+    /// the GPU, and gives the new maximum (Eden IncrementSyncpointMaxExt).
+    /// The GPU of Smac completes the work at once, so the value of the sync
+    /// point is always its maximum.
+    pub fn submit(&self, id: u32, amount: u32) -> u32 {
+        let mut points = self.lock();
+        let point = &mut points[id as usize];
+        point.max = point.max.wrapping_add(amount);
+        point.max
+    }
+
     /// The fence of the sync point `id`: its ID and its maximum value (Eden
     /// GetSyncpointFence).
     pub fn fence(&self, id: u32) -> (u32, u32) {
@@ -72,5 +83,8 @@ mod tests {
         assert_eq!(ids[..3], [1, 2, 3]);
         assert!(!ids.contains(&0xc) && !ids.contains(&26) && !ids.contains(&0x37));
         assert_eq!(points.fence(5), (5, 0));
+        assert_eq!(points.submit(5, 2), 2);
+        assert_eq!(points.submit(5, 3), 5);
+        assert_eq!(points.fence(5), (5, 5));
     }
 }
