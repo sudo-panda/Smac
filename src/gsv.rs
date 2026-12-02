@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::event::EventId;
 use crate::hv::Error;
@@ -17,16 +18,17 @@ use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
 use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
-use crate::syncpoint::SyncPoints;
+use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
-/// objects and the sync points of nvdrv, and the events of the vertical
-/// sync.
+/// objects and the sync points of nvdrv, the events of the vertical sync,
+/// and the sync point server of the graphics supervisor.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
     pub syncpoints: SyncPoints,
     pub vsync: Vsync,
+    pub syncpt_server: SyncptServer,
 }
 
 /// The events that the kernel signals at each vertical sync of the
@@ -66,19 +68,142 @@ pub struct GraphicsSupervisor {
     graphics: Graphics,
     /// True after command 11.
     client_handle_registered: bool,
-    /// The memory of the sync points, after command 204.
-    syncpt_memory: Option<SyncptMemory>,
 }
+
+/// The period of the sync point server: Lichii's SyncptPollInterval
+/// (nx2_gsv.h).
+pub const SYNCPT_POLL_PERIOD: Duration = Duration::from_micros(500);
+
+/// The server of the sync point memory of GraphicsSupervisor 204, which a
+/// periodic task of the kernel runs, as Lichii polls (nx2_gsv.h,
+/// PollSyncpts).
+#[derive(Clone, Default)]
+pub struct SyncptServer(Arc<Mutex<Option<SyncptMemory>>>);
 
 /// The memory of the sync points that the client gives with
 /// GraphicsSupervisor 204, as two transfer memories: one that the client
 /// writes, and one that the server writes and the client reads. The layout
 /// is Lichii's (nx2_gsv.h, AttachSyncptMemory; NX2_NOTES.md, row 28).
 struct SyncptMemory {
-    /// The event that the client signals.
-    request: EventId,
+    read_write: u64,
+    read_only: u64,
+    /// The number of sync points of the memory.
+    count: u32,
     /// The event that the server signals.
     notify: EventId,
+    /// The value of each sync point at the last poll.
+    polled: Vec<u32>,
+}
+
+/// Reads and writes guest memory for the sync point server.
+trait SyncptAccess {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
+    fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error>;
+}
+
+impl SyncptAccess for TaskContext<'_> {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        TaskContext::read(self, address, bytes)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.write_mapped(address, bytes)
+    }
+}
+
+impl SyncptServer {
+    /// Attaches the memory of GraphicsSupervisor 204: the read-write memory
+    /// at `read_write`, the read-only memory at `read_only`, `count` sync
+    /// points, and the event `notify`. False if a memory is attached.
+    pub(crate) fn attach(
+        &self,
+        read_write: u64,
+        read_only: u64,
+        count: u32,
+        notify: EventId,
+    ) -> bool {
+        let mut memory = self.lock();
+        if memory.is_some() {
+            return false;
+        }
+        *memory = Some(SyncptMemory {
+            read_write,
+            read_only,
+            count,
+            notify,
+            polled: vec![0; (count as usize).min(SYNCPOINT_COUNT)],
+        });
+        true
+    }
+
+    /// The task that serves the attached memory, with the values of
+    /// `syncpoints`, each `SYNCPT_POLL_PERIOD`.
+    pub fn task(&self, syncpoints: &SyncPoints) -> Task {
+        let (server, syncpoints) = (self.clone(), syncpoints.clone());
+        Box::new(move |context: &mut TaskContext<'_>| {
+            let mut memory = server.lock();
+            let Some(memory) = memory.as_mut() else {
+                return Ok(());
+            };
+            if memory.poll(context, &|id| syncpoints.value(id))? {
+                context.signal_event(memory.notify);
+            }
+            Ok(())
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<SyncptMemory>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl SyncptMemory {
+    /// One poll of the server, as Lichii does it (nx2_gsv.h, PollSyncpts
+    /// and UpdateSyncptValues): writes the value of each sync point that
+    /// changed into the read-only memory, copies the armed bits and the
+    /// summary word of the client into the read-only memory, and gives
+    /// true when the client must be notified: the armed bits changed, or a
+    /// sync point with an armed bit changed its value.
+    fn poll(
+        &mut self,
+        memory: &dyn SyncptAccess,
+        value: &dyn Fn(u32) -> u32,
+    ) -> Result<bool, Error> {
+        let u64_at = |address: u64| -> Result<u64, Error> {
+            let mut bytes = [0; 8];
+            memory.read(address, &mut bytes)?;
+            Ok(u64::from_le_bytes(bytes))
+        };
+        let mut changed = vec![0_u64; (self.count as usize).div_ceil(64)];
+        for (id, polled) in self.polled.iter_mut().enumerate() {
+            let now = value(id as u32);
+            if now != *polled {
+                let address = self.read_only + u64::from(SYNCPT_VALUES) + id as u64 * 8;
+                memory.write(address, &u64::from(now).to_le_bytes())?;
+                changed[id / 64] |= 1 << (id % 64);
+                *polled = now;
+            }
+        }
+        let mut notify = false;
+        for (word, changed) in changed.iter().enumerate() {
+            let offset = word as u64 * 8;
+            let armed = u64_at(self.read_write + u64::from(SYNCPT_RW_BITS) + offset)?;
+            let bits = self.read_only + u64::from(SYNCPT_RO_BITS) + offset;
+            if u64_at(bits)? != armed {
+                memory.write(bits, &armed.to_le_bytes())?;
+                notify = true;
+            }
+            if armed & changed != 0 {
+                notify = true;
+            }
+        }
+        let summary = u64_at(self.read_write + u64::from(SYNCPT_RW_SUMMARY))?;
+        memory.write(
+            self.read_only + u64::from(SYNCPT_RO_SUMMARY),
+            &summary.to_le_bytes(),
+        )?;
+        Ok(notify)
+    }
 }
 
 /// The read-only memory of the sync points (Lichii nx2_gsv.h,
@@ -119,11 +244,6 @@ impl GraphicsSupervisor {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        if self.syncpt_memory.is_some() {
-            return Err(Error::Unsupported(
-                "GraphicsSupervisor 204 (AttachSyncptMemory) a second time".to_string(),
-            ));
-        }
         let (Some(_version), Some(count)) = (request.bytes::<4>(0), request.bytes::<4>(4)) else {
             return Err(Error::Unsupported(format!(
                 "GraphicsSupervisor 204 with {} bytes of input, not 8",
@@ -134,7 +254,8 @@ impl GraphicsSupervisor {
             let handle = *request.copy_handles.get(index)?;
             context.transfer_memory(handle)
         };
-        let (Some(_), Some((_, size)), 2) = (memory(0), memory(1), request.copy_handles.len())
+        let (Some((read_write, _)), Some((read_only_address, size)), 2) =
+            (memory(0), memory(1), request.copy_handles.len())
         else {
             return Err(Error::Unsupported(format!(
                 "GraphicsSupervisor 204 with copy handles {:x?}, not two transfer memories",
@@ -148,6 +269,14 @@ impl GraphicsSupervisor {
             )));
         }
         let count = u32::from_le_bytes(count).min(SYNCPT_MAX);
+        let request_event = context.create_event();
+        let notify = context.create_event();
+        let server = &self.graphics.syncpt_server;
+        if !server.attach(read_write, read_only_address, count, notify) {
+            return Err(Error::Unsupported(
+                "GraphicsSupervisor 204 (AttachSyncptMemory) a second time".to_string(),
+            ));
+        }
         let header = [
             SYNCPT_VERSION,
             0,
@@ -171,15 +300,12 @@ impl GraphicsSupervisor {
              Smac lays out the sync point memory and gives two events, as Lichii does"
                 .to_string(),
         );
-        let syncpt = SyncptMemory {
-            request: context.create_event(),
-            notify: context.create_event(),
-        };
+        // The client signals the request event after it changes its
+        // memory; the server polls, as Lichii does, so it does not use it.
         let copy_handles = vec![
-            context.writable_event_handle(syncpt.request)?,
-            context.event_handle(syncpt.notify)?,
+            context.writable_event_handle(request_event)?,
+            context.event_handle(notify)?,
         ];
-        self.syncpt_memory = Some(syncpt);
         Ok(Reply {
             copy_handles,
             ..Reply::default()
@@ -1326,6 +1452,60 @@ mod tests {
             error.to_string(),
             "unsupported: GraphicsSupervisor 204 (AttachSyncptMemory) a second time"
         );
+    }
+
+    /// Memory of plain bytes from address 0, for the sync point server.
+    struct Bytes(std::cell::RefCell<Vec<u8>>);
+
+    impl SyncptAccess for Bytes {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            let start = address as usize;
+            bytes.copy_from_slice(&self.0.borrow()[start..start + bytes.len()]);
+            Ok(())
+        }
+
+        fn write(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+            let start = address as usize;
+            self.0.borrow_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    /// The server copies the armed bits and the summary, writes the values
+    /// that change, and notifies for new bits and for armed sync points
+    /// that change.
+    #[test]
+    fn the_sync_point_server_answers_armed_waits() {
+        // The read-write memory at 0, the read-only memory at 0x1000.
+        let memory = Bytes(std::cell::RefCell::new(vec![0; 0x3000]));
+        let server = SyncptServer::default();
+        assert!(server.attach(0, 0x1000, 70, EventId(1)));
+        assert!(!server.attach(0, 0x1000, 70, EventId(1)));
+        let mut guard = server.lock();
+        let syncpt = guard.as_mut().unwrap();
+        let u64_at = |address: usize| {
+            u64::from_le_bytes(memory.0.borrow()[address..address + 8].try_into().unwrap())
+        };
+        let values = std::cell::Cell::new([0_u32; 70]);
+        let value = |id: u32| values.get()[id as usize];
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        // The client arms sync point 65 and writes its summary.
+        memory.write(0x108, &2_u64.to_le_bytes()).unwrap();
+        memory.write(0, &7_u64.to_le_bytes()).unwrap();
+        assert!(syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x2108), 2);
+        assert_eq!(u64_at(0x2040), 7);
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        // Sync point 3 changes: no armed bit. Then sync point 65 changes.
+        let mut now = values.get();
+        now[3] = 4;
+        values.set(now);
+        assert!(!syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x1040 + 3 * 8), 4);
+        now[65] = 9;
+        values.set(now);
+        assert!(syncpt.poll(&memory, &value).unwrap());
+        assert_eq!(u64_at(0x1040 + 65 * 8), 9);
     }
 
     #[test]

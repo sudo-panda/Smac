@@ -784,6 +784,12 @@ impl TaskContext<'_> {
         self.memory.read(address, bytes)
     }
 
+    /// Copies `bytes` to the guest virtual address `address` through a
+    /// mapping of a service, as `UserMemory::write_mapped` does.
+    pub fn write_mapped(&self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.write_mapped(address, bytes)
+    }
+
     /// Signals the event `id`: the threads that wait for it wake after the
     /// tasks.
     pub fn signal_event(&mut self, id: EventId) {
@@ -829,7 +835,7 @@ impl<M: UserMemory> Kernel<M> {
     ///
     /// The registry has the services that do not depend on the program:
     /// time:u, pl:u, set:sys, lm, appletOE with the vertical sync task of
-    /// its graphics, hid with its update task, nfp:user with the task of
+    /// its graphics and the sync point server task, hid with its update task, nfp:user with the task of
     /// its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
@@ -844,6 +850,7 @@ impl<M: UserMemory> Kernel<M> {
         let graphics = crate::gsv::Graphics::default();
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();
+        let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
         let applet = crate::am::Applet::new(graphics);
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
@@ -908,6 +915,7 @@ impl<M: UserMemory> Kernel<M> {
         kernel.add_periodic_task(crate::nfp::READER_PERIOD, nfp_task);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, vsync_task);
+        kernel.add_periodic_task(crate::gsv::SYNCPT_POLL_PERIOD, syncpt_task);
         kernel
     }
 
@@ -2575,6 +2583,8 @@ mod tests {
         reads: RefCell<Vec<(u64, usize)>>,
         /// The shared memory updates, in order.
         updates: RefCell<Vec<(SharedMemoryId, u64, Vec<u64>)>>,
+        /// The writes through `write_mapped`, in order.
+        mapped_writes: RefCell<Vec<(u64, Vec<u8>)>>,
     }
 
     impl FakeMemory {
@@ -2584,6 +2594,7 @@ mod tests {
                 size,
                 reads: RefCell::new(Vec::new()),
                 updates: RefCell::new(Vec::new()),
+                mapped_writes: RefCell::new(Vec::new()),
             }
         }
     }
@@ -2615,8 +2626,9 @@ mod tests {
             })
         }
 
-        fn write_mapped(&self, _: u64, _: &[u8]) -> Result<(), Error> {
-            unreachable!("the kernel writes no memory of a service")
+        fn write_mapped(&self, va: u64, bytes: &[u8]) -> Result<(), Error> {
+            self.mapped_writes.borrow_mut().push((va, bytes.to_vec()));
+            Ok(())
         }
 
         fn query(&self, _va: u64) -> MemoryInfo {
@@ -2757,6 +2769,25 @@ mod tests {
             .run_due_tasks(Instant::now() + compositor::VSYNC_PERIOD)
             .unwrap();
         assert!(kernel.events.is_signaled(event));
+    }
+
+    /// The sync point server task of the kernel serves the sync point
+    /// memory that GraphicsSupervisor 204 attaches.
+    #[test]
+    fn the_sync_point_server_serves_the_attached_memory() {
+        let mut kernel = Kernel::new(FakeMemory::new(0x1000_0000, 0x4000), NRO_SETTINGS);
+        let notify = kernel.events.create();
+        let server = kernel.applet.graphics().syncpt_server.clone();
+        assert!(server.attach(0x1000_0000, 0x1000_2000, 64, notify));
+        kernel
+            .run_due_tasks(Instant::now() + crate::gsv::SYNCPT_POLL_PERIOD)
+            .unwrap();
+        // The reads give a pattern, so the armed bits of the client differ
+        // from those of the server, which copies them and notifies.
+        assert!(kernel.events.is_signaled(notify));
+        let writes = kernel.memory.mapped_writes.borrow();
+        let bits = writes.iter().find(|(va, _)| *va == 0x1000_3100).unwrap();
+        assert_eq!(bits.1, pattern(0x108)[0x100..]);
     }
 
     fn pattern(size: usize) -> Vec<u8> {

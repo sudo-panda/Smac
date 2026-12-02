@@ -59,6 +59,11 @@ impl SyncPoints {
         point.max
     }
 
+    /// The value of the sync point `id`, which is its maximum.
+    pub fn value(&self, id: u32) -> u32 {
+        self.lock()[id as usize].max
+    }
+
     /// The fence of the sync point `id`: its ID and its maximum value (Eden
     /// GetSyncpointFence).
     pub fn fence(&self, id: u32) -> (u32, u32) {
@@ -86,5 +91,6 @@ mod tests {
         assert_eq!(points.submit(5, 2), 2);
         assert_eq!(points.submit(5, 3), 5);
         assert_eq!(points.fence(5), (5, 5));
+        assert_eq!(points.value(5), 5);
     }
 }
