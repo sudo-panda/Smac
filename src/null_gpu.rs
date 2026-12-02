@@ -10,8 +10,8 @@
 //! licence): the GPFIFO entries, the method headers and the host
 //! semaphores of AMPERE_CHANNEL_GPFIFO_A (classes/host/clc56f.h), the report
 //! semaphores of AMPERE_B (classes/3d/clc797.h) and AMPERE_COMPUTE_B
-//! (classes/compute/clc7c0.h), and the semaphore of AMPERE_DMA_COPY_B
-//! (classes/dma-copy/clc7b5.h).
+//! (classes/compute/clc7c0.h), with their inline-to-memory semaphores, and
+//! the semaphore of AMPERE_DMA_COPY_B (classes/dma-copy/clc7b5.h).
 //!
 //! The null GPU runs SET_OBJECT, the semaphore releases and the semaphore
 //! acquires that hold already. A write to GPU addresses that are not mapped
@@ -63,11 +63,35 @@ const REPORT_SEMAPHORE_B: u32 = 0x1b04 / 4;
 const REPORT_SEMAPHORE_C: u32 = 0x1b08 / 4;
 const REPORT_SEMAPHORE_D: u32 = 0x1b0c / 4;
 
+/// SET_REPORT_SEMAPHORE_PAYLOAD_LOWER and _UPPER, SET_REPORT_SEMAPHORE_
+/// ADDRESS_LOWER and _UPPER, and REPORT_SEMAPHORE_EXECUTE of AMPERE_B and
+/// AMPERE_COMPUTE_B, in words.
+const REPORT_PAYLOAD_LOWER: u32 = 0x158 / 4;
+const REPORT_PAYLOAD_UPPER: u32 = 0x15c / 4;
+const REPORT_ADDRESS_LOWER: u32 = 0x160 / 4;
+const REPORT_ADDRESS_UPPER: u32 = 0x164 / 4;
+const REPORT_SEMAPHORE_EXECUTE: u32 = 0x168 / 4;
+
+/// The inline-to-memory LAUNCH_DMA and SET_I2M_SEMAPHORE_A to _C of
+/// AMPERE_B and AMPERE_COMPUTE_B, in words.
+const I2M_LAUNCH_DMA: u32 = 0x1b0 / 4;
+const I2M_SEMAPHORE_A: u32 = 0x1dc / 4;
+const I2M_SEMAPHORE_B: u32 = 0x1e0 / 4;
+const I2M_SEMAPHORE_C: u32 = 0x1e4 / 4;
+
 /// The semaphore methods of AMPERE_DMA_COPY_B, in words.
 const DMA_SEMAPHORE_A: u32 = 0x240 / 4;
 const DMA_SEMAPHORE_B: u32 = 0x244 / 4;
 const DMA_SEMAPHORE_PAYLOAD: u32 = 0x248 / 4;
+const DMA_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x24c / 4;
 const DMA_LAUNCH: u32 = 0x300 / 4;
+
+/// Whether the words of a GPFIFO entry go on after a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Segment {
+    Goes,
+    End,
+}
 
 /// How the arguments of a method header go to the methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +156,9 @@ impl Channel {
             let address = u64::from(entry0 & !3) | u64::from(entry1 & 0xff) << 32;
             let words = read_gpu(mappings, memory, address, length as usize * 4)?;
             for word in words.as_chunks::<4>().0 {
-                self.push(u32::from_le_bytes(*word), mappings, memory)?;
+                if self.push(u32::from_le_bytes(*word), mappings, memory)? == Segment::End {
+                    break;
+                }
             }
         }
         Ok(())
@@ -140,12 +166,14 @@ impl Channel {
 
     /// Takes the next word of a pushbuffer: an argument of the pending
     /// method header, or a new method header (clc56f.h, NVC56F_DMA_*).
+    /// Gives `Segment::End` for END_PB_SEGMENT, which ends the words of the
+    /// entry.
     fn push(
         &mut self,
         word: u32,
         mappings: &GpuMappings,
         memory: &mut dyn GpuMemory,
-    ) -> Result<(), Error> {
+    ) -> Result<Segment, Error> {
         if let Some(mut pending) = self.pending.take() {
             let method = match pending.mode {
                 Mode::Increasing => pending.method + pending.done,
@@ -156,7 +184,8 @@ impl Channel {
             if pending.done < pending.count {
                 self.pending = Some(pending);
             }
-            return self.call(pending.subchannel, method, word, mappings, memory);
+            self.call(pending.subchannel, method, word, mappings, memory)?;
+            return Ok(Segment::Goes);
         }
         // SEC_OP 31:29, METHOD_ADDRESS 11:0, SUBCHANNEL 15:13 and
         // METHOD_COUNT or IMMD_DATA 28:16.
@@ -167,11 +196,17 @@ impl Channel {
             // GRP0_USE_TERT and GRP2_USE_TERT, with TERT_OP 17:16: 0 is the
             // old increasing or non-increasing header, with
             // METHOD_ADDRESS_OLD 12:2 and METHOD_COUNT_OLD 28:18. The other
-            // TERT_OP values set the mask of the subdevices, and the GPU is
-            // one device.
+            // TERT_OP values of GRP0 set the mask of the subdevices, and the
+            // GPU is one device; clc56f.h defines no other value for GRP2.
             operation @ (0 | 2) => {
                 if (word >> 16) & 3 != 0 {
-                    return Ok(());
+                    if operation == 2 {
+                        return Err(Error::Unsupported(format!(
+                            "GPU method header {word:#010x}: GRP2_USE_TERT with an undefined \
+                             TERT_OP"
+                        )));
+                    }
+                    return Ok(Segment::Goes);
                 }
                 let mode = if operation == 0 {
                     Mode::Increasing
@@ -186,15 +221,17 @@ impl Channel {
                     done: 0,
                 };
                 self.pending = (old.count > 0).then_some(old);
-                return Ok(());
+                return Ok(Segment::Goes);
             }
             1 => Mode::Increasing,
             3 => Mode::NonIncreasing,
             // IMMD_DATA_METHOD: the data is in the header.
-            4 => return self.call(subchannel, method, count, mappings, memory),
+            4 => {
+                self.call(subchannel, method, count, mappings, memory)?;
+                return Ok(Segment::Goes);
+            }
             5 => Mode::IncreaseOnce,
-            // END_PB_SEGMENT.
-            7 => return Ok(()),
+            7 => return Ok(Segment::End),
             _ => {
                 return Err(Error::Unsupported(format!(
                     "GPU method header {word:#010x} with a reserved operation"
@@ -208,7 +245,7 @@ impl Channel {
             mode,
             done: 0,
         });
-        Ok(())
+        Ok(Segment::Goes)
     }
 
     /// Writes `value` to the method `method` (in words) of `subchannel`.
@@ -237,6 +274,12 @@ impl Channel {
         match (self.classes[subchannel], method) {
             (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_D) => {
                 self.report_semaphore(subchannel, value, mappings, memory)
+            }
+            (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_EXECUTE) => {
+                self.report_semaphore_execute(subchannel, value, mappings, memory)
+            }
+            (AMPERE_B | AMPERE_COMPUTE_B, I2M_LAUNCH_DMA) => {
+                self.i2m_semaphore(subchannel, value, mappings, memory)
             }
             (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
                 self.dma_semaphore(subchannel, value, mappings, memory)
@@ -323,7 +366,9 @@ impl Channel {
                     3 if wide => value.wrapping_sub(payload) as i64 >= 0,
                     3 => (value as u32).wrapping_sub(payload as u32) as i32 >= 0,
                     4 => value & payload != 0,
-                    _ => value & payload == 0,
+                    // ACQ_NOR: the NOR of the value and the payload, in the
+                    // size of the payload, is not 0.
+                    _ => !(value | payload) & size_mask(size) != 0,
                 };
                 acquired(holds, "SEM_EXECUTE", address, value, payload)
             }
@@ -378,10 +423,74 @@ impl Channel {
         }
     }
 
+    /// REPORT_SEMAPHORE_EXECUTE of AMPERE_B and AMPERE_COMPUTE_B: OPERATION
+    /// 1:0 (0 RELEASE), STRUCTURE_SIZE (0 four words, 1 one word, 2 two
+    /// words), REDUCTION_ENABLE and PAYLOAD_SIZE64, at 14:13, 20:20 and
+    /// 27:27 in AMPERE_B and 4:3, 6:6 and 12:12 in AMPERE_COMPUTE_B, with
+    /// the address from SET_REPORT_SEMAPHORE_ADDRESS_UPPER (7:0) and _LOWER,
+    /// and the payload from SET_REPORT_SEMAPHORE_PAYLOAD_LOWER and _UPPER.
+    fn report_semaphore_execute(
+        &self,
+        subchannel: usize,
+        execute: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let class = self.classes[subchannel];
+        let (structure, reduction, wide) = if class == AMPERE_B {
+            (execute >> 13 & 3, execute >> 20 & 1, execute >> 27 & 1)
+        } else {
+            (execute >> 3 & 3, execute >> 6 & 1, execute >> 12 & 1)
+        };
+        let address = u64::from(self.engine_value(subchannel, REPORT_ADDRESS_UPPER) & 0xff) << 32
+            | u64::from(self.engine_value(subchannel, REPORT_ADDRESS_LOWER));
+        let payload = u64::from(self.engine_value(subchannel, REPORT_PAYLOAD_LOWER))
+            | u64::from(self.engine_value(subchannel, REPORT_PAYLOAD_UPPER)) << 32;
+        match (execute & 3, structure, reduction, wide) {
+            (0, 1, 0, 0) => write_gpu(mappings, memory, address, &payload.to_le_bytes()[..4]),
+            (0, 2, 0, 1) => write_gpu(mappings, memory, address, &payload.to_le_bytes()),
+            _ => Err(Error::Unsupported(format!(
+                "GPU REPORT_SEMAPHORE_EXECUTE {execute:#x} of class {class:#x} at \
+                 {address:#x}: only releases of one word, or two words of a 64-bit payload, \
+                 without reduction"
+            ))),
+        }
+    }
+
+    /// The inline-to-memory LAUNCH_DMA of AMPERE_B and AMPERE_COMPUTE_B:
+    /// COMPLETION_TYPE 5:4 (2 RELEASE_SEMAPHORE), REDUCTION_ENABLE 1:1 and
+    /// SEMAPHORE_STRUCT_SIZE 12:12 (0 four words, 1 one word), with the
+    /// address from SET_I2M_SEMAPHORE_A (OFFSET_UPPER 7:0) and _B, and the
+    /// payload of _C. The null GPU does not write the data.
+    fn i2m_semaphore(
+        &self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        if launch >> 4 & 3 != 2 {
+            return Ok(());
+        }
+        let address = u64::from(self.engine_value(subchannel, I2M_SEMAPHORE_A) & 0xff) << 32
+            | u64::from(self.engine_value(subchannel, I2M_SEMAPHORE_B));
+        let payload = self.engine_value(subchannel, I2M_SEMAPHORE_C);
+        if launch >> 12 & 1 == 1 && launch >> 1 & 1 == 0 {
+            write_gpu(mappings, memory, address, &payload.to_le_bytes())
+        } else {
+            Err(Error::Unsupported(format!(
+                "GPU inline-to-memory LAUNCH_DMA {launch:#x} at {address:#x}: only semaphores \
+                 of one word without reduction"
+            )))
+        }
+    }
+
     /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
-    /// word, 2 four words, 3 conditional interrupt), with the address from
-    /// SET_SEMAPHORE_A (UPPER 16:0) and _B, and the payload of
-    /// SET_SEMAPHORE_PAYLOAD. The null GPU does not copy.
+    /// word, 2 four words, 3 conditional interrupt), SEMAPHORE_REDUCTION_
+    /// ENABLE 19:19 and SEMAPHORE_PAYLOAD_SIZE 27:27 (0 one word, 1 two
+    /// words), with the address from SET_SEMAPHORE_A (UPPER 16:0) and _B,
+    /// and the payload of SET_SEMAPHORE_PAYLOAD and _PAYLOAD_UPPER. The null
+    /// GPU does not copy.
     fn dma_semaphore(
         &self,
         subchannel: usize,
@@ -391,15 +500,28 @@ impl Channel {
     ) -> Result<(), Error> {
         let address = u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_A) & 0x1_ffff) << 32
             | u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_B));
-        let payload = self.engine_value(subchannel, DMA_SEMAPHORE_PAYLOAD);
+        let payload = u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_PAYLOAD))
+            | u64::from(self.engine_value(subchannel, DMA_SEMAPHORE_PAYLOAD_UPPER)) << 32;
+        let size = if launch >> 27 & 1 == 1 { 8 } else { 4 };
         match launch >> 3 & 3 {
             0 => Ok(()),
-            1 => write_gpu(mappings, memory, address, &payload.to_le_bytes()),
+            1 if launch >> 19 & 1 == 0 => {
+                write_gpu(mappings, memory, address, &payload.to_le_bytes()[..size])
+            }
             semaphore => Err(Error::Unsupported(format!(
                 "GPU LAUNCH_DMA {launch:#x} with the semaphore type {semaphore} at \
-                 {address:#x}: only none and one word"
+                 {address:#x}: only none and one word without reduction"
             ))),
         }
+    }
+}
+
+/// The mask of the low `size` bytes of a u64.
+fn size_mask(size: usize) -> u64 {
+    if size == 8 {
+        u64::MAX
+    } else {
+        (1 << (size * 8)) - 1
     }
 }
 
@@ -720,5 +842,157 @@ mod tests {
             .run(&entry, &mappings, &mut memory)
             .unwrap();
         assert_eq!(u32_at(&memory, 0x1010), 8);
+        // Two words, from SET_SEMAPHORE_PAYLOAD_UPPER; a reduction gives an
+        // error.
+        let two_words = |launch: u32| {
+            [
+                header(1, 4, SET_OBJECT, 1),
+                AMPERE_DMA_COPY_B,
+                header(1, 4, DMA_SEMAPHORE_A, 4),
+                1,
+                0x1010,
+                8,
+                9,
+                header(1, 4, DMA_LAUNCH, 1),
+                launch,
+            ]
+        };
+        let (mappings, mut memory, entry) = setup(&two_words(1 << 3 | 1 << 27));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1014), 9);
+        let (mappings, mut memory, entry) = setup(&two_words(1 << 3 | 1 << 19));
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+    }
+
+    /// ACQ_NOR holds when the NOR of the value and the payload is not 0.
+    #[test]
+    fn acq_nor_holds_for_a_nor_that_is_not_0() {
+        let acquire = |payload: u32| {
+            [
+                header(1, 6, SEM_ADDR_LO, 3),
+                0x1000,
+                1,
+                payload,
+                header(1, 6, SEM_EXECUTE, 1),
+                5,
+            ]
+        };
+        // Value 1: the NOR with 1 is !1, not 0.
+        let (mappings, mut memory, entry) = setup(&acquire(1));
+        memory.0[0x1000] = 1;
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        // Value 0xffff_ffff: the NOR with 0 is 0 in 32 bits.
+        let (mappings, mut memory, entry) = setup(&acquire(0));
+        memory.0[0x1000..0x1004].copy_from_slice(&[0xff; 4]);
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+    }
+
+    /// END_PB_SEGMENT ends the words of the entry.
+    #[test]
+    fn end_pb_segment_ends_the_entry() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(7, 0, 0, 0),
+            header(1, 6, SEMAPHORE_A, 4),
+            1,
+            0x1000,
+            3,
+            0x0110_0002,
+        ]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 0);
+        // GRP2_USE_TERT with TERT_OP 1 is not defined.
+        let (mappings, mut memory, entry) = setup(&[2 << 29 | 1 << 16]);
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+    }
+
+    /// REPORT_SEMAPHORE_EXECUTE releases one word or 64 bits, with the
+    /// fields of each class.
+    #[test]
+    fn report_semaphore_execute_releases_its_payload() {
+        let execute = |class: u32, operation: u32| {
+            [
+                header(1, 0, SET_OBJECT, 1),
+                class,
+                header(1, 0, REPORT_PAYLOAD_LOWER, 5),
+                0x1234,
+                0x5678,
+                0x1000,
+                1,
+                operation,
+            ]
+        };
+        // AMPERE_B: STRUCTURE_SIZE one word at 14:13.
+        let (mappings, mut memory, entry) = setup(&execute(AMPERE_B, 1 << 13));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 0x1234);
+        assert_eq!(u32_at(&memory, 0x1004), 0);
+        // AMPERE_COMPUTE_B: two words (4:3) of a 64-bit payload (12:12).
+        let (mappings, mut memory, entry) = setup(&execute(AMPERE_COMPUTE_B, 2 << 3 | 1 << 12));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1004), 0x5678);
+        // Four words, with a timestamp.
+        let (mappings, mut memory, entry) = setup(&execute(AMPERE_B, 0));
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+    }
+
+    /// The inline-to-memory LAUNCH_DMA releases its semaphore.
+    #[test]
+    fn an_inline_to_memory_launch_releases_its_semaphore() {
+        let launch = |value: u32| {
+            [
+                header(1, 2, SET_OBJECT, 1),
+                AMPERE_COMPUTE_B,
+                header(1, 2, I2M_SEMAPHORE_A, 3),
+                1,
+                0x1008,
+                6,
+                header(1, 2, I2M_LAUNCH_DMA, 1),
+                value,
+            ]
+        };
+        // COMPLETION_TYPE FLUSH_ONLY: no release.
+        let (mappings, mut memory, entry) = setup(&launch(1 << 4 | 1 << 12));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1008), 0);
+        let (mappings, mut memory, entry) = setup(&launch(2 << 4 | 1 << 12));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1008), 6);
+        // With REDUCTION_ENABLE.
+        let (mappings, mut memory, entry) = setup(&launch(2 << 4 | 1 << 12 | 2));
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
     }
 }
