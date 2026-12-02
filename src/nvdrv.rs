@@ -272,6 +272,18 @@ const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 /// (nvhost_ctrl_gpu.cpp, ZCullGetCtxSize).
 const ZCULL_CTX_SIZE: u32 = 1;
 
+/// NVGPU_GPU_IOCTL_ZCULL_GET_INFO of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services): gives ten u32.
+const ZCULL_GET_INFO: u32 = 0x8028_4702;
+
+/// The zcull information that Eden and Lichii give, in the order of
+/// IoctlNvgpuGpuZcullGetInfoArgs (nvhost_ctrl_gpu.h and .cpp,
+/// ZCullGetInfo): the width and height alignments in pixels, the pixel
+/// squares by aliquots, the aliquot total, the region byte multiplier, the
+/// region and subregion header sizes, the subregion width and height
+/// alignments in pixels, and the subregion count.
+const ZCULL_INFO: [u32; 10] = [0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xc0, 0x20, 0x40, 0x10];
+
 /// Writes the warning for `ioctl` of /dev/nvhost-ctrl-gpu, whose values
 /// for the Switch 2 GPU have no public documentation and come from Eden
 /// and Lichii.
@@ -428,6 +440,12 @@ impl NvDrv {
             (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_CTX_SIZE => {
                 gpu_warning(context, "ZcullGetCtxSize");
                 argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
+                NV_SUCCESS
+            }
+            (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
+                gpu_warning(context, "ZcullGetInfo");
+                let info = ZCULL_INFO.iter().flat_map(|value| value.to_le_bytes());
+                argument.copy_from_slice(&info.collect::<Vec<u8>>());
                 NV_SUCCESS
             }
             _ => return unimplemented(),
@@ -796,30 +814,42 @@ mod tests {
         assert!(vsms_mapping(&mut context, &mut [0xc0]).is_err());
     }
 
-    /// ZcullGetCtxSize gives 1.
-    #[test]
-    fn the_zcull_context_size_is_1() {
+    /// The output of the read-only ioctl `number` of the GPU control
+    /// device, with `size` bytes.
+    fn gpu_ioctl_output(number: u32, size: usize) -> Vec<u8> {
         let mut context = crate::service::testing::TestContext::default();
         let mut nvdrv = nvdrv();
         let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
         crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
-        context.regions.push((0x3000, vec![0xee; 4]));
+        context.regions.push((0x3000, vec![0xee; size]));
         let mut data = 0_u32.to_le_bytes().to_vec();
-        data.extend(ZCULL_GET_CTX_SIZE.to_le_bytes());
+        data.extend(number.to_le_bytes());
         let ioctl = Request {
             message_type: 4,
             command: 1,
             data,
             receives: vec![crate::ipc::Buffer {
                 address: 0x3000,
-                size: 4,
+                size: size as u64,
             }],
             ..Request::default()
         };
         let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
-        assert_eq!(context.regions[1].1, 1_u32.to_le_bytes());
         assert_eq!(context.warnings.len(), 1);
+        context.regions.pop().unwrap().1
+    }
+
+    #[test]
+    fn the_zcull_context_size_is_1() {
+        assert_eq!(gpu_ioctl_output(ZCULL_GET_CTX_SIZE, 4), 1_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn the_zcull_info_is_that_of_eden() {
+        let info = gpu_ioctl_output(ZCULL_GET_INFO, 0x28);
+        assert_eq!(info[0..4], 0x20_u32.to_le_bytes());
+        assert_eq!(info[0x24..0x28], 0x10_u32.to_le_bytes());
     }
 
     #[test]
