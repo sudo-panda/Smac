@@ -1269,6 +1269,39 @@ impl GpuSession {
         undocumented(context, "GpuSession 211", Vec::new())
     }
 
+    /// Command 213 (NormalUnmapGpuMemory4K in Lichii): unmaps GPU addresses,
+    /// as a job of a slot. Lichii reads the u64 first and last GPU addresses
+    /// at the offsets 4 and 12 of the input and the u32 slot at offset 0x18;
+    /// it unmaps the addresses and signals the event of the slot when the
+    /// GPU is done (nx2_gsv.h, SubUnmapJob). Smac does the same; the null
+    /// GPU is done at once. A last address before the first gives an error;
+    /// Lichii unmaps nothing.
+    fn unmap_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x18).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 213 with {} bytes of input, less than 0x1c",
+                request.data.len()
+            )));
+        };
+        let Some(size) = last.checked_sub(first).and_then(|size| size.checked_add(1)) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 213 of {first:#x} to {last:#x}"
+            )));
+        };
+        self.mappings.unmap(first, size);
+        let event = self.event_of_id(context, slot, 213)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 213", Vec::new())
+    }
+
     /// Command 214 (CreateSparseRegion in Lichii): makes GPU-only memory,
     /// at GPU addresses that the program does not map, as a job of a slot.
     /// Lichii reads the u64 first and last GPU addresses at the offsets 4
@@ -1547,6 +1580,11 @@ impl Service for GpuSession {
             id: 211,
             name: "NormalMapGpuMemory4K (Lichii's name)",
             handler: GpuSession::map_gpu_memory,
+        },
+        Command {
+            id: 213,
+            name: "NormalUnmapGpuMemory4K (Lichii's name)",
+            handler: GpuSession::unmap_gpu_memory,
         },
         Command {
             id: 214,
@@ -2448,6 +2486,35 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 211 with the unknown memory handle 2"
         );
+    }
+
+    /// An unmap job unmaps the range only, and completes at once.
+    #[test]
+    fn an_unmap_job_unmaps_and_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        gpu.mappings.map(0x9000_0000, 0x3000, 0x2000_0000);
+        let unmap = |first: u64, last: u64| {
+            let mut data = vec![0; 0x1c];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+            Request { data, ..tipc(213) }
+        };
+        let reply =
+            Session::invoke(&mut gpu, &mut context, &unmap(0x9000_1000, 0x9000_1fff)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_0000, 0x1000))
+        );
+        assert_eq!(gpu.mappings.translate(0x9000_1000), None);
+        assert_eq!(
+            gpu.mappings.translate(0x9000_2000),
+            Some((0x2000_2000, 0x1000))
+        );
+        assert_eq!(context.events, [true]);
+        assert!(Session::invoke(&mut gpu, &mut context, &unmap(0x2000, 0x1000)).is_err());
     }
 
     /// A sparse region job completes at once; a range that is not whole
