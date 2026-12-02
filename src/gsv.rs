@@ -8,6 +8,7 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
+use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::nvdrv::{self, Nvmap};
@@ -26,14 +27,124 @@ pub struct GraphicsSupervisor {
     graphics: Graphics,
     /// True after command 11.
     client_handle_registered: bool,
+    /// The memory of the sync points, after command 204.
+    syncpt_memory: Option<SyncptMemory>,
 }
+
+/// The memory of the sync points that the client gives with
+/// GraphicsSupervisor 204, as two transfer memories: one that the client
+/// writes, and one that the server writes and the client reads. The layout
+/// is Lichii's (nx2_gsv.h, AttachSyncptMemory; NX2_NOTES.md, row 28).
+struct SyncptMemory {
+    /// The event that the client signals.
+    request: EventId,
+    /// The event that the server signals.
+    notify: EventId,
+}
+
+/// The read-only memory of the sync points (Lichii nx2_gsv.h,
+/// AttachSyncptMemory): a header of u32 words at the start, the value of
+/// each sync point as a u64 at `SYNCPT_VALUES`, a summary word at
+/// `SYNCPT_RO_SUMMARY` and bits at `SYNCPT_RO_BITS`. The read-write memory
+/// has a summary word at `SYNCPT_RW_SUMMARY` and bits at `SYNCPT_RW_BITS`.
+const SYNCPT_VERSION: u32 = 1;
+const SYNCPT_VALUES: u32 = 0x40;
+const SYNCPT_RO_SUMMARY: u32 = 0x1040;
+const SYNCPT_RO_BITS: u32 = 0x1100;
+const SYNCPT_RW_SUMMARY: u32 = 0;
+const SYNCPT_RW_BITS: u32 = 0x100;
+/// The size of the read-only memory that the layout needs, as Lichii checks.
+const SYNCPT_RO_SIZE: u64 = 0x2000;
+/// The most sync points that fit before the summary: Lichii's limit.
+const SYNCPT_MAX: u32 = (0x1000 - SYNCPT_VALUES) / 8;
 
 impl GraphicsSupervisor {
     pub fn new(graphics: Graphics) -> GraphicsSupervisor {
         GraphicsSupervisor {
             graphics,
-            client_handle_registered: false,
+            ..GraphicsSupervisor::default()
         }
+    }
+
+    /// Command 204 (AttachSyncptMemory in Lichii): takes a u32 version and
+    /// a u32 count of sync points, and the read-write and the read-only
+    /// memory of the sync points as copy handles to transfer memory. As
+    /// Lichii (nx2_gsv.h; NX2_NOTES.md, rows 19 and 28), Smac writes the
+    /// header into the read-only memory with version 1, a base ID of 0
+    /// (Lichii's guess), the count up to `SYNCPT_MAX` and the offsets, and
+    /// a value of 0 for each sync point. The reply has two copy handles: the
+    /// writable side of an event that the client signals, and the readable
+    /// side of an event that the server signals.
+    fn command_204(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if self.syncpt_memory.is_some() {
+            return Err(Error::Unsupported(
+                "GraphicsSupervisor 204 (AttachSyncptMemory) a second time".to_string(),
+            ));
+        }
+        let (Some(_version), Some(count)) = (request.bytes::<4>(0), request.bytes::<4>(4)) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with {} bytes of input, not 8",
+                request.data.len()
+            )));
+        };
+        let memory = |index: usize| {
+            let handle = *request.copy_handles.get(index)?;
+            context.transfer_memory(handle)
+        };
+        let (Some(_), Some((_, size)), 2) = (memory(0), memory(1), request.copy_handles.len())
+        else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with copy handles {:x?}, not two transfer memories",
+                request.copy_handles
+            )));
+        };
+        if size < SYNCPT_RO_SIZE {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 204 with {size:#x} bytes of read-only memory, \
+                 less than {SYNCPT_RO_SIZE:#x}"
+            )));
+        }
+        let count = u32::from_le_bytes(count).min(SYNCPT_MAX);
+        let header = [
+            SYNCPT_VERSION,
+            0,
+            count,
+            SYNCPT_VALUES,
+            SYNCPT_RW_SUMMARY,
+            SYNCPT_RO_SUMMARY,
+            SYNCPT_RW_BITS,
+            SYNCPT_RO_BITS,
+        ];
+        let header: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let read_only = request.copy_handles[1];
+        context.write_transfer_memory(read_only, 0, &header)?;
+        context.write_transfer_memory(
+            read_only,
+            u64::from(SYNCPT_VALUES),
+            &vec![0; count as usize * 8],
+        )?;
+        context.warn(
+            "GraphicsSupervisor 204 has no public documentation of its arguments and output; \
+             Smac lays out the sync point memory and gives two events, as Lichii does"
+                .to_string(),
+        );
+        let syncpt = SyncptMemory {
+            request: context.create_event(),
+            notify: context.create_event(),
+        };
+        let copy_handles = vec![
+            context.writable_event_handle(syncpt.request)?,
+            context.event_handle(syncpt.notify)?,
+        ];
+        self.syncpt_memory = Some(syncpt);
+        Ok(Reply {
+            copy_handles,
+            ..Reply::default()
+        })
     }
 
     /// Command 202 (OpenSyncptSession in Lichii): a copy handle to a new
@@ -154,6 +265,11 @@ impl Service for GraphicsSupervisor {
             id: 202,
             name: "OpenSyncptSession (Lichii's name)",
             handler: GraphicsSupervisor::command_202,
+        },
+        Command {
+            id: 204,
+            name: "AttachSyncptMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_204,
         },
         Command {
             id: 1402,
@@ -351,6 +467,94 @@ mod tests {
         assert_eq!(reply.data, 0x1122_3344_5566_7788_u64.to_le_bytes());
         let reply = syncpt.invoke(&mut context, &tipc(1)).unwrap();
         assert_eq!(reply.data, 32_u32.to_le_bytes());
+    }
+
+    /// A context with the read-write memory of the sync points at
+    /// 0x1000_0000 (handle 0x50) and the read-only memory at 0x2000_0000
+    /// (handle 0x51), whose bytes are 0xff.
+    fn syncpt_context() -> TestContext {
+        let mut context = TestContext::with_region(0x1000_0000, vec![0; 0x1000]);
+        context.regions.push((0x2000_0000, vec![0xff; 0x2000]));
+        context
+            .transfer_memories
+            .insert(0x50, (0x1000_0000, 0x1000));
+        context
+            .transfer_memories
+            .insert(0x51, (0x2000_0000, 0x2000));
+        context
+    }
+
+    fn attach(count: u32) -> Request {
+        Request {
+            data: [1, count]
+                .iter()
+                .flat_map(|word: &u32| word.to_le_bytes())
+                .collect(),
+            copy_handles: vec![0x50, 0x51],
+            ..tipc(204)
+        }
+    }
+
+    #[test]
+    fn command_204_lays_out_the_sync_point_memory() {
+        let mut context = syncpt_context();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &attach(0x40)).unwrap();
+        assert_eq!(
+            reply.copy_handles,
+            [
+                testing::writable_event_handle(EventId(0)),
+                testing::event_handle(EventId(1))
+            ]
+        );
+        let read_only = &context.regions[1].1;
+        let header: Vec<u32> = read_only[..0x20]
+            .chunks(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(header, [1, 0, 0x40, 0x40, 0, 0x1040, 0x100, 0x1100]);
+        assert!(read_only[0x40..0x240].iter().all(|&byte| byte == 0));
+        assert_eq!(read_only[0x240], 0xff);
+        assert_eq!(context.warnings.len(), 1);
+        let error = Session::invoke(&mut supervisor, &mut context, &attach(0x40)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 (AttachSyncptMemory) a second time"
+        );
+    }
+
+    #[test]
+    fn command_204_limits_the_count_and_checks_its_memory() {
+        let mut context = syncpt_context();
+        Session::invoke(
+            &mut GraphicsSupervisor::default(),
+            &mut context,
+            &attach(0x1000),
+        )
+        .unwrap();
+        assert_eq!(context.regions[1].1[8..12], 0x1f8_u32.to_le_bytes());
+        let swapped = Request {
+            copy_handles: vec![0x51, 0x50],
+            ..attach(1)
+        };
+        let error = Session::invoke(&mut GraphicsSupervisor::default(), &mut context, &swapped)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 with 0x1000 bytes of read-only memory, \
+             less than 0x2000"
+        );
+        let missing = Request {
+            copy_handles: vec![0x50, 0x52],
+            ..attach(1)
+        };
+        let error = Session::invoke(&mut GraphicsSupervisor::default(), &mut context, &missing)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GraphicsSupervisor 204 with copy handles [50, 52], \
+             not two transfer memories"
+        );
     }
 
     #[test]

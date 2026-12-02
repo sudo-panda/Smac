@@ -2195,7 +2195,7 @@ impl<M: UserMemory> Kernel<M> {
             // it.
             Some(Object::SharedMemory(_)) => RESULT_SUCCESS,
             // The services keep their events.
-            Some(Object::ReadableEvent(_)) => RESULT_SUCCESS,
+            Some(Object::ReadableEvent(_) | Object::WritableEvent(_)) => RESULT_SUCCESS,
             // The services do not keep transfer memory, so the handle is
             // its last reference, and its memory unlocks (Eden
             // KTransferMemory::Finalize).

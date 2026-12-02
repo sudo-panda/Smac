@@ -1082,6 +1082,10 @@ mod tests {
             Ok(id.0)
         }
 
+        fn writable_event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no writable events")
+        }
+
         fn transfer_memory(&self, _: u32) -> Option<(u64, u64)> {
             unreachable!("the service of the test takes no transfer memory")
         }

@@ -157,6 +157,11 @@ pub trait Context {
     /// service puts it in the copy handles of its reply.
     fn event_handle(&mut self, id: EventId) -> Result<u32, Error>;
 
+    /// Gives the client a new writable handle to the event `id`, which the
+    /// client signals. The service puts it in the copy handles of its
+    /// reply.
+    fn writable_event_handle(&mut self, id: EventId) -> Result<u32, Error>;
+
     /// The address and the size of the transfer memory of the client
     /// handle `handle`, if `handle` names transfer memory: for example a
     /// copy handle of the request.
@@ -278,6 +283,11 @@ pub(crate) mod testing {
         0x100 + id.0
     }
 
+    /// The writable handle that `TestContext` gives for event `id`.
+    pub fn writable_event_handle(id: crate::event::EventId) -> u32 {
+        0x300 + id.0
+    }
+
     /// The handle that `TestContext::open_session` gives for the object at
     /// `index` of `objects`.
     pub fn session_handle(index: usize) -> u32 {
@@ -342,6 +352,10 @@ pub(crate) mod testing {
 
         fn event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
             Ok(event_handle(id))
+        }
+
+        fn writable_event_handle(&mut self, id: crate::event::EventId) -> Result<u32, Error> {
+            Ok(writable_event_handle(id))
         }
 
         fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
@@ -435,6 +449,10 @@ mod tests {
         }
 
         fn event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
+            unreachable!("the service of the test has no events")
+        }
+
+        fn writable_event_handle(&mut self, _: crate::event::EventId) -> Result<u32, Error> {
             unreachable!("the service of the test has no events")
         }
 

@@ -558,6 +558,15 @@ impl Context for ServiceContext<'_> {
         })
     }
 
+    fn writable_event_handle(&mut self, id: EventId) -> Result<u32, Error> {
+        self.handles.add(Object::WritableEvent(id)).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "a handle to an event with a full handle table ({} handles)",
+                handle_table::SIZE
+            ))
+        })
+    }
+
     fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
         self.handles.transfer_memory(handle)
     }

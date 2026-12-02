@@ -34,6 +34,9 @@ pub enum Object {
     },
     /// The readable side of an event of the services.
     ReadableEvent(EventId),
+    /// The writable side of an event of the services, which the client
+    /// signals.
+    WritableEvent(EventId),
 }
 
 /// The number of objects that a handle table holds: the size that Ryujinx
@@ -140,9 +143,10 @@ mod tests {
         ));
     }
 
-    /// Transfer memory gives its address and size.
+    /// Transfer memory gives its address and size, and the writable side
+    /// of an event is not its readable side.
     #[test]
-    fn handles_give_transfer_memory() {
+    fn handles_give_transfer_memory_and_events_by_kind() {
         let mut table = HandleTable::new(ThreadId(1));
         let memory = table
             .add(Object::TransferMemory {
@@ -150,9 +154,12 @@ mod tests {
                 size: 0x2000,
             })
             .unwrap();
+        let writable = table.add(Object::WritableEvent(EventId(3))).unwrap();
         let readable = table.add(Object::ReadableEvent(EventId(3))).unwrap();
         assert_eq!(table.transfer_memory(memory), Some((0x1000, 0x2000)));
         assert_eq!(table.transfer_memory(readable), None);
+        assert_eq!(table.readable_event(writable), None);
+        assert_eq!(table.readable_event(readable), Some(EventId(3)));
     }
 
     #[test]
