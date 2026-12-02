@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
+use crate::kernel::RESULT_SUCCESS;
 use crate::service::{Command, Context, Registry, Service};
 
 /// NvResult values of Ryujinx (Types/NvResult.cs).
@@ -360,6 +361,23 @@ impl NvDrv {
     }
 }
 
+impl NvDrv {
+    /// SetGraphicsFirmwareMemoryMarginEnabled (13, [8.0.0+], Switchbrew
+    /// NV_services page): takes a u8 bool. Eden gives success and no output
+    /// (nvdrv_interface.cpp). Smac gives the GPU firmware no memory, so the
+    /// setting changes nothing.
+    fn set_graphics_firmware_memory_margin_enabled(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        request
+            .bytes::<1>(0)
+            .ok_or_else(|| input_error("SetGraphicsFirmwareMemoryMarginEnabled", request))?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
 impl Service for NvDrv {
     const NAME: &'static str = "nvdrv";
     const COMMANDS: &'static [Command<Self>] = &[
@@ -383,6 +401,11 @@ impl Service for NvDrv {
             name: "Initialize",
             handler: NvDrv::initialize,
         },
+        Command {
+            id: 13,
+            name: "SetGraphicsFirmwareMemoryMarginEnabled",
+            handler: NvDrv::set_graphics_firmware_memory_margin_enabled,
+        },
     ];
 }
 
@@ -402,6 +425,25 @@ mod tests {
             devices: BTreeMap::new(),
             next_fd: 0,
         }
+    }
+
+    #[test]
+    fn the_firmware_memory_margin_takes_a_bool() {
+        let mut nvdrv = nvdrv();
+        let request = Request {
+            message_type: 4,
+            command: 13,
+            data: vec![1],
+            ..Request::default()
+        };
+        let mut context = crate::service::testing::TestContext::default();
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &request).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let empty = Request {
+            data: vec![],
+            ..request
+        };
+        assert!(crate::service::Session::invoke(&mut nvdrv, &mut context, &empty).is_err());
     }
 
     #[test]
