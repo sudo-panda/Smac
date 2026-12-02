@@ -381,6 +381,10 @@ const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
 /// (Switchbrew NV_services): 24 bytes, read and write.
 const SET_ERROR_NOTIFIER: u32 = 0xc018_480c;
 
+/// [S2] NVGPU_IOCTL_CHANNEL_SET_PREEMPTION_MODE of the channel devices
+/// (Switchbrew NV_services): 8 bytes, read and write.
+const SET_PREEMPTION_MODE: u32 = 0xc008_481f;
+
 /// NVGPU_IOCTL_CHANNEL_SET_TIMEOUT of the channel devices (Switchbrew
 /// NV_services): 4 bytes, write.
 const SET_TIMEOUT: u32 = 0x4004_4803;
@@ -619,6 +623,10 @@ impl NvDrv {
             // never fails; Eden also only gives success (nvhost_gpu.cpp,
             // ChannelSetTimeout).
             (Device::NvhostGpu, None) if number == SET_TIMEOUT => NV_SUCCESS,
+            // [S2] SET_PREEMPTION_MODE: the u32 preemption modes of the
+            // graphics and the compute work of the channel. The GPU of Smac
+            // does not preempt work, so the modes change nothing.
+            (Device::NvhostGpu, None) if number == SET_PREEMPTION_MODE => NV_SUCCESS,
             // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
             // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
             // SetClientData and GetClientData).
@@ -1391,8 +1399,8 @@ mod tests {
         );
     }
 
-    /// SET_ERROR_NOTIFIER and SET_TIMEOUT succeed and leave their
-    /// argument.
+    /// SET_ERROR_NOTIFIER, SET_TIMEOUT and SET_PREEMPTION_MODE succeed and
+    /// leave their argument.
     #[test]
     fn the_error_notifier_and_the_timeout_of_a_channel_are_set() {
         let mut context = crate::service::testing::TestContext::default();
@@ -1425,6 +1433,17 @@ mod tests {
         };
         let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &timeout).unwrap();
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(SET_PREEMPTION_MODE.to_le_bytes());
+        let preemption = Request {
+            data,
+            sends: vec![buffer(0x2000, 8)],
+            receives: vec![buffer(0x3000, 8)],
+            ..timeout
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &preemption).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        assert_eq!(context.regions[2].1[..8], [7; 8]);
     }
 
     /// A channel keeps its user data.
