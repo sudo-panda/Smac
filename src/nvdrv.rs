@@ -115,6 +115,8 @@ pub struct NvDrv {
     address_spaces: BTreeMap<u32, AddressSpace>,
     /// The runlists of the files of /dev/nvhost-gpu, after CHANNEL_OPEN.
     channel_runlists: BTreeMap<u32, i32>,
+    /// The address space file of each channel file, after BIND_CHANNEL.
+    channel_address_spaces: BTreeMap<u32, u32>,
 }
 
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
@@ -133,6 +135,7 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
         events: BTreeMap::new(),
         address_spaces: BTreeMap::new(),
         channel_runlists: BTreeMap::new(),
+        channel_address_spaces: BTreeMap::new(),
     }
 }
 
@@ -329,6 +332,10 @@ fn get_engine_info(context: &mut dyn Context, argument: &mut [u8], inline: &mut 
 /// NVGPU_AS_IOCTL_INITIALIZE_EX of /dev/nvhost-as-gpu (Switchbrew
 /// NV_services): 0x28 bytes, write.
 const AS_INITIALIZE_EX: u32 = 0x4028_4109;
+
+/// NVGPU_AS_IOCTL_BIND_CHANNEL of /dev/nvhost-as-gpu (Switchbrew
+/// NV_services): a u32 file, write.
+const AS_BIND_CHANNEL: u32 = 0x4004_4101;
 
 /// [S2] NVGPU_IOCTL_CHANNEL_OPEN of the channel devices (Switchbrew
 /// NV_services): an s32 runlist, write.
@@ -531,6 +538,9 @@ impl NvDrv {
             (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
                 self.open_channel(fd, &argument)?
             }
+            (Device::NvhostAsGpu, None) if number == AS_BIND_CHANNEL => {
+                self.bind_channel(fd, &argument)?
+            }
             (Device::NvhostAsGpu, None) if number == AS_GET_SYNCPOINT_SHIM => {
                 self.syncpoint_shim(context, fd, &mut argument)
             }
@@ -605,6 +615,28 @@ impl NvDrv {
                 "nvdrv /dev/nvhost-gpu CHANNEL_OPEN a second time on the file {fd}"
             )));
         }
+        Ok(NV_SUCCESS)
+    }
+
+    /// BIND_CHANNEL of the address space `fd`: the u32 file of a channel,
+    /// which then uses the address space (Eden nvhost_as_gpu.cpp,
+    /// BindChannel). Smac gives an error for a file that is not a channel,
+    /// and for an address space without INITIALIZE_EX.
+    fn bind_channel(&mut self, fd: u32, argument: &[u8]) -> Result<u32, Error> {
+        let channel = u32::from_le_bytes(argument[0..4].try_into().unwrap());
+        if self.devices.get(&channel) != Some(&Device::NvhostGpu) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-as-gpu BIND_CHANNEL of the file {channel}, which is not a \
+                 channel"
+            )));
+        }
+        if !self.address_spaces.contains_key(&fd) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-as-gpu BIND_CHANNEL on the file {fd}, which has no address \
+                 space"
+            )));
+        }
+        self.channel_address_spaces.insert(channel, fd);
         Ok(NV_SUCCESS)
     }
 
@@ -1142,6 +1174,26 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// An address space binds channels, not other files.
+    #[test]
+    fn an_address_space_binds_a_channel() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        for path in ["/dev/nvhost-as-gpu", "/dev/nvhost-gpu"] {
+            context.regions.clear();
+            let open = open_request(&mut context, path);
+            crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        }
+        assert!(nvdrv.bind_channel(0, &1_u32.to_le_bytes()).is_err());
+        nvdrv.initialize_address_space(0, &[0; 0x28]).unwrap();
+        assert!(nvdrv.bind_channel(0, &0_u32.to_le_bytes()).is_err());
+        assert_eq!(
+            nvdrv.bind_channel(0, &1_u32.to_le_bytes()).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(nvdrv.channel_address_spaces[&1], 0);
     }
 
     /// A channel opens once, on the runlist of an engine.
