@@ -62,6 +62,15 @@ pub mod lm;
 pub mod am;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod aoc;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod ectx;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod pctl;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod handle_table;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

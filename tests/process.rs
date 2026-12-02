@@ -521,7 +521,7 @@ guest_program!(
 );
 
 // Gets a session to smac:t with TIPC requests to sm:, then sends it a
-// CMIF Say(7) request.
+// CMIF Say(7) request, or Warn(7) for `service_warning`.
 guest_program!(
     service_debug_text,
     "    adr  x1, 9f",
@@ -564,6 +564,135 @@ guest_program!(
     "8:  .ascii \"smac:t\"",
     "    .byte 0, 0",
     "9:  .asciz \"sm:\"",
+);
+
+guest_program!(
+    service_warning,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF Warn(7): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    mov  w10, #6",
+    "    str  w10, [x9, #24]",
+    "    mov  w10, #7",
+    "    str  w10, [x9, #32]",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// RegisterClient with TIPC, then GetServiceHandle of each name after label
+// 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
+// the OR of the Results.
+guest_program!(
+    open_the_application_services,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    adr  x20, 8f             // the next name",
+    "    mov  x22, #0             // the count",
+    "    mov  x23, #0             // the Results",
+    "1:  ldr  x11, [x20], #8",
+    "    cbz  x11, 2f",
+    "    mov  w10, #17            // GetServiceHandle",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w10, [x9, #4]       // the special header flag",
+    "    tbz  w10, #31, 3f",
+    "    ldr  w10, [x9, #16]      // the Result after the handle",
+    "    b    4f",
+    "3:  ldr  w10, [x9, #8]       // the Result",
+    "4:  orr  x23, x23, x10",
+    "    add  x22, x22, #1",
+    "    b    1b",
+    "2:  svc  #0x07",
+    "    .p2align 3",
+    "    .p2align 3",
+    "8:  .ascii \"aoc:u\\0\\0\\0\"",
+    "    .ascii \"ectx:aw\\0\"",
+    "    .ascii \"pctl\\0\\0\\0\\0\"",
+    "    .ascii \"pctl:a\\0\\0\"",
+    "    .ascii \"pctl:r\\0\\0\"",
+    "    .ascii \"pctl:s\\0\\0\"",
+    "    .quad 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// svcBreak (0x26): W0 the reason, X1 the address and X2 the size of the
+// data. A PostLoadDll break that only notifies (bit 31).
+guest_program!(
+    break_that_only_notifies,
+    "    movz w0, #0x8000, lsl #16",
+    "    orr  w0, w0, #4          // PostLoadDll, notification only",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
+// svcBreak with Panic and a Result code of 4 bytes.
+guest_program!(
+    break_with_a_result,
+    "    mov  w0, #0              // Panic",
+    "    adr  x1, 1f",
+    "    mov  x2, #4",
+    "    svc  #0x26",
+    "    svc  #0x07",
+    "1:  .word 0xd401",
+);
+
+// svcBreak with Assert and 6 bytes of data.
+guest_program!(
+    break_with_data,
+    "    mov  w0, #1              // Assert",
+    "    adr  x1, 1f",
+    "    mov  x2, #6",
+    "    svc  #0x26",
+    "    svc  #0x07",
+    "1:  .byte 1, 2, 3, 4, 5, 6",
 );
 
 guest_program!(
@@ -1000,6 +1129,57 @@ guest_program!(
     "    mov  w1, #-1",
     "    mov  x2, #0b11",
     "    svc  #0x0f",
+    "    svc  #0x07",
+);
+
+// The checks of svcArbitrateLock (0x1a), svcArbitrateUnlock (0x1b),
+// svcWaitProcessWideKeyAtomic (0x1c) and svcSignalProcessWideKey (0x1d),
+// with the lock at the heap and the key 8 bytes after it.
+guest_program!(
+    lock_and_condition_variable_checks,
+    "    movz x9, #0x20, lsl #32  // the heap: the lock",
+    "    str  xzr, [x9]",
+    "    mov  w0, #0x1234",
+    "    add  x1, x9, #1          // not aligned",
+    "    mov  w2, #0x99",
+    "    svc  #0x1a",
+    "    mov  x19, x0",
+    "    mov  w0, #0x1234",
+    "    movz x1, #0xff80, lsl #32",
+    "    movk x1, #0xffff, lsl #48 // a kernel address",
+    "    svc  #0x1a",
+    "    mov  x20, x0",
+    "    mov  w0, #0x1234",
+    "    mov  x1, x9              // the lock is free: it changed",
+    "    svc  #0x1a",
+    "    mov  x21, x0",
+    "    movz w10, #0x1234",
+    "    movk w10, #0x4000, lsl #16",
+    "    str  w10, [x9]           // 0x1234 holds the lock, with waiters",
+    "    mov  w0, #0x1234",
+    "    mov  x1, x9",
+    "    svc  #0x1a",
+    "    mov  x22, x0             // 0x1234 is not a thread",
+    "    add  x0, x9, #2",
+    "    svc  #0x1b",
+    "    mov  x23, x0",
+    "    mov  x0, x9",
+    "    svc  #0x1b               // no waiter: the lock becomes 0",
+    "    mov  x24, x0",
+    "    mov  w10, #0x99",
+    "    str  w10, [x9]           // the thread holds the lock",
+    "    mov  x0, x9",
+    "    add  x1, x9, #9          // the key, aligned down to 8",
+    "    mov  w2, #0x99",
+    "    mov  x3, #0              // no wait",
+    "    svc  #0x1c",
+    "    mov  x25, x0",
+    "    ldr  w26, [x9]           // the lock",
+    "    ldr  w27, [x9, #8]       // the key",
+    "    add  x0, x9, #8",
+    "    mov  w1, #-1",
+    "    svc  #0x1d",
+    "    ldr  w28, [x9, #8]       // the key: no waiter",
     "    svc  #0x07",
 );
 
@@ -1917,6 +2097,42 @@ mod needs_vm {
         assert_eq!(run.debug_output, ["smac:t says 7"]);
     }
 
+    /// The warning of a service goes to the warnings of the kernel, not to
+    /// the debug output.
+    #[test]
+    fn a_service_writes_a_warning() {
+        let run = run_nro(&nro(super::service_warning())).unwrap();
+        run.result.unwrap();
+        assert_eq!(run.warnings, ["smac:t warns 7"]);
+        assert!(run.debug_output.is_empty());
+    }
+
+    /// The kernel registers the services that Switch 2 programs open when
+    /// they start: sm: gives a session to each of them.
+    #[test]
+    fn sm_opens_the_application_services() {
+        let run = run_nro(&nro(super::open_the_application_services())).unwrap();
+        assert_eq!(run.result.unwrap().x[22..24], [6, 0]);
+    }
+
+    /// A break that only notifies succeeds. Another break stops the run
+    /// with its reason, and its data as a Result code when it has 4 bytes.
+    #[test]
+    fn break_stops_the_run_with_its_reason_and_data() {
+        let run = run_nro(&nro(super::break_that_only_notifies())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0);
+        let run = run_nro(&nro(super::break_with_a_result())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "the program stopped with svcBreak (Panic): Result 0xd401"
+        );
+        let run = run_nro(&nro(super::break_with_data())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]"
+        );
+    }
+
     #[test]
     fn connect_to_an_unknown_port_names_it() {
         let run = run_nro(&nro(super::connect_to_an_unknown_port())).unwrap();
@@ -2197,6 +2413,20 @@ mod needs_vm {
             run.result.unwrap_err().to_string(),
             "unsupported: svcSetThreadCoreMask with no ideal core (-1)"
         );
+    }
+
+    /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,
+    /// InvalidCurrentMemory (0xd401) for a kernel address, success when
+    /// the lock changed, InvalidHandle (0xe401) for an owner that is not a
+    /// thread. An unlock with no waiter frees the lock. A wait with no
+    /// timeout frees the lock, marks the key and gives TimedOut (0xea01).
+    /// A signal with no waiter clears the key.
+    #[test]
+    fn lock_and_condition_variable_svcs_check_their_arguments() {
+        let run = run_nro(&nro(super::lock_and_condition_variable_checks())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0xcc01, 0xd401, 0, 0xe401]);
+        assert_eq!(x[23..29], [0xcc01, 0, 0xea01, 0, 1, 0]);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority

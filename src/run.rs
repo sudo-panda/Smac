@@ -168,6 +168,7 @@ pub fn emulate(
     // The application areas of amiibo keep the program ID.
     kernel.nfc_reader().set_program_id(program.program_id);
     kernel.set_debug_sink(|text| println!("{text}"));
+    kernel.set_warning_sink(|text| eprintln!("smac: warning: {text}"));
     setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
     // The kernel has the sink of the screen.
