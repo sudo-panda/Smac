@@ -40,6 +40,14 @@ const PERFORMANCE_MODE_BOOST: u32 = 1;
 /// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
 const RESULT_NO_MESSAGES: u32 = 0x680;
 
+/// NoDataInChannel of AM (module 128, description 2): a channel of launch
+/// parameters has no data (Eden am_results.h, ResultNoDataInChannel).
+const RESULT_NO_DATA_IN_CHANNEL: u32 = 2 << 9 | 128;
+
+/// The launch parameter kind of the user channel (Eden am_types.h,
+/// LaunchParameterKind::UserChannel).
+const LAUNCH_PARAMETER_USER_CHANNEL: u32 = 1;
+
 /// The state of the applet of the application, which all its interfaces
 /// share, as the Applet of Eden (src/core/hle/service/am/applet.h).
 ///
@@ -662,6 +670,34 @@ impl Interface for ApplicationFunctions {
 const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
 
 impl ApplicationFunctions {
+    /// PopLaunchParameter (1): takes a u32 LaunchParameterKind and gives an
+    /// IStorage with the next launch parameter of the kind. Eden gives the
+    /// user channel data of the application that launched this one, and
+    /// NoDataInChannel when the channel is empty (application_functions.cpp
+    /// and applet_manager.cpp). Smac starts the application from the
+    /// frontend, so its user channel is empty. Other kinds give an error.
+    fn pop_launch_parameter(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let kind = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "IApplicationFunctions PopLaunchParameter with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        if kind != LAUNCH_PARAMETER_USER_CHANNEL {
+            return Err(Error::Unimplemented(format!(
+                "IApplicationFunctions PopLaunchParameter of the kind {kind}"
+            )));
+        }
+        Ok(Reply::with_result(RESULT_NO_DATA_IN_CHANNEL))
+    }
+
     /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
     /// the application uses. Eden gives the system language if the NACP of
     /// the application supports it, and allows all languages with no NACP
@@ -721,6 +757,11 @@ impl ApplicationFunctions {
 impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
     const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "PopLaunchParameter",
+            handler: ApplicationFunctions::pop_launch_parameter,
+        },
         Command {
             id: 21,
             name: "GetDesiredLanguage",
@@ -1085,6 +1126,24 @@ mod tests {
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(context.warnings.len(), 2);
         assert!(context.warnings[1].ends_with("Smac gives no output, as Lichii and Eglantine do"));
+    }
+
+    /// The user channel is empty, and other kinds give an error.
+    #[test]
+    fn the_user_channel_has_no_launch_parameter() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let mut context = TestContext::default();
+        let pop = |kind: u32| Request {
+            data: kind.to_le_bytes().to_vec(),
+            ..request(1)
+        };
+        let reply = Session::invoke(&mut functions, &mut context, &pop(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(0x480));
+        let error = Session::invoke(&mut functions, &mut context, &pop(3)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unimplemented IApplicationFunctions PopLaunchParameter of the kind 3"
+        );
     }
 
     #[test]
