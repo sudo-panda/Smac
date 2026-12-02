@@ -115,6 +115,17 @@ pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// (kernel.cpp, Kernel::queryMemory) give 0.
 const PAGE_INFO: u64 = 0;
 
+/// svcBreak (`svc 0x26` in libnx svc.s). W0 is the BreakReason, X1 the
+/// address and X2 the size of its data. W0 returns a Result code.
+pub const SVC_BREAK: u16 = 0x26;
+
+/// The BreakReason flag of a break that only notifies a debugger
+/// (BreakReason_NotificationOnlyFlag in libnx svc.h).
+const BREAK_NOTIFICATION_ONLY: u32 = 1 << 31;
+
+/// The most data of svcBreak that the error shows.
+const BREAK_DATA_LIMIT: u64 = 0x40;
+
 /// svcMapPhysicalMemory (`svc 0x2c` in libnx svc.s). X0 is the address and
 /// X1 the size. W0 returns a Result code.
 pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
@@ -521,6 +532,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
         SVC_GET_INFO => "GetInfo",
         SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
+        SVC_BREAK => "Break",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
     })
@@ -934,6 +946,21 @@ impl<M: UserMemory> Kernel<M> {
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
         reply(vcpu, result)
+    }
+
+    /// svcBreak. A break that only notifies a debugger succeeds: Smac has
+    /// no debugger. Another break stops the run with `Error::Break`, with
+    /// the first `BREAK_DATA_LIMIT` bytes of its data, as Eden logs them
+    /// (svc_exception.cpp, Break). Data that EL0 cannot read is left out.
+    fn break_(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let reason = vcpu.reg(Reg::x(0))? as u32;
+        if reason & BREAK_NOTIFICATION_ONLY != 0 {
+            return reply(vcpu, RESULT_SUCCESS);
+        }
+        let address = vcpu.reg(Reg::x(1))?;
+        let size = vcpu.reg(Reg::x(2))?.min(BREAK_DATA_LIMIT);
+        let data = read_user_bytes(&self.memory, address, size).unwrap_or_default();
+        Err(Error::Break { reason, data })
     }
 
     /// svcMapPhysicalMemory, with the checks of Eden in their order
@@ -1688,6 +1715,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
+            SVC_BREAK => self.break_(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,

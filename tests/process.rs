@@ -660,6 +660,41 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// svcBreak (0x26): W0 the reason, X1 the address and X2 the size of the
+// data. A PostLoadDll break that only notifies (bit 31).
+guest_program!(
+    break_that_only_notifies,
+    "    movz w0, #0x8000, lsl #16",
+    "    orr  w0, w0, #4          // PostLoadDll, notification only",
+    "    mov  x1, #0",
+    "    mov  x2, #0",
+    "    svc  #0x26",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
+// svcBreak with Panic and a Result code of 4 bytes.
+guest_program!(
+    break_with_a_result,
+    "    mov  w0, #0              // Panic",
+    "    adr  x1, 1f",
+    "    mov  x2, #4",
+    "    svc  #0x26",
+    "    svc  #0x07",
+    "1:  .word 0xd401",
+);
+
+// svcBreak with Assert and 6 bytes of data.
+guest_program!(
+    break_with_data,
+    "    mov  w0, #1              // Assert",
+    "    adr  x1, 1f",
+    "    mov  x2, #6",
+    "    svc  #0x26",
+    "    svc  #0x07",
+    "1:  .byte 1, 2, 3, 4, 5, 6",
+);
+
 guest_program!(
     connect_to_an_unknown_port,
     "    adr  x1, 1f",
@@ -2027,6 +2062,24 @@ mod needs_vm {
     fn sm_opens_the_application_services() {
         let run = run_nro(&nro(super::open_the_application_services())).unwrap();
         assert_eq!(run.result.unwrap().x[22..24], [6, 0]);
+    }
+
+    /// A break that only notifies succeeds. Another break stops the run
+    /// with its reason, and its data as a Result code when it has 4 bytes.
+    #[test]
+    fn break_stops_the_run_with_its_reason_and_data() {
+        let run = run_nro(&nro(super::break_that_only_notifies())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0);
+        let run = run_nro(&nro(super::break_with_a_result())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "the program stopped with svcBreak (Panic): Result 0xd401"
+        );
+        let run = run_nro(&nro(super::break_with_data())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "the program stopped with svcBreak (Assert): data [01, 02, 03, 04, 05, 06]"
+        );
     }
 
     #[test]
