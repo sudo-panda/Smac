@@ -4,7 +4,8 @@
 
 //! The window of the command-line binary. It shows the frames of the
 //! compositor with the Metal renderer in a CAMetalLayer, and gives the keys
-//! of the host keyboard to the controller of player 1 (smac::keyboard).
+//! and the buttons of the mouse to the controllers of the players with
+//! keyboard profiles (smac::keyboard).
 //!
 //! The window runs on the main thread, as AppKit needs; the program runs on
 //! other threads. They share a mailbox with the last frame, and the
@@ -26,15 +27,16 @@ use objc2_metal::MTLCommandBuffer;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ButtonSource, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::compositor::Frame;
 use crate::hid;
-use crate::keyboard::{self, Key, Keyboard};
+use crate::keyboard::{KeyEvent, Keyboard};
+use crate::mapping::{Mapping, MouseButton};
 use crate::renderer::{Renderer, TARGET_FORMAT};
 
 /// The size of the window at the start, in points: the size of the frames
@@ -57,33 +59,15 @@ impl Mailbox {
     }
 }
 
-/// The key of the keyboard mapping on the host key `code`, if there is one.
-pub fn key(code: KeyCode) -> Option<Key> {
-    Some(match code {
-        KeyCode::KeyA => Key::A,
-        KeyCode::KeyC => Key::C,
-        KeyCode::KeyD => Key::D,
-        KeyCode::KeyE => Key::E,
-        KeyCode::KeyF => Key::F,
-        KeyCode::KeyH => Key::H,
-        KeyCode::KeyI => Key::I,
-        KeyCode::KeyJ => Key::J,
-        KeyCode::KeyK => Key::K,
-        KeyCode::KeyL => Key::L,
-        KeyCode::KeyO => Key::O,
-        KeyCode::KeyQ => Key::Q,
-        KeyCode::KeyS => Key::S,
-        KeyCode::KeyU => Key::U,
-        KeyCode::KeyV => Key::V,
-        KeyCode::KeyW => Key::W,
-        KeyCode::KeyX => Key::X,
-        KeyCode::KeyZ => Key::Z,
-        KeyCode::ArrowUp => Key::Up,
-        KeyCode::ArrowDown => Key::Down,
-        KeyCode::ArrowLeft => Key::Left,
-        KeyCode::ArrowRight => Key::Right,
-        KeyCode::Minus => Key::Minus,
-        KeyCode::Equal => Key::Equal,
+/// The mouse button of the mappings for a button of winit, if it has one.
+fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
+    use winit::event::MouseButton as W;
+    Some(match button {
+        W::Left => MouseButton::Left,
+        W::Right => MouseButton::Right,
+        W::Middle => MouseButton::Middle,
+        W::Back => MouseButton::Back,
+        W::Forward => MouseButton::Forward,
         _ => return None,
     })
 }
@@ -92,8 +76,10 @@ pub fn key(code: KeyCode) -> Option<Key> {
 pub struct Program {
     /// The last frame.
     pub mailbox: Mailbox,
-    /// The input of the controller, once the kernel exists.
+    /// The input of the controllers, once the kernel exists.
     pub inputs: mpsc::Receiver<hid::Input>,
+    /// The players that get the keys of the window, and their mappings.
+    pub keyboards: Vec<(usize, Mapping)>,
     /// True when the run of the program ended.
     pub ended: Arc<AtomicBool>,
 }
@@ -149,7 +135,7 @@ fn fit_layer(layer: &CAMetalLayer, window: &dyn Window) {
 struct App {
     program: Program,
     renderer: Renderer,
-    keyboard: Option<Keyboard>,
+    keyboards: Vec<Keyboard>,
     window: Option<(Box<dyn Window>, Retained<CAMetalLayer>)>,
     closed: Rc<Cell<Option<Closed>>>,
     error: Rc<Cell<Option<String>>>,
@@ -187,15 +173,16 @@ impl App {
     }
 
     fn key_event(&mut self, event: &winit::event::KeyEvent) {
-        let (Some(keyboard), PhysicalKey::Code(code)) = (&mut self.keyboard, event.physical_key)
-        else {
+        let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
-        if let (Some(key), false) = (key(code), event.repeat) {
-            keyboard.handle(keyboard::KeyEvent {
-                key,
-                pressed: event.state == ElementState::Pressed,
-            });
+        if event.repeat {
+            return;
+        }
+        // The mappings name the key by its W3C name, as winit prints it.
+        let event = KeyEvent::new(&code.to_string(), event.state == ElementState::Pressed);
+        for keyboard in &mut self.keyboards {
+            keyboard.handle(&event);
         }
     }
 }
@@ -220,7 +207,11 @@ impl ApplicationHandler for App {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         if let Ok(input) = self.program.inputs.try_recv() {
-            self.keyboard = Some(Keyboard::new(input));
+            self.keyboards = (self.program.keyboards.iter())
+                .map(|(player, mapping)| {
+                    Keyboard::with_mapping(input.clone(), *player, mapping.clone())
+                })
+                .collect();
         }
         if let Some((window, _)) = &self.window {
             window.request_redraw();
@@ -249,9 +240,20 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => self.key_event(&event),
+            WindowEvent::PointerButton {
+                state,
+                button: ButtonSource::Mouse(button),
+                ..
+            } => {
+                if let Some(button) = mouse_button(button) {
+                    for keyboard in &mut self.keyboards {
+                        keyboard.mouse(button, state == ElementState::Pressed);
+                    }
+                }
+            }
             // Keys that go up while the window has no focus send no event.
             WindowEvent::Focused(false) => {
-                if let Some(keyboard) = &mut self.keyboard {
+                for keyboard in &mut self.keyboards {
                     keyboard.release_all();
                 }
             }
@@ -271,7 +273,7 @@ pub fn run(
     let app = App {
         program,
         renderer: Renderer::new()?,
-        keyboard: None,
+        keyboards: Vec::new(),
         window: None,
         closed: Rc::clone(&closed),
         error: Rc::clone(&error),
@@ -285,15 +287,31 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::KeyCode;
+
     use super::*;
 
+    /// winit prints the names of keys that the mappings use.
     #[test]
-    fn host_keys_have_the_keys_of_the_mapping() {
-        assert_eq!(key(KeyCode::KeyW), Some(Key::W));
-        assert_eq!(key(KeyCode::ArrowLeft), Some(Key::Left));
-        assert_eq!(key(KeyCode::Equal), Some(Key::Equal));
-        assert_eq!(key(KeyCode::KeyB), None);
-        assert_eq!(key(KeyCode::Space), None);
+    fn winit_names_keys_as_the_mappings_do() {
+        assert_eq!(KeyCode::KeyW.to_string(), "KeyW");
+        assert_eq!(KeyCode::ArrowLeft.to_string(), "ArrowLeft");
+        for input in crate::mapping::Mapping::default_keyboard()
+            .bindings
+            .values()
+        {
+            let crate::mapping::HostInput::Key(name) = input else {
+                panic!("{input} is not a key");
+            };
+            assert_eq!(name.parse::<KeyCode>().unwrap().to_string(), *name);
+        }
+    }
+
+    #[test]
+    fn mouse_buttons_have_their_names() {
+        use winit::event::MouseButton as W;
+        assert_eq!(mouse_button(W::Left), Some(MouseButton::Left));
+        assert_eq!(mouse_button(W::Forward), Some(MouseButton::Forward));
     }
 
     #[test]

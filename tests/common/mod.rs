@@ -19,6 +19,7 @@ use smac::context::ThreadContext;
 use smac::cores;
 use smac::event::EventId;
 use smac::fsp;
+use smac::gamepads::{GamepadEvent, Gamepads};
 use smac::hv::{
     Control, Error, GuestMemory, HostCallHandler, PAGE_SIZE, Permissions, Reg, SysReg, Vcpu, Vm,
     run_until_stop,
@@ -28,6 +29,7 @@ use smac::kernel::{Kernel, SvcCall, Trace};
 use smac::keyboard::{KeyEvent, Keyboard};
 use smac::layout::{ADDRESS_SPACE, CODE_START};
 use smac::loader;
+use smac::mapping::Mapping;
 use smac::memory_map::{MemoryMap, Permission, Regions};
 use smac::mmu::{self, Access, PageTables};
 use smac::npdm::Npdm;
@@ -478,6 +480,16 @@ pub fn run_nro_with(
     run_image(&image, trace, limit)
 }
 
+/// Like `run_nro`, with `setup`, which can change the kernel before the
+/// run.
+pub fn run_nro_with_setup(
+    bytes: &[u8],
+    setup: impl FnOnce(&mut Kernel<&ProcessMemory<'_>>),
+) -> Result<Run, Error> {
+    let image = loader::nro_image(&Nro::parse(bytes).unwrap());
+    run_image_with(&image, Trace::default(), DEADLINE, setup).map(|(run, _)| run)
+}
+
 /// Like `run_nro`, and gives the frames that the compositor shows.
 pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
@@ -492,27 +504,31 @@ pub fn run_nro_with_frames(bytes: &[u8]) -> Result<(Run, Vec<Frame>), Error> {
     Ok((run, frames))
 }
 
-/// Like `run_nro`, with key events of the host keyboard (smac::keyboard).
-/// The program prints "ready" when it reads the controller; then each event
-/// goes to the controller after the program printed one more line, the line
-/// of the state of the event before it. So each state reaches the program
-/// before the next, at any speed of the host.
-pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error> {
+/// Like `run_nro`, with events of a host input source, which the function
+/// that `make` gives for the controller input of hid hands to the
+/// controllers. The program prints "ready" when it reads the controller;
+/// then each event goes to the controllers after the program printed one
+/// more line, the line of the state of the event before it. So each state
+/// reaches the program before the next, at any speed of the host.
+pub fn run_nro_feeding<E: Send + 'static>(
+    bytes: &[u8],
+    events: Vec<E>,
+    make: impl FnOnce(smac::hid::Input) -> Box<dyn FnMut(E) + Send>,
+) -> Result<Run, Error> {
     let image = loader::nro_image(&Nro::parse(bytes).unwrap());
-    let events = events.to_vec();
     run_image_with(&image, Trace::default(), DEADLINE, move |kernel| {
         let (sender, lines) = mpsc::channel::<String>();
         kernel.set_debug_sink(move |text| {
             // The run can end before the feeder.
             let _ = sender.send(text.to_string());
         });
-        let mut keyboard = Keyboard::new(kernel.hid_input());
+        let mut handle = make(kernel.hid_input());
         thread::spawn(move || {
             if !lines.iter().any(|line| line == "ready") {
                 return;
             }
             for event in events {
-                keyboard.handle(event);
+                handle(event);
                 if lines.recv_timeout(DEADLINE).is_err() {
                     return;
                 }
@@ -520,6 +536,36 @@ pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error
         });
     })
     .map(|(run, _)| run)
+}
+
+/// Like `run_nro_feeding`, with key events of the host keyboard
+/// (smac::keyboard) for player 1.
+pub fn run_nro_with_keys(bytes: &[u8], events: &[KeyEvent]) -> Result<Run, Error> {
+    run_nro_feeding(bytes, events.to_vec(), |input| {
+        let mut keyboard = Keyboard::new(input);
+        Box::new(move |event: KeyEvent| keyboard.handle(&event))
+    })
+}
+
+/// The name of the fake gamepad of `run_nro_with_gamepad`.
+pub const FAKE_GAMEPAD: &str = "Fake Gamepad";
+
+/// Like `run_nro_feeding`, with the events of a fake host gamepad, which is
+/// the gamepad of player 1 with `mapping` (smac::gamepads). The gamepad has
+/// the ID 1 and the name `FAKE_GAMEPAD`, and is there from the start.
+pub fn run_nro_with_gamepad(
+    bytes: &[u8],
+    mapping: Mapping,
+    events: &[GamepadEvent],
+) -> Result<Run, Error> {
+    run_nro_feeding(bytes, events.to_vec(), |input| {
+        let mut gamepads = Gamepads::new(input, vec![(0, mapping, None)]);
+        gamepads.handle(GamepadEvent::Added {
+            id: 1,
+            name: FAKE_GAMEPAD.into(),
+        });
+        Box::new(move |event| gamepads.handle(event))
+    })
 }
 
 /// Like `run_nro`, for an ExeFS: the NSO `modules` in their load order and

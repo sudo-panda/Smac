@@ -82,11 +82,11 @@ mod needs_devkitpro {
         use super::super::common::nup::{
             BASE, TestFile, TestPackage, UPDATE, nup, raw_block_frame,
         };
-        use smac::keyboard::{Key, KeyEvent};
+        use smac::keyboard::KeyEvent;
 
         use super::super::common::{
             DEADLINE, TEST_SHARED_MEMORY_TEXT, homebrew, run_nro, run_nro_with_frames,
-            run_nro_with_keys, run_program,
+            run_nro_with_gamepad, run_nro_with_keys, run_nro_with_setup, run_program,
         };
 
         /// The HLE loop: hello runs until the first SVC that the kernel
@@ -416,6 +416,107 @@ mod needs_devkitpro {
             );
         }
 
+        /// players finds the controllers of five players in handheld mode, as
+        /// Ryujinx connects them (NpadDevices.cs, SetupNpad): player 1 has a
+        /// handheld controller, which is the Handheld npad, so player 1 has
+        /// none; players 2 to 5 have a Joy-Con pair (style JoyDual 0x4, both
+        /// Joy-Con 0x30), a left Joy-Con (JoyLeft 0x8, 0x10), a right Joy-Con
+        /// (JoyRight 0x10, 0x20) and a Pro Controller (FullKey 0x1, 0x1).
+        /// The footers are those of handheld mode (libnx
+        /// HidAppletFooterUiType). The buttons of player n are bit n - 1, and
+        /// each reaches its npad.
+        #[test]
+        fn players_have_their_controller_types() {
+            use smac::hid::{ControllerType, PadState};
+            let run = run_nro_with_setup(&homebrew::nro("players"), |kernel| {
+                let input = kernel.hid_input();
+                input.set_docked(false);
+                let types = [
+                    ControllerType::Handheld,
+                    ControllerType::JoyConPair,
+                    ControllerType::JoyConLeft,
+                    ControllerType::JoyConRight,
+                    ControllerType::ProController,
+                ];
+                for (player, controller) in types.into_iter().enumerate() {
+                    input.connect(player, Some(controller)).unwrap();
+                    let state = PadState {
+                        buttons: 1 << player,
+                        ..PadState::default()
+                    };
+                    input.set(player, state);
+                }
+            })
+            .unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "player 1: style 0x0, device type 0x0, footer 0, buttons 0x0",
+                    "player 2: style 0x4, device type 0x30, footer 4, buttons 0x2",
+                    "player 3: style 0x8, device type 0x10, footer 2, buttons 0x4",
+                    "player 4: style 0x10, device type 0x20, footer 3, buttons 0x8",
+                    "player 5: style 0x1, device type 0x1, footer 12, buttons 0x10",
+                    "handheld: style 0x2, device type 0xc, footer 4, buttons 0x1",
+                ]
+            );
+        }
+
+        /// The milestone 12 test: a fake host gamepad drives player 1 with a
+        /// mapping that swaps A and B of the default gamepad mapping. Its
+        /// east button, A by default, reaches the
+        /// program as B (0x2). Its left stick axis goes through the deadzone
+        /// to 32767 and sets StickLRight (0x40000); its start button is Plus
+        /// (0x400). Bits of libnx HidNpadButton.
+        #[test]
+        fn a_remapped_gamepad_button_reaches_the_program() {
+            use smac::gamepads::GamepadEvent;
+            use smac::mapping::{Button, GamepadAxis, GamepadButton, HostInput, Mapping, Target};
+            let mut mapping = Mapping::default_gamepad();
+            mapping.bindings.insert(
+                Target::Button(Button::A),
+                HostInput::Button(GamepadButton::South),
+            );
+            mapping.bindings.insert(
+                Target::Button(Button::B),
+                HostInput::Button(GamepadButton::East),
+            );
+            let button = |button, pressed| GamepadEvent::Button {
+                id: 1,
+                button,
+                pressed,
+            };
+            let axis = |value| GamepadEvent::Axis {
+                id: 1,
+                axis: GamepadAxis::LeftX,
+                value,
+            };
+            let events = [
+                button(GamepadButton::East, true),
+                axis(i16::MAX),
+                button(GamepadButton::East, false),
+                axis(0),
+                button(GamepadButton::Start, true),
+                button(GamepadButton::Start, false),
+            ];
+            let run = run_nro_with_gamepad(&homebrew::nro("keys"), mapping, &events).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(
+                run.debug_output,
+                [
+                    "ready",
+                    "buttons 0x2, left 0 0, right 0 0",
+                    "buttons 0x40002, left 32767 0, right 0 0",
+                    "buttons 0x40000, left 32767 0, right 0 0",
+                    "buttons 0x0, left 0 0, right 0 0",
+                    "buttons 0x400, left 0 0, right 0 0",
+                    "buttons 0x0, left 0 0, right 0 0",
+                ]
+            );
+        }
+
         /// The milestone 10 test: a fixed sequence of host key events reaches
         /// the program as the buttons and sticks of the Pro Controller, with
         /// the default keyboard mapping of Ryujinx (smac::keyboard): one stick
@@ -423,16 +524,16 @@ mod needs_devkitpro {
         /// 0x1, Plus 0x400, StickLUp 0x20000, StickRRight 0x400000.
         #[test]
         fn keys_reach_the_program_as_buttons() {
-            let key = |key: Key, pressed: bool| KeyEvent { key, pressed };
+            let key = KeyEvent::new;
             let events = [
-                key(Key::Z, true),
-                key(Key::W, true),
-                key(Key::Z, false),
-                key(Key::L, true),
-                key(Key::W, false),
-                key(Key::L, false),
-                key(Key::Equal, true),
-                key(Key::Equal, false),
+                key("KeyZ", true),
+                key("KeyW", true),
+                key("KeyZ", false),
+                key("KeyL", true),
+                key("KeyW", false),
+                key("KeyL", false),
+                key("Equal", true),
+                key("Equal", false),
             ];
             let run = run_nro_with_keys(&homebrew::nro("keys"), &events).unwrap();
             run.result.unwrap();

@@ -142,12 +142,14 @@ fn frame_writer(
 }
 
 /// Runs `program` until it ends, or until `limit`. `setup` can change the
-/// kernel before the run.
+/// kernel before the run; its error ends the run before it starts.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn emulate(
     program: smac::program::Program,
     limit: Option<Duration>,
-    setup: impl FnOnce(&mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>),
+    setup: impl FnOnce(
+        &mut smac::kernel::Kernel<&smac::process::ProcessMemory<'_>>,
+    ) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
     use smac::hv::Vm;
     use smac::kernel::Kernel;
@@ -161,7 +163,7 @@ fn emulate(
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     fsp::register(kernel.registry_mut(), romfs);
     kernel.set_debug_sink(|text| println!("{text}"));
-    setup(&mut kernel);
+    setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
     // The kernel has the sink of the screen.
     drop(kernel);
@@ -170,11 +172,89 @@ fn emulate(
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run(options: Options) -> Result<(), BoxError> {
-    // A program that does not load opens no window.
+    // A program that does not load, or a bad input config, opens no window.
     let program = smac::program::load(&options.path)?;
+    let controllers = Controllers::load(program.program_id)?;
     match options.headless {
-        Some(folder) => run_headless(program, options.limit, folder),
-        None => run_windowed(program, options.limit),
+        Some(folder) => run_headless(program, options.limit, &controllers, folder),
+        None => run_windowed(program, options.limit, controllers),
+    }
+}
+
+/// The controllers of the players: docked or handheld mode, and the
+/// profile of each player that has one, from the input config in the data
+/// folder (smac::profile).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct Controllers {
+    docked: bool,
+    /// Each player with a profile, its profile, and the name of its
+    /// gamepad.
+    players: Vec<(usize, smac::profile::Profile, Option<String>)>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Controllers {
+    /// The controllers for the program with the program ID `program_id`.
+    fn load(program_id: Option<u64>) -> Result<Controllers, BoxError> {
+        use smac::hid::ControllerType;
+        use smac::mapping::DeviceKind;
+        use smac::profile::{InputConfig, Profiles};
+
+        let data_dir = smac::data_dir::data_dir()?;
+        let config = InputConfig::load(&data_dir, program_id)?;
+        let profiles = Profiles::new(&data_dir);
+        let mut players = Vec::new();
+        for (player, settings) in config.players.iter().enumerate() {
+            let Some(settings) = settings else {
+                continue;
+            };
+            let profile = profiles.load(&settings.profile)?;
+            if profile.controller == ControllerType::Handheld && player != 0 {
+                return Err(format!(
+                    "player {} has the profile \"{}\" of a handheld controller, which only \
+                     player 1 can have",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            if profile.controller == ControllerType::Handheld && config.docked {
+                return Err(format!(
+                    "player 1 has the profile \"{}\" of a handheld controller, which connects \
+                     only in handheld mode: set docked = false in the input config",
+                    settings.profile
+                )
+                .into());
+            }
+            if settings.device.is_some() && profile.mapping.kind != DeviceKind::Gamepad {
+                return Err(format!(
+                    "player {} has a device, but the profile \"{}\" is not a gamepad profile",
+                    player + 1,
+                    settings.profile
+                )
+                .into());
+            }
+            players.push((player, profile, settings.device.clone()));
+        }
+        Ok(Controllers {
+            docked: config.docked,
+            players,
+        })
+    }
+
+    /// Gives the players their controllers in `input`.
+    fn connect(&self, input: &smac::hid::Input) {
+        input.set_docked(self.docked);
+        for player in 0..smac::hid::PLAYERS {
+            let controller = self
+                .players
+                .iter()
+                .find(|(p, _, _)| *p == player)
+                .map(|(_, profile, _)| profile.controller);
+            input
+                .connect(player, controller)
+                .expect("load checks the players");
+        }
     }
 }
 
@@ -183,14 +263,17 @@ fn run(options: Options) -> Result<(), BoxError> {
 fn run_headless(
     program: smac::program::Program,
     limit: Option<Duration>,
+    controllers: &Controllers,
     folder: PathBuf,
 ) -> Result<(), BoxError> {
     let (sender, writer) = frame_writer(folder)?;
     let result = emulate(program, limit, |kernel| {
+        controllers.connect(&kernel.hid_input());
         // The writer ends only after the run.
         kernel.screen().set_sink(move |frame| {
             let _ = sender.send(frame);
         });
+        Ok(())
     });
     let written = writer.join().expect("the frame writer does not panic");
     result?;
@@ -198,14 +281,31 @@ fn run_headless(
 }
 
 /// Runs the program on other threads, and shows its frames in a window on
-/// this thread, the main thread. Closing the window ends Smac.
+/// this thread, the main thread. Closing the window ends Smac. The players
+/// with keyboard profiles get the keys of the window, and the players with
+/// gamepad profiles get the host gamepads (smac::gamepads).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Result<(), BoxError> {
+fn run_windowed(
+    program: smac::program::Program,
+    limit: Option<Duration>,
+    controllers: Controllers,
+) -> Result<(), BoxError> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use smac::gamepads::Gamepads;
+    use smac::mapping::DeviceKind;
     use smac::window::{self, Closed, Mailbox, Program};
     use winit::event_loop::EventLoop;
+
+    let (mut keyboards, mut gamepads) = (Vec::new(), Vec::new());
+    for (player, profile, device) in &controllers.players {
+        let mapping = profile.mapping.clone();
+        match mapping.kind {
+            DeviceKind::Keyboard => keyboards.push((*player, mapping)),
+            DeviceKind::Gamepad => gamepads.push((*player, mapping, device.clone())),
+        }
+    }
 
     let event_loop = EventLoop::new()?;
     let proxy = event_loop.create_proxy();
@@ -215,11 +315,19 @@ fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Res
     let side = Program {
         mailbox: mailbox.clone(),
         inputs,
+        keyboards,
         ended: Arc::clone(&ended),
     };
     let emulator = std::thread::spawn(move || {
         let waker = proxy.clone();
+        // The thread of the gamepads reads them while the program runs.
+        let mut gamepad_thread = None;
         let result = emulate(program, limit, |kernel| {
+            controllers.connect(&kernel.hid_input());
+            if !gamepads.is_empty() {
+                let players = Gamepads::new(kernel.hid_input(), gamepads);
+                gamepad_thread = Some(smac::gamepads::spawn(players)?);
+            }
             // The window can end before the program.
             let _ = inputs_sender.send(kernel.hid_input());
             proxy.wake_up();
@@ -227,7 +335,9 @@ fn run_windowed(program: smac::program::Program, limit: Option<Duration>) -> Res
                 mailbox.put(frame);
                 proxy.wake_up();
             });
+            Ok(())
         });
+        drop(gamepad_thread);
         ended.store(true, Ordering::Release);
         waker.wake_up();
         result

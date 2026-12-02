@@ -35,7 +35,10 @@ fn folder(name: &str) -> std::path::PathBuf {
 }
 
 fn smac(arguments: &[&Path]) -> Output {
+    // A data folder that does not exist: the default input config.
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli/no-data");
     Command::new(env!("CARGO_BIN_EXE_smac"))
+        .env("SMAC_DATA_DIR", data)
         .args(arguments)
         .output()
         .unwrap()
@@ -64,6 +67,35 @@ fn a_bad_command_line_gives_the_usage_and_status_2() {
     );
 }
 
+/// A handheld profile in docked mode would connect no controller: Smac
+/// says so before the run, so the test needs no VM.
+#[test]
+fn a_handheld_profile_in_docked_mode_is_an_error() {
+    let folder = folder("handheld-docked");
+    let data = folder.join("data");
+    std::fs::create_dir_all(data.join("profiles")).unwrap();
+    std::fs::write(data.join("input.toml"), "[players.1]\nprofile = \"hh\"\n").unwrap();
+    std::fs::write(
+        data.join("profiles/hh.toml"),
+        "controller = \"handheld\"\ndevice = \"keyboard\"\n",
+    )
+    .unwrap();
+    let nro = folder.join("hello.nro");
+    std::fs::write(&nro, common::nro(hello())).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_smac"))
+        .env("SMAC_DATA_DIR", &data)
+        .args(["--headless"])
+        .args([&folder.join("frames"), &nro])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("connects only in handheld mode"),
+        "{stderr}"
+    );
+}
+
 mod needs_vm {
     use super::*;
 
@@ -77,6 +109,7 @@ mod needs_vm {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-and-run.sh");
         let output = Command::new(script)
             .arg(env!("CARGO_BIN_EXE_smac"))
+            .env("SMAC_DATA_DIR", folder.join("data"))
             .args(["--seconds", "10", "--headless"])
             .arg(folder.join("frames"))
             .arg(&nro)
@@ -113,6 +146,42 @@ mod needs_devkitpro {
                 .collect()
         }
 
+        /// The input config of the data folder gives player 1 the
+        /// controller of its profile: a left Joy-Con (style JoyLeft 0x8,
+        /// device type 0x10, footer JoyDualLeftOnly 6 in docked mode), which
+        /// the test homebrew players finds.
+        #[test]
+        fn the_input_config_gives_players_their_controllers() {
+            let folder = folder("input-config");
+            let data = folder.join("data");
+            std::fs::create_dir_all(data.join("profiles")).unwrap();
+            std::fs::write(data.join("input.toml"), "[players.1]\nprofile = \"left\"\n").unwrap();
+            std::fs::write(
+                data.join("profiles/left.toml"),
+                "controller = \"joy_con_left\"\ndevice = \"keyboard\"\n",
+            )
+            .unwrap();
+            let nro = folder.join("players.nro");
+            std::fs::write(&nro, homebrew::nro("players")).unwrap();
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-and-run.sh");
+            let output = Command::new(script)
+                .arg(env!("CARGO_BIN_EXE_smac"))
+                .env("SMAC_DATA_DIR", &data)
+                .args(["--seconds", "20", "--headless"])
+                .args([&folder.join("frames"), &nro])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let line = "player 1: style 0x8, device type 0x10, footer 6, buttons 0x0";
+            assert!(stdout.lines().any(|output| output == line), "{stdout}");
+        }
+
         /// The milestone 11 test: the test homebrew display draws a fixed
         /// pattern into its framebuffer. In headless mode, smac writes each
         /// frame that the compositor shows to a PNG file and prints its
@@ -127,6 +196,7 @@ mod needs_devkitpro {
             let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-and-run.sh");
             let output = Command::new(script)
                 .arg(env!("CARGO_BIN_EXE_smac"))
+                .env("SMAC_DATA_DIR", folder.join("data"))
                 .args(["--seconds", "20", "--headless"])
                 .args([&frames, &nro])
                 .output()
