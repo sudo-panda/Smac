@@ -1279,8 +1279,9 @@ impl GpuSession {
     /// at the offsets 4 and 12 of the input and the u32 slot at offset 0x18;
     /// it unmaps the addresses and signals the event of the slot when the
     /// GPU is done (nx2_gsv.h, SubUnmapJob). Smac does the same; the null
-    /// GPU is done at once. A last address before the first gives an error;
-    /// Lichii unmaps nothing.
+    /// GPU is done at once. A range that is not whole 4 KiB pages gives an
+    /// error; Lichii unmaps nothing for a last address that is not after
+    /// the first, and unmaps other ranges as they are.
     fn unmap_gpu_memory(
         &mut self,
         context: &mut dyn Context,
@@ -1296,9 +1297,10 @@ impl GpuSession {
                 request.data.len()
             )));
         };
-        let Some(size) = last.checked_sub(first).and_then(|size| size.checked_add(1)) else {
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        let Some(size) = size.filter(|size| size.is_multiple_of(SMALL_PAGE_SIZE)) else {
             return Err(Error::Unsupported(format!(
-                "GpuSession 213 of {first:#x} to {last:#x}"
+                "GpuSession 213 of {first:#x} to {last:#x}, which is not whole 4 KiB pages"
             )));
         };
         self.mappings.unmap(first, size);
@@ -2528,6 +2530,17 @@ mod tests {
         );
         assert_eq!(context.events, [true]);
         assert!(Session::invoke(&mut gpu, &mut context, &unmap(0x2000, 0x1000)).is_err());
+        let error =
+            Session::invoke(&mut gpu, &mut context, &unmap(0x9000_0000, 0x9000_0000)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 213 of 0x90000000 to 0x90000000, which is not whole 4 KiB \
+             pages"
+        );
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_0000, 0x1000))
+        );
     }
 
     /// A sparse region job completes at once; a range that is not whole
