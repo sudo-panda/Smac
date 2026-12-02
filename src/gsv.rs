@@ -634,6 +634,13 @@ impl Vi2Session {
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
 
+    /// Commands 101 and 201: Lichii gives its zeroed reply, for "firmware commands
+    /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
+    fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("Vi2Session {}", request.command);
+        undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
+
     /// Command 11: Lichii gives a copy handle to a new event on each call,
     /// which it does not signal (nx2_gsv.h, ReturnEvent).
     fn command_11(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
@@ -672,6 +679,16 @@ impl Service for Vi2Session {
             id: 11,
             name: "Unknown11",
             handler: Vi2Session::command_11,
+        },
+        Command {
+            id: 101,
+            name: "Unknown101",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 201,
+            name: "Unknown201",
+            handler: Vi2Session::zeroed,
         },
     ];
     const TIPC: bool = true;
@@ -904,6 +921,10 @@ mod tests {
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
         }
         assert_eq!(context.events, [false, false]);
+        for command in [101, 201] {
+            let reply = Session::invoke(&mut Vi2Session, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.data, [0; 128]);
+        }
     }
 
     #[test]
