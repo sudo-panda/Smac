@@ -367,35 +367,9 @@ impl GraphicsSupervisor {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        let word = |index: usize| request.bytes::<4>(index * 4).map(u32::from_le_bytes);
-        let Some(count) = word(16) else {
-            return Err(Error::Unsupported(format!(
-                "GraphicsSupervisor 1510 with {} bytes of input, not 0x44",
-                request.data.len()
-            )));
-        };
-        let preference: Vec<u32> = (0..16).map(|index| word(index).unwrap()).collect();
-        let width = u64::from(preference[2] & 0xffff) + 1;
-        let height = u64::from(preference[2] >> 16) + 1;
+        let (preference, count) = image_preference(request, 1510)?;
+        let (size, rows) = image_layout(&preference, 1510)?;
         let block_height_log2 = preference[4];
-        let pitch = u64::from(preference[5]) * 64;
-        let bytes_per_pixel = match preference[6] {
-            1 | 4 => 4,
-            5 => 8,
-            _ => 0,
-        };
-        if bytes_per_pixel == 0
-            || block_height_log2 > 8
-            || pitch < width * bytes_per_pixel
-            || preference[5] > 4096
-        {
-            return Err(Error::Unsupported(format!(
-                "GraphicsSupervisor 1510 with the image preference {preference:x?}, whose \
-                 layout Lichii guesses"
-            )));
-        }
-        let rows = 1 << block_height_log2;
-        let size = pitch * height.next_multiple_of(rows);
         let seen = count == 1
             && preference[0] == 0
             && preference[1] == 2
@@ -414,6 +388,25 @@ impl GraphicsSupervisor {
             .flat_map(|value| value.to_le_bytes())
             .collect();
         undocumented(context, "GraphicsSupervisor 1510", data)
+    }
+
+    /// Command 435 (CalculateNativeImageSize in Lichii): takes the
+    /// preference of an image and a u32 count, as command 1510, and gives
+    /// the u64 size of the count of images, with a count of 0 as 1
+    /// (nx2_gsv.h). Smac gives the same, with a warning.
+    fn calculate_image_size(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (preference, count) = image_preference(request, 435)?;
+        let (size, _) = image_layout(&preference, 435)?;
+        let total = size * u64::from(count.max(1));
+        undocumented(
+            context,
+            "GraphicsSupervisor 435",
+            total.to_le_bytes().to_vec(),
+        )
     }
 
     /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
@@ -563,6 +556,11 @@ impl Service for GraphicsSupervisor {
             id: 434,
             name: "AttachGpuAddressSpace (Lichii's name)",
             handler: GraphicsSupervisor::command_434,
+        },
+        Command {
+            id: 435,
+            name: "CalculateNativeImageSize (Lichii's name)",
+            handler: GraphicsSupervisor::calculate_image_size,
         },
         Command {
             id: 497,
@@ -774,6 +772,47 @@ const GPU_VA_END: u64 = 0xc0_0000_0000;
 /// command 203 (nx2_gsv.h, GetVaRange; it says a kind is below 5, and 0 is
 /// none).
 const GPU_VA_KIND: u64 = 1;
+
+/// The 16 u32 words of the preference of an image and the u32 count of a
+/// request of GraphicsSupervisor `command`.
+fn image_preference(request: &Request, command: u32) -> Result<(Vec<u32>, u32), Error> {
+    let word = |index: usize| request.bytes::<4>(index * 4).map(u32::from_le_bytes);
+    let Some(count) = word(16) else {
+        return Err(Error::Unsupported(format!(
+            "GraphicsSupervisor {command} with {} bytes of input, not 0x44",
+            request.data.len()
+        )));
+    };
+    Ok(((0..16).map(|index| word(index).unwrap()).collect(), count))
+}
+
+/// The size of the image of `preference` and the rows of its blocks, as
+/// Lichii computes them (nx2_image_layout.h, Nx2CalculateImageLayout); see
+/// `GraphicsSupervisor::calculate_requirements`. A layout that Lichii
+/// guesses gives an error, for `command`.
+fn image_layout(preference: &[u32], command: u32) -> Result<(u64, u64), Error> {
+    let width = u64::from(preference[2] & 0xffff) + 1;
+    let height = u64::from(preference[2] >> 16) + 1;
+    let block_height_log2 = preference[4];
+    let pitch = u64::from(preference[5]) * 64;
+    let bytes_per_pixel = match preference[6] {
+        1 | 4 => 4,
+        5 => 8,
+        _ => 0,
+    };
+    if bytes_per_pixel == 0
+        || block_height_log2 > 8
+        || pitch < width * bytes_per_pixel
+        || preference[5] > 4096
+    {
+        return Err(Error::Unsupported(format!(
+            "GraphicsSupervisor {command} with the image preference {preference:x?}, whose \
+             layout Lichii guesses"
+        )));
+    }
+    let rows = 1 << block_height_log2;
+    Ok((pitch * height.next_multiple_of(rows), rows))
+}
 
 /// The alignment of the images of GraphicsSupervisor 1510 that Lichii has
 /// seen (nx2_image_layout.h).
@@ -2041,6 +2080,21 @@ mod tests {
         // A format outside the three.
         preference[6] = 2;
         assert!(Session::invoke(&mut supervisor, &mut context, &request(&preference)).is_err());
+        // Command 435: the size of the count of images, with 0 as 1.
+        preference[6] = 1;
+        preference[4] = 4;
+        preference[5] = 80;
+        preference[2] = 1279 | 719 << 16;
+        for (count, images) in [(0, 1), (1, 1), (3, 3)] {
+            preference[16] = count;
+            let size = Request {
+                message_type: 16 + 435,
+                command: 435,
+                ..request(&preference)
+            };
+            let reply = Session::invoke(&mut supervisor, &mut context, &size).unwrap();
+            assert_eq!(reply.data, (images * 80 * 64 * 720_u64).to_le_bytes());
+        }
     }
 
     #[test]
