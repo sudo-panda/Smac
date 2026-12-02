@@ -752,6 +752,14 @@ mod tests {
         fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             unreachable!()
         }
+
+        fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn physical_memory_size(&self) -> u64 {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a

@@ -243,6 +243,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
         vec![ram],
         map,
         HEAP_IPA,
+        /* physical_window= */ 0,
     );
     let mut kernel = Kernel::new(memory, loader::NRO_SETTINGS);
     let start = Instant::now();

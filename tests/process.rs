@@ -332,6 +332,16 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcMapPhysicalMemory of a page at the start of the alias region.
+guest_program!(
+    map_a_physical_page,
+    "    movz x0, #0x10, lsl #32  // the alias region",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
 guest_program!(
     get_info_of_a_session,
     "    adr  x1, 1f",
@@ -1629,6 +1639,14 @@ mod needs_vm {
         let run = run_nro(&nro(super::get_core_and_priority_masks())).unwrap();
         let x = run.result.unwrap().x;
         assert_eq!(x[19..23], [0, 0x3f, 0, !0xf]);
+    }
+
+    /// An NRO has no system resource: svcMapPhysicalMemory gives
+    /// InvalidState (0xfa01), as in Eden.
+    #[test]
+    fn map_physical_memory_needs_a_system_resource() {
+        let run = run_nro(&nro(super::map_a_physical_page())).unwrap();
+        assert_eq!(run.result.unwrap().x[19], 0xfa01);
     }
 
     #[test]

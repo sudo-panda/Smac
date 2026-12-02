@@ -22,8 +22,8 @@ use crate::{boot, vectors};
 
 /// The IPA of the first guest memory block. Each mapping gets its own
 /// block at the next free IPA, and the page tables come after the last
-/// block. The heap window comes after the page tables, and the shared
-/// memory window after the heap window.
+/// block. The heap window comes after the page tables, then the physical
+/// memory window, then the shared memory window.
 const IPA_START: u64 = 0x4000_0000;
 
 /// The offset of the boot stub in the kernel code page, after the vector
@@ -105,6 +105,7 @@ impl<'vm> Process<'vm> {
             GuestMemory::new(vm, tables.root(), TABLE_MEMORY_SIZE, Permissions::READ)?;
         write_tables(&mut table_memory, &tables)?;
         let heap_ipa = tables.root() + TABLE_MEMORY_SIZE as u64;
+        // The physical memory of a process fits in the application pool.
         let memory = ProcessMemory::new(
             vm,
             tables,
@@ -112,6 +113,7 @@ impl<'vm> Process<'vm> {
             blocks,
             memory_map(image),
             heap_ipa,
+            image.settings.console.application_pool_size(),
         );
         let result = memory.set_heap_size(image.heap_size)?;
         if result != RESULT_SUCCESS {
@@ -268,6 +270,9 @@ pub struct ProcessMemory<'vm> {
 /// blocks.
 const HEAP_BLOCK_SIZE: u64 = 2 << 20;
 
+/// The size of each guest memory block of the physical memory window.
+const PHYSICAL_BLOCK_SIZE: u64 = 2 << 20;
+
 /// The guest memory blocks of a process.
 struct Blocks<'vm> {
     /// The blocks of the mappings of the image.
@@ -280,7 +285,18 @@ struct Blocks<'vm> {
     /// its end, so it gives back their host memory, and the heap needs no
     /// more IPAs than its window.
     heap: Vec<GuestMemory<'vm>>,
-    /// The IPA of the shared memory window, after the heap window.
+    /// The IPA of the physical memory window, after the heap window: the
+    /// pages of svcMapPhysicalMemory, one after another.
+    physical_ipa: u64,
+    /// The size of the physical memory window.
+    physical_window: u64,
+    /// A block for each `PHYSICAL_BLOCK_SIZE` bytes of the window that
+    /// pages use, in IPA order. Each new block is zero.
+    physical: Vec<GuestMemory<'vm>>,
+    /// The size of the pages of the window that are mapped.
+    physical_used: u64,
+    /// The IPA of the shared memory window, after the physical memory
+    /// window.
     shared_ipa: u64,
     /// The block of each shared memory object, by `SharedMemoryId`, one
     /// after another from `shared_ipa`.
@@ -296,19 +312,48 @@ impl<'vm> Blocks<'vm> {
         if ipa >= self.shared_ipa {
             return self.shared.iter_mut().find(contains);
         }
+        if ipa >= self.physical_ipa {
+            let index = (ipa - self.physical_ipa) / PHYSICAL_BLOCK_SIZE;
+            return self.physical.get_mut(index as usize).filter(contains);
+        }
         if ipa >= self.heap_ipa {
             let index = (ipa - self.heap_ipa) / HEAP_BLOCK_SIZE;
             return self.heap.get_mut(index as usize).filter(contains);
         }
         self.image.iter_mut().find(contains)
     }
+
+    /// The IPA of a new zero page of the physical memory window, with a
+    /// new block when the page is the first of its block.
+    fn physical_page(&mut self, vm: &'vm Vm) -> Result<u64, Error> {
+        let offset = self.physical_used;
+        if offset >= self.physical_window {
+            return Err(Error::Unsupported(format!(
+                "more than {:#x} bytes of physical memory",
+                self.physical_window
+            )));
+        }
+        let ipa = self.physical_ipa + offset;
+        if offset.is_multiple_of(PHYSICAL_BLOCK_SIZE) {
+            let block = GuestMemory::new(
+                vm,
+                ipa,
+                PHYSICAL_BLOCK_SIZE as usize,
+                Permissions::READ | Permissions::WRITE,
+            )?;
+            self.physical.push(block);
+        }
+        self.physical_used += GRANULE;
+        Ok(ipa)
+    }
 }
 
 impl<'vm> ProcessMemory<'vm> {
     /// The memory of a process in `vm`. The heap window starts at
     /// `heap_ipa`, after the IPAs of `blocks` and of the table memory, and
-    /// is as large as the heap region. The shared memory window comes
-    /// after it.
+    /// is as large as the heap region. The physical memory window of
+    /// `physical_window` bytes comes after it, then the shared memory
+    /// window.
     pub fn new(
         vm: &'vm Vm,
         tables: PageTables,
@@ -316,8 +361,11 @@ impl<'vm> ProcessMemory<'vm> {
         blocks: Vec<GuestMemory<'vm>>,
         map: MemoryMap,
         heap_ipa: u64,
+        physical_window: u64,
     ) -> ProcessMemory<'vm> {
-        let shared_ipa = heap_ipa + map.heap_region().size;
+        let physical_ipa = heap_ipa + map.heap_region().size;
+        let physical_window = physical_window.next_multiple_of(PHYSICAL_BLOCK_SIZE);
+        let shared_ipa = physical_ipa + physical_window;
         ProcessMemory {
             vm,
             tables: Mutex::new(tables),
@@ -326,6 +374,10 @@ impl<'vm> ProcessMemory<'vm> {
                 image: blocks,
                 heap_ipa,
                 heap: Vec::new(),
+                physical_ipa,
+                physical_window,
+                physical: Vec::new(),
+                physical_used: 0,
                 shared_ipa,
                 shared: Vec::new(),
             }),
@@ -621,6 +673,30 @@ impl UserMemory for ProcessMemory<'_> {
             return Ok(result);
         }
         self.protect(va, size, Permission::READ_WRITE)
+    }
+
+    fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error> {
+        let mut map = lock(&self.map);
+        let free = match map.map_physical_memory(va, size, available) {
+            Ok(free) => free,
+            Err(result) => return Ok(result),
+        };
+        let mut tables = lock(&self.tables);
+        let mut blocks = lock(&self.blocks);
+        for region in free {
+            for offset in (0..region.size).step_by(GRANULE as usize) {
+                let ipa = blocks.physical_page(self.vm)?;
+                tables
+                    .map(region.start + offset, ipa, GRANULE, Access::UserReadWrite)
+                    .map_err(Error::Map)?;
+            }
+        }
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn physical_memory_size(&self) -> u64 {
+        lock(&self.map).physical_size()
     }
 
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {

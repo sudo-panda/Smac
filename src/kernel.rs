@@ -115,6 +115,10 @@ pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// (kernel.cpp, Kernel::queryMemory) give 0.
 const PAGE_INFO: u64 = 0;
 
+/// svcMapPhysicalMemory (`svc 0x2c` in libnx svc.s). X0 is the address and
+/// X1 the size. W0 returns a Result code.
+pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
+
 /// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
 /// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
 /// info.
@@ -209,9 +213,7 @@ pub const RESULT_USER_COPY_FAILED: u32 = 115 << 9 | 1;
 pub const RESULT_TIMED_OUT: u32 = 117 << 9 | 1;
 pub const RESULT_INVALID_STATE: u32 = 125 << 9 | 1;
 
-/// LimitReached (module 1, description 132): the 0x10801 "Memory resource
-/// limit reached" of svcSetHeapSize on the Switchbrew SVC page.
-pub const RESULT_LIMIT_REACHED: u32 = 132 << 9 | 1;
+pub use crate::memory_map::RESULT_LIMIT_REACHED;
 
 /// The longest port name, with its zero byte, that svcConnectToNamedPort
 /// reads: Ryujinx (Syscall.cs, ConnectToNamedPort).
@@ -340,6 +342,14 @@ pub trait UserMemory {
     /// Unlocks the memory of a transfer memory that closed, and gives the
     /// Result code.
     fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
+
+    /// The memory part of svcMapPhysicalMemory: maps new zero memory at the
+    /// free pages of `size` bytes at `va`, at most `available` bytes, and
+    /// gives the Result code. The kernel checked the arguments.
+    fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error>;
+
+    /// The size of the memory that svcMapPhysicalMemory mapped.
+    fn physical_memory_size(&self) -> u64;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -427,6 +437,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     fn unlock_transfer_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
         (**self).unlock_transfer_memory(va, size)
     }
+
+    fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error> {
+        (**self).map_physical_memory(va, size, available)
+    }
+
+    fn physical_memory_size(&self) -> u64 {
+        (**self).physical_memory_size()
+    }
 }
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
@@ -491,6 +509,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SEND_SYNC_REQUEST => "SendSyncRequest",
         SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
         SVC_GET_INFO => "GetInfo",
+        SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
     })
@@ -832,7 +851,10 @@ impl<M: UserMemory> Kernel<M> {
     /// heap, the code, the main thread stack and the system resource, as
     /// in Eden (k_process.cpp, GetUsedUserPhysicalMemorySize).
     fn used_memory(&self) -> u64 {
-        self.memory.heap_size() + self.settings.startup_memory + self.settings.system_resource_size
+        self.memory.heap_size()
+            + self.memory.physical_memory_size()
+            + self.settings.startup_memory
+            + self.settings.system_resource_size
     }
 
     /// The largest heap: the memory that the process can use, less the
@@ -867,6 +889,36 @@ impl<M: UserMemory> Kernel<M> {
         let result = self.memory.set_heap_size(size)?;
         if result == RESULT_SUCCESS {
             vcpu.set_reg(Reg::x(1), HEAP_REGION.start)?;
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
+    }
+
+    /// svcMapPhysicalMemory, with the checks of Eden in their order
+    /// (svc_physical_memory.cpp, MapPhysicalMemory): an aligned address
+    /// (InvalidAddress), an aligned size that is not zero (InvalidSize), a
+    /// range that does not wrap (InvalidMemoryRegion), and a process with a
+    /// system resource (InvalidState). The memory map checks the region,
+    /// and the new memory must fit in the application pool (the memory
+    /// reservation of Eden k_page_table_base.cpp, MapPhysicalMemory).
+    fn map_physical_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let result = if !address.is_multiple_of(mmu::GRANULE) {
+            RESULT_INVALID_ADDRESS
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            RESULT_INVALID_SIZE
+        } else if address.checked_add(size).is_none() {
+            RESULT_INVALID_MEMORY_REGION
+        } else if self.settings.system_resource_size == 0 {
+            RESULT_INVALID_STATE
+        } else {
+            let pool = self.settings.console.application_pool_size();
+            let available = pool.saturating_sub(self.used_memory());
+            self.memory.map_physical_memory(address, size, available)?
+        };
+        if result == RESULT_SUCCESS {
             // The page tables changed: return through the TLB flush stub.
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
@@ -1503,6 +1555,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_RESET_SIGNAL => self.reset_signal(vcpu)?,
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
+            SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
@@ -1951,6 +2004,14 @@ mod tests {
 
         fn unlock_transfer_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn physical_memory_size(&self) -> u64 {
+            0
         }
     }
 
