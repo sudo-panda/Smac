@@ -389,6 +389,10 @@ const SET_ERROR_NOTIFIER: u32 = 0xc018_480c;
 /// (Switchbrew NV_services): 8 bytes, read and write.
 const SET_PREEMPTION_MODE: u32 = 0xc008_481f;
 
+/// NVGPU_IOCTL_CHANNEL_ZCULL_BIND of the channel devices (Switchbrew
+/// NV_services): 16 bytes, read and write.
+const ZCULL_BIND: u32 = 0xc010_480b;
+
 /// NVGPU_IOCTL_CHANNEL_SET_TIMEOUT of the channel devices (Switchbrew
 /// NV_services): 4 bytes, write.
 const SET_TIMEOUT: u32 = 0x4004_4803;
@@ -631,6 +635,11 @@ impl NvDrv {
             // graphics and the compute work of the channel. The GPU of Smac
             // does not preempt work, so the modes change nothing.
             (Device::NvhostGpu, None) if number == SET_PREEMPTION_MODE => NV_SUCCESS,
+            // ZCULL_BIND: the u64 GPU address and the u32 mode of the zcull
+            // buffer of the channel (Eden nvhost_gpu.h, IoctlZCullBind).
+            // The GPU of Smac draws nothing, so it does not use zcull; Eden
+            // keeps the values and gives success.
+            (Device::NvhostGpu, None) if number == ZCULL_BIND => NV_SUCCESS,
             // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
             // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
             // SetClientData and GetClientData).
@@ -1407,8 +1416,8 @@ mod tests {
         );
     }
 
-    /// SET_ERROR_NOTIFIER, SET_TIMEOUT and SET_PREEMPTION_MODE succeed and
-    /// leave their argument.
+    /// SET_ERROR_NOTIFIER, SET_TIMEOUT, SET_PREEMPTION_MODE and ZCULL_BIND
+    /// succeed and leave their argument.
     #[test]
     fn the_error_notifier_and_the_timeout_of_a_channel_are_set() {
         let mut context = crate::service::testing::TestContext::default();
@@ -1452,6 +1461,16 @@ mod tests {
         let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &preemption).unwrap();
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         assert_eq!(context.regions[2].1[..8], [7; 8]);
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(ZCULL_BIND.to_le_bytes());
+        let zcull = Request {
+            data,
+            sends: vec![buffer(0x2000, 16)],
+            receives: vec![buffer(0x3000, 16)],
+            ..preemption
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &zcull).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
     }
 
     /// A channel keeps its user data.
