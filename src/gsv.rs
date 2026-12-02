@@ -795,7 +795,8 @@ impl Vi2Session {
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
 
-    /// Commands 51, 101, 111, 201 and 251: Lichii gives its zeroed reply, for "firmware commands
+    /// Commands 51, 101, 111, 201, 251 and 301: Lichii gives its zeroed
+    /// reply, for "firmware commands
     /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
@@ -921,6 +922,11 @@ impl Service for Vi2Session {
             id: 261,
             name: "BindDisplayVsyncEvent (Lichii's name)",
             handler: Vi2Session::bind_vsync,
+        },
+        Command {
+            id: 301,
+            name: "Unknown301",
+            handler: Vi2Session::zeroed,
         },
     ];
     const TIPC: bool = true;
@@ -1156,7 +1162,7 @@ mod tests {
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(event))]);
         }
         assert_eq!(context.events, [false, false]);
-        for command in [51, 101, 111, 201, 251] {
+        for command in [51, 101, 111, 201, 251, 301] {
             let reply =
                 Session::invoke(&mut Vi2Session::default(), &mut context, &tipc(command)).unwrap();
             assert_eq!(reply.data, [0; 128]);
