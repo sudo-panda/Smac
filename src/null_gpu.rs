@@ -367,9 +367,16 @@ impl Channel {
                 release(mappings, memory, address, &payload.to_le_bytes()[..size])
             }
             operation @ (0 | 2 | 3 | 4 | 5) => {
-                let mut bytes = [0; 8];
-                read_gpu_into(mappings, memory, address, &mut bytes[..size])?;
-                let value = u64::from_le_bytes(bytes);
+                // A 4-byte acquire reads a semaphore as the other acquires
+                // do, as Lichii reads it (puller.cpp,
+                // ProcessSemaphoreExecute).
+                let value = if wide {
+                    let mut bytes = [0; 8];
+                    read_gpu_into(mappings, memory, address, &mut bytes)?;
+                    u64::from_le_bytes(bytes)
+                } else {
+                    u64::from(read_semaphore(mappings, memory, address)?)
+                };
                 let holds = match operation {
                     0 => value == payload,
                     2 => value >= payload,
@@ -758,6 +765,10 @@ mod tests {
         assert_eq!(u32_at(&memory, 0x2010), 3);
         assert_eq!(u32_at(&memory, 0x3000), 4);
         assert_eq!(u32_at(&memory, 0x2000), 5);
+        // A SEM_EXECUTE ACQUIRE of 4 bytes reads the shadow too.
+        let mut words = words[..15].to_vec();
+        words.extend([header(1, 6, SEM_ADDR_LO, 5), 0x2000, 1, 4, 0, 0]);
+        run(true, &words);
         // Without the region, nothing mirrors.
         let memory = run(false, &words[..5]);
         assert_eq!(u32_at(&memory, 0x2010), 0);
