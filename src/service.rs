@@ -152,6 +152,10 @@ pub trait Context {
     /// Adds `text` to the debug output of the process, as
     /// svcOutputDebugString does.
     fn debug_text(&mut self, text: String);
+
+    /// Writes a warning of Smac, for example for a call that a stub
+    /// answers without public documentation.
+    fn warn(&mut self, text: String);
 }
 
 /// The services that sessions can open, by name.
@@ -198,6 +202,7 @@ pub(crate) mod testing {
         pub regions: Vec<(u64, Vec<u8>)>,
         pub objects: Vec<Box<dyn Session>>,
         pub texts: Vec<String>,
+        pub warnings: Vec<String>,
         /// The events, by `EventId`: true if signaled.
         pub events: Vec<bool>,
     }
@@ -283,6 +288,10 @@ pub(crate) mod testing {
         fn debug_text(&mut self, text: String) {
             self.texts.push(text);
         }
+
+        fn warn(&mut self, text: String) {
+            self.warnings.push(text);
+        }
     }
 }
 
@@ -364,6 +373,10 @@ mod tests {
 
         fn debug_text(&mut self, _: String) {
             unreachable!("the service of the test writes no debug text")
+        }
+
+        fn warn(&mut self, _: String) {
+            unreachable!("the service of the test writes no warning")
         }
     }
 

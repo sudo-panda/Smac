@@ -299,6 +299,7 @@ impl Sessions {
             clock,
             events,
             debug_texts,
+            warnings,
         } = server;
         let mut service = self
             .objects
@@ -324,6 +325,7 @@ impl Sessions {
                 clock,
                 events,
                 debug_texts: &mut *debug_texts,
+                warnings: &mut *warnings,
                 objects: Vec::new(),
             };
             service
@@ -493,6 +495,8 @@ pub struct Server<'a> {
     /// The debug texts of the services, in order, which the kernel adds to
     /// the debug output of the process.
     pub debug_texts: &'a mut Vec<String>,
+    /// The warnings of the services, in order.
+    pub warnings: &'a mut Vec<String>,
 }
 
 /// The kernel as services see it.
@@ -505,6 +509,7 @@ struct ServiceContext<'a> {
     clock: Clock,
     events: &'a mut Events,
     debug_texts: &'a mut Vec<String>,
+    warnings: &'a mut Vec<String>,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
 }
@@ -580,6 +585,10 @@ impl Context for ServiceContext<'_> {
 
     fn debug_text(&mut self, text: String) {
         self.debug_texts.push(text);
+    }
+
+    fn warn(&mut self, text: String) {
+        self.warnings.push(text);
     }
 }
 
@@ -760,6 +769,14 @@ mod tests {
         fn physical_memory_size(&self) -> u64 {
             unreachable!()
         }
+
+        fn load_u32(&self, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn update_u32(&self, _: u64, _: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error> {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a
@@ -801,6 +818,7 @@ mod tests {
                 clock: Clock::new(19_200_000),
                 events: &mut self.events,
                 debug_texts: &mut Vec::new(),
+                warnings: &mut Vec::new(),
             };
             self.sessions.request(id, message, 0x51, server, None)
         }

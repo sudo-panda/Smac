@@ -213,6 +213,8 @@ pub struct Run {
     pub result: Result<Registers, Error>,
     /// The texts from svcOutputDebugString.
     pub debug_output: Vec<String>,
+    /// The warnings of the services (`Kernel::warnings`).
+    pub warnings: Vec<String>,
     /// True after the process ended (`Kernel::exited`).
     pub exited: bool,
     /// The SVCs that the kernel received, oldest first.
@@ -251,6 +253,7 @@ pub fn run_el0_process(program: &[u8]) -> Result<Run, Error> {
     Ok(Run {
         result,
         debug_output: kernel.debug_output().iter().cloned().collect(),
+        warnings: kernel.warnings().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
         duration: start.elapsed(),
@@ -397,7 +400,8 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// the process maps read-only, with `TEST_SHARED_MEMORY_TEXT` at the start.
 /// Command 3 (Event) gives a copy handle to the event of the session, and
 /// command 4 (Signal) signals it. Command 5 (Say) takes a u32 and adds
-/// "smac:t says <u32>" to the debug output. It has no other command.
+/// "smac:t says <u32>" to the debug output, and command 6 (Warn) writes
+/// the warning "smac:t warns <u32>". It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -446,6 +450,12 @@ impl AddOne {
         Ok(Reply::default())
     }
 
+    fn warn(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
+        context.warn(format!("smac:t warns {input}"));
+        Ok(Reply::default())
+    }
+
     fn add_one(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let input = request.bytes::<4>(0).map(u32::from_le_bytes).unwrap_or(0);
         Ok(Reply {
@@ -482,6 +492,11 @@ impl Service for AddOne {
             id: 5,
             name: "Say",
             handler: AddOne::say,
+        },
+        Command {
+            id: 6,
+            name: "Warn",
+            handler: AddOne::warn,
         },
     ];
 }
@@ -663,6 +678,7 @@ pub fn run_image_with(
     let run = Run {
         result: result.map(|()| registers(kernel.exit_context().expect("the process exited"))),
         debug_output: kernel.debug_output().iter().cloned().collect(),
+        warnings: kernel.warnings().iter().cloned().collect(),
         exited: kernel.exited(),
         svc_history: kernel.svc_history().iter().copied().collect(),
         duration,

@@ -30,6 +30,11 @@ mod needs_devkitpro {
     }
 
     #[test]
+    fn sync_builds_into_an_nro_that_smac_parses() {
+        Nro::parse(&homebrew::nro("sync")).unwrap();
+    }
+
+    #[test]
     fn threads_builds_into_an_nro_that_smac_parses() {
         Nro::parse(&homebrew::nro("threads")).unwrap();
     }
@@ -185,6 +190,28 @@ mod needs_devkitpro {
                 .map(|call| [call.args[4], call.args[5]])
                 .collect();
             assert_eq!(creates, [[0x2c, 0], [0x2c, 1]]);
+        }
+
+        /// Four threads on four cores add to a counter with a libnx lock,
+        /// three threads wait for a condition variable that the main thread
+        /// signals, and a wait with a timeout gives TimedOut and holds the
+        /// lock again. Then four threads wait for a lock, and take it in the
+        /// order of their priorities. libnx calls svcArbitrateLock and svcArbitrateUnlock
+        /// when threads wait for a lock, and svcWaitProcessWideKeyAtomic and
+        /// svcSignalProcessWideKey for condition variables.
+        #[test]
+        fn locks_and_condition_variables_work_across_cores() {
+            let run = run_nro(&homebrew::nro("sync")).unwrap();
+            assert_eq!(
+                run.debug_output,
+                [
+                    "count 80000, woken 3, timeout 0xea01, held 1",
+                    "order 3 2 1 0, waiting 1, final 0",
+                ]
+            );
+            run.result.unwrap();
+            // The timed wait is among the last SVCs.
+            assert!(run.svc_history.iter().any(|call| call.number == 0x1c));
         }
 
         /// The milestone 8 test: the test ExeFS read_romfs loads, starts at

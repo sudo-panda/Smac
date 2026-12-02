@@ -101,6 +101,32 @@ fn input<const N: usize>(request: &Request, command: &str) -> Result<[u8; N], Er
     })
 }
 
+/// The output of StubReplyZeroed of Lichii and Eglantine, which they give
+/// for some commands without public documentation: 32 zero words
+/// (src/core/hle/service/service.cpp, StubZeroedWords).
+const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
+
+/// The reply of a stub for `call`, which has no public documentation:
+/// `data`, the value that Lichii and Eglantine give. Each call writes a
+/// warning (the exception for undocumented Switch 2 calls in the rules of
+/// Smac).
+fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    let value = if data.iter().all(|&byte| byte == 0) {
+        let unit = if data.len() == 1 { "byte" } else { "bytes" };
+        format!("{} zero {unit}", data.len())
+    } else {
+        format!("{data:02x?}")
+    };
+    context.warn(format!(
+        "{call} has no public documentation of its arguments and output; Smac gives {value}, \
+         as Lichii and Eglantine do"
+    ));
+    Ok(Reply {
+        data,
+        ..Reply::default()
+    })
+}
+
 /// A reply with a copy handle to the event in `slot`, which this call
 /// creates if the slot is empty.
 fn event_reply(context: &mut dyn Context, slot: &mut Option<EventId>) -> Result<Reply, Error> {
@@ -289,6 +315,20 @@ impl CommonStateGetter {
         })
     }
 
+    /// SetCpuBoostMode (66, [6.0.0+]): a u32 CpuBoostMode (libnx
+    /// ApmCpuBoostMode: normal, fast load, or power saving). Eden passes it
+    /// to apm:sys, which changes the clocks of the console
+    /// (common_state_getter.cpp). Smac does not emulate the clocks, so the
+    /// mode changes nothing.
+    fn set_cpu_boost_mode(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input::<4>(request, "ICommonStateGetter SetCpuBoostMode")?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled (900,
     /// [11.0.0+]): no input or output. Eden keeps the setting for the next
     /// program that the application starts (common_state_getter.cpp).
@@ -319,6 +359,11 @@ impl Service for CommonStateGetter {
             id: 9,
             name: "GetCurrentFocusState",
             handler: CommonStateGetter::get_current_focus_state,
+        },
+        Command {
+            id: 66,
+            name: "SetCpuBoostMode",
+            handler: CommonStateGetter::set_cpu_boost_mode,
         },
         Command {
             id: 900,
@@ -398,6 +443,22 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetRtcScreenSharingAudioEnabled (2400, [S2]): Switchbrew gives the
+    /// name and no arguments, so the meaning of the arguments and of the
+    /// output is unknown. Lichii and Eglantine give success and 32 zero
+    /// words (self_controller.cpp, StubReplyZeroed).
+    fn set_rtc_screen_sharing_audio_enabled(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "ISelfController SetRtcScreenSharingAudioEnabled (2400)",
+            vec![0; STUB_REPLY_ZEROED_SIZE],
+        )
+    }
+
     /// SetOutOfFocusSuspendingEnabled (16, [2.0.0+]): a u8 bool that
     /// chooses if the application is suspended out of focus (Eden
     /// lifecycle_manager.cpp, SetOutOfFocusSuspendingEnabled). Smac does
@@ -459,6 +520,11 @@ impl Service for SelfController {
             name: "GetAccumulatedSuspendedTickChangedEvent",
             handler: SelfController::get_accumulated_suspended_tick_changed_event,
         },
+        Command {
+            id: 2400,
+            name: "SetRtcScreenSharingAudioEnabled",
+            handler: SelfController::set_rtc_screen_sharing_audio_enabled,
+        },
     ];
 }
 
@@ -474,6 +540,21 @@ impl Interface for ApplicationFunctions {
 }
 
 impl ApplicationFunctions {
+    /// Command 320 ([20.0.0+]): Switchbrew gives no name and no arguments.
+    /// Lichii and Eglantine give a u16 of 0 and say that the meaning is
+    /// unknown (src/core/hle/service/am/service/application_functions.cpp,
+    /// Unknown320). Switch 2 programs call it in nn::oe::Initialize.
+    fn unknown_320(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "IApplicationFunctions 320", vec![0; 2])
+    }
+
+    /// Command 321 ([S2][20.0.0+]): Switchbrew gives no name and no
+    /// arguments. Lichii and Eglantine give a u8 of 0 and say that the
+    /// meaning is unknown (application_functions.cpp, Unknown321).
+    fn unknown_321(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "IApplicationFunctions 321", vec![0])
+    }
+
     /// GetGpuErrorDetectedSystemEvent (130, [8.0.0+]): a copy handle to the
     /// event that the applet signals when the GPU finds an error (Eden
     /// application_functions.cpp; one event for the applet). Smac does not
@@ -489,11 +570,23 @@ impl ApplicationFunctions {
 
 impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 130,
-        name: "GetGpuErrorDetectedSystemEvent",
-        handler: ApplicationFunctions::get_gpu_error_detected_system_event,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 130,
+            name: "GetGpuErrorDetectedSystemEvent",
+            handler: ApplicationFunctions::get_gpu_error_detected_system_event,
+        },
+        Command {
+            id: 320,
+            name: "Unknown320",
+            handler: ApplicationFunctions::unknown_320,
+        },
+        Command {
+            id: 321,
+            name: "Unknown321",
+            handler: ApplicationFunctions::unknown_321,
+        },
+    ];
 }
 
 /// Declares interfaces that have no commands yet: a command to one of them
@@ -646,6 +739,19 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_boost_mode_takes_a_u32() {
+        let mut getter = CommonStateGetter::new(Applet::default());
+        let fast_load = Request {
+            data: 1_u32.to_le_bytes().to_vec(),
+            ..request(66)
+        };
+        let reply = Session::invoke(&mut getter, &mut TestContext::default(), &fast_load).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let error = Session::invoke(&mut getter, &mut TestContext::default(), &request(66));
+        assert!(error.is_err());
+    }
+
+    #[test]
     fn exit_to_library_applet_at_the_next_program_succeeds() {
         let reply = Session::invoke(
             &mut CommonStateGetter::new(Applet::default()),
@@ -687,6 +793,43 @@ mod tests {
             assert_eq!(reply.copy_handles, [testing::event_handle(EventId(1))]);
         }
         assert_eq!(context.events, [false, false]);
+    }
+
+    /// The undocumented commands 320 and 321 give the values of Lichii and
+    /// Eglantine, and each call writes a warning.
+    #[test]
+    fn undocumented_application_functions_warn() {
+        let mut context = TestContext::default();
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply = Session::invoke(&mut functions, &mut context, &request(320)).unwrap();
+        assert_eq!((reply.result, reply.data), (RESULT_SUCCESS, vec![0, 0]));
+        let reply = Session::invoke(&mut functions, &mut context, &request(321)).unwrap();
+        assert_eq!((reply.result, reply.data), (RESULT_SUCCESS, vec![0]));
+        assert_eq!(
+            context.warnings,
+            [
+                "IApplicationFunctions 320 has no public documentation of its arguments and \
+                 output; Smac gives 2 zero bytes, as Lichii and Eglantine do",
+                "IApplicationFunctions 321 has no public documentation of its arguments and \
+                 output; Smac gives 1 zero byte, as Lichii and Eglantine do",
+            ]
+        );
+    }
+
+    #[test]
+    fn rtc_screen_sharing_audio_gives_the_zero_reply_of_lichii() {
+        let mut context = TestContext::default();
+        let mut controller = SelfController::new(Applet::default());
+        let reply = Session::invoke(&mut controller, &mut context, &request(2400)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [0; 128]);
+        assert_eq!(
+            context.warnings,
+            [
+                "ISelfController SetRtcScreenSharingAudioEnabled (2400) has no public documentation \
+                 of its arguments and output; Smac gives 128 zero bytes, as Lichii and Eglantine do"
+            ]
+        );
     }
 
     #[test]

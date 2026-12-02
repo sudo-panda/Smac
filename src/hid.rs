@@ -1814,6 +1814,10 @@ mod tests {
         fn debug_text(&mut self, _: String) {
             unreachable!("the service of the test writes no debug text")
         }
+
+        fn warn(&mut self, _: String) {
+            unreachable!("the service of the test writes no warning")
+        }
     }
 
     fn request(command: u32, data: &[u8], players: Option<usize>) -> Request {

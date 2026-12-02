@@ -699,6 +699,32 @@ impl UserMemory for ProcessMemory<'_> {
         lock(&self.map).physical_size()
     }
 
+    fn load_u32(&self, va: u64) -> Result<u32, Error> {
+        let invalid = Error::InvalidUserAddress { va, len: 4 };
+        if !va.is_multiple_of(4) {
+            return Err(invalid);
+        }
+        let mut value = 0;
+        self.each_page(va, 4, Access::user_can_read, invalid, |ipa, block, _| {
+            value = block.load_u32(ipa)?;
+            Ok(())
+        })?;
+        Ok(value)
+    }
+
+    fn update_u32(&self, va: u64, change: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error> {
+        let invalid = Error::InvalidUserWrite { va, len: 4 };
+        if !va.is_multiple_of(4) {
+            return Err(invalid);
+        }
+        let mut old = 0;
+        self.each_page(va, 4, Access::user_can_write, invalid, |ipa, block, _| {
+            old = block.update_u32(ipa, change)?;
+            Ok(())
+        })?;
+        Ok(old)
+    }
+
     fn set_attribute(&self, va: u64, size: u64, mask: u32, value: u32) -> Result<u32, Error> {
         if mask & ATTRIBUTE_UNCACHED != 0 {
             // Uncached changes the cache attributes of the stage 1 pages,
