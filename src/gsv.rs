@@ -346,6 +346,76 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 434", Vec::new())
     }
 
+    /// Command 1510 (CalculateRequirements in Lichii): takes the 0x40-byte
+    /// preference of an image and a u32 count, and gives the u64 size and
+    /// the u64 alignment of the image (nx2_gsv.h; nx2_image_layout.h,
+    /// Nx2CalculateImageLayout and Nx2CalculateNativeImageRequirements). In
+    /// the u32 words of the preference, Lichii reads: word 2, the width and
+    /// the height, each minus 1, in its low and high 16 bits; word 4, the
+    /// log2 of the block height in GOBs; word 5, the pitch in GOBs of 64
+    /// bytes; word 6, the format: 1 RGBA8 and 4 RGB10A2 of 4 bytes, 5
+    /// RGBA16F of 8 bytes. The size is the pitch times the height rounded up
+    /// to the rows of a block, and the alignment is 64 bytes times the rows
+    /// of a block, at least 0x1000; for the variant that Lichii has seen,
+    /// with a count of 1, words 0 and 3 0, word 1 2 (block linear), word 6
+    /// 1, word 7 1 or 2 and the other words 0, it is 0x1000. Smac gives the
+    /// same, with a warning. A format outside the three, a block height
+    /// above 8 GOBs (log2) and a pitch that is too small for the width or
+    /// above 4096 GOBs give an error; Lichii guesses a layout for them.
+    fn calculate_requirements(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let word = |index: usize| request.bytes::<4>(index * 4).map(u32::from_le_bytes);
+        let Some(count) = word(16) else {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 1510 with {} bytes of input, not 0x44",
+                request.data.len()
+            )));
+        };
+        let preference: Vec<u32> = (0..16).map(|index| word(index).unwrap()).collect();
+        let width = u64::from(preference[2] & 0xffff) + 1;
+        let height = u64::from(preference[2] >> 16) + 1;
+        let block_height_log2 = preference[4];
+        let pitch = u64::from(preference[5]) * 64;
+        let bytes_per_pixel = match preference[6] {
+            1 | 4 => 4,
+            5 => 8,
+            _ => 0,
+        };
+        if bytes_per_pixel == 0
+            || block_height_log2 > 8
+            || pitch < width * bytes_per_pixel
+            || preference[5] > 4096
+        {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 1510 with the image preference {preference:x?}, whose \
+                 layout Lichii guesses"
+            )));
+        }
+        let rows = 1 << block_height_log2;
+        let size = pitch * height.next_multiple_of(rows);
+        let seen = count == 1
+            && preference[0] == 0
+            && preference[1] == 2
+            && preference[3] == 0
+            && block_height_log2 >= 3
+            && preference[6] == 1
+            && matches!(preference[7], 1 | 2)
+            && preference[8..].iter().all(|&value| value == 0);
+        let alignment = if seen {
+            IMAGE_ALIGNMENT
+        } else {
+            (64 * rows).max(IMAGE_ALIGNMENT)
+        };
+        let data = [size, alignment]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        undocumented(context, "GraphicsSupervisor 1510", data)
+    }
+
     /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
     /// handle to a new TIPC session of the GPU (nx2_gsv.h,
     /// INx2GpuSession).
@@ -498,6 +568,11 @@ impl Service for GraphicsSupervisor {
             id: 497,
             name: "OpenGpuSession (Lichii's name)",
             handler: GraphicsSupervisor::command_497,
+        },
+        Command {
+            id: 1510,
+            name: "CalculateRequirements (Lichii's name)",
+            handler: GraphicsSupervisor::calculate_requirements,
         },
         Command {
             id: 1402,
@@ -699,6 +774,10 @@ const GPU_VA_END: u64 = 0xc0_0000_0000;
 /// command 203 (nx2_gsv.h, GetVaRange; it says a kind is below 5, and 0 is
 /// none).
 const GPU_VA_KIND: u64 = 1;
+
+/// The alignment of the images of GraphicsSupervisor 1510 that Lichii has
+/// seen (nx2_image_layout.h).
+const IMAGE_ALIGNMENT: u64 = 0x1000;
 
 /// The graphics device IDs of command 41: 1 to 63, as Lichii gives (its
 /// table of 64 IDs, without 0, which is not a valid ID).
@@ -1915,6 +1994,53 @@ mod tests {
         let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert!(Session::invoke(&mut supervisor, &mut context, &tipc(434)).is_err());
+    }
+
+    /// The image of 1280 by 720 pixels, with blocks of 16 GOBs (log2 4) and
+    /// a pitch of 80 GOBs, needs 0x384000 bytes, aligned to 0x1000.
+    #[test]
+    fn the_requirements_of_an_image_are_those_of_lichii() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut preference = [0_u32; 17];
+        preference[1] = 2;
+        preference[2] = 1279 | 719 << 16;
+        preference[4] = 4;
+        preference[5] = 80;
+        preference[6] = 1;
+        preference[7] = 2;
+        preference[16] = 1;
+        let request = |preference: &[u32; 17]| Request {
+            data: preference
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(1510)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        let expected: Vec<u8> = [80 * 64 * 720_u64, 0x1000]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(reply.data, expected);
+        // A height of 721 rounds up to 736, 46 blocks of 16 rows.
+        preference[2] = 1279 | 720 << 16;
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        assert_eq!(reply.data[..8], (80 * 64 * 736_u64).to_le_bytes());
+        // RGB10A2 with blocks of 128 GOBs (log2 7): aligned to 0x2000.
+        preference[4] = 7;
+        preference[6] = 4;
+        let reply = Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        assert_eq!(reply.data[..8], (80 * 64 * 768_u64).to_le_bytes());
+        assert_eq!(reply.data[8..], 0x2000_u64.to_le_bytes());
+        // RGBA16F needs 8 bytes a pixel: the pitch is too small.
+        preference[6] = 5;
+        assert!(Session::invoke(&mut supervisor, &mut context, &request(&preference)).is_err());
+        preference[5] = 160;
+        Session::invoke(&mut supervisor, &mut context, &request(&preference)).unwrap();
+        // A format outside the three.
+        preference[6] = 2;
+        assert!(Session::invoke(&mut supervisor, &mut context, &request(&preference)).is_err());
     }
 
     #[test]
