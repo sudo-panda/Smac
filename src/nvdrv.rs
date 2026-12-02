@@ -117,6 +117,9 @@ pub struct NvDrv {
     channel_runlists: BTreeMap<u32, i32>,
     /// The address space file of each channel file, after BIND_CHANNEL.
     channel_address_spaces: BTreeMap<u32, u32>,
+    /// The time slice group file and the subcontext of each channel file,
+    /// after BIND_CHANNEL_EX.
+    channel_groups: BTreeMap<u32, (u32, u32)>,
 }
 
 /// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
@@ -136,6 +139,7 @@ pub fn session(nvmap: &Nvmap) -> NvDrv {
         address_spaces: BTreeMap::new(),
         channel_runlists: BTreeMap::new(),
         channel_address_spaces: BTreeMap::new(),
+        channel_groups: BTreeMap::new(),
     }
 }
 
@@ -188,7 +192,7 @@ fn switch_2_characteristics() -> [u8; SWITCH_2_CHARACTERISTICS_SIZE] {
         (0x84, 1),       // max_gpc_count
         (0x88, 0x21d70), // rop_l2_en_mask_0
         // The maximum subcontexts of a TSG, after the layout of the Switch 1.
-        (0xb4, 64),
+        (0xb4, MAX_SUBCONTEXTS),
     ];
     for (offset, value) in u32s {
         put(offset, &u32::to_le_bytes(value));
@@ -336,6 +340,14 @@ const AS_INITIALIZE_EX: u32 = 0x4028_4109;
 /// NVGPU_AS_IOCTL_BIND_CHANNEL of /dev/nvhost-as-gpu (Switchbrew
 /// NV_services): a u32 file, write.
 const AS_BIND_CHANNEL: u32 = 0x4004_4101;
+
+/// NVGPU_TSG_IOCTL_BIND_CHANNEL_EX of /dev/nvhost-tsg-gpu (Switchbrew
+/// NV_services, [S2]; Linux nvgpu nvgpu.h): 24 bytes, read and write.
+const TSG_BIND_CHANNEL_EX: u32 = 0xc018_540b;
+
+/// The subcontexts of a time slice group: the value at 0xB4 of the GPU
+/// characteristics.
+const MAX_SUBCONTEXTS: u32 = 64;
 
 /// [S2] NVGPU_IOCTL_CHANNEL_OPEN of the channel devices (Switchbrew
 /// NV_services): an s32 runlist, write.
@@ -538,6 +550,9 @@ impl NvDrv {
             (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
                 self.open_channel(fd, &argument)?
             }
+            (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
+                self.bind_channel_to_group(fd, &argument)?
+            }
             (Device::NvhostAsGpu, None) if number == AS_BIND_CHANNEL => {
                 self.bind_channel(fd, &argument)?
             }
@@ -596,6 +611,38 @@ impl NvDrv {
             return Ok(NV_INVALID_VALUE);
         };
         self.address_spaces.insert(fd, space);
+        Ok(NV_SUCCESS)
+    }
+
+    /// BIND_CHANNEL_EX of the time slice group `fd`: the s32 file of a
+    /// channel, the u32 subcontext (VEID) of the channel and 16 reserved
+    /// bytes (Linux nvgpu include/uapi/linux/nvgpu.h,
+    /// nvgpu_tsg_bind_channel_ex_args). The argument stays as it is. Smac
+    /// gives an error for a file that is not a channel, a channel in a
+    /// group, and a subcontext that is not below the 64 of the GPU
+    /// characteristics.
+    fn bind_channel_to_group(&mut self, fd: u32, argument: &[u8]) -> Result<u32, Error> {
+        let channel = u32::from_le_bytes(argument[0..4].try_into().unwrap());
+        let subcontext = u32::from_le_bytes(argument[4..8].try_into().unwrap());
+        if self.devices.get(&channel) != Some(&Device::NvhostGpu) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-tsg-gpu BIND_CHANNEL_EX of the file {channel}, which is not \
+                 a channel"
+            )));
+        }
+        if subcontext >= MAX_SUBCONTEXTS {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-tsg-gpu BIND_CHANNEL_EX with the subcontext {subcontext}, \
+                 not below {MAX_SUBCONTEXTS}"
+            )));
+        }
+        if self.channel_groups.contains_key(&channel) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-tsg-gpu BIND_CHANNEL_EX of the channel {channel}, which is \
+                 in a group"
+            )));
+        }
+        self.channel_groups.insert(channel, (fd, subcontext));
         Ok(NV_SUCCESS)
     }
 
@@ -1174,6 +1221,32 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// A group binds a channel once, with a subcontext below 64.
+    #[test]
+    fn a_group_binds_a_channel() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        for path in ["/dev/nvhost-tsg-gpu", "/dev/nvhost-gpu"] {
+            context.regions.clear();
+            let open = open_request(&mut context, path);
+            crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        }
+        let bind = |channel: u32, subcontext: u32| {
+            let mut argument = [0; 24];
+            argument[0..4].copy_from_slice(&channel.to_le_bytes());
+            argument[4..8].copy_from_slice(&subcontext.to_le_bytes());
+            argument
+        };
+        assert!(nvdrv.bind_channel_to_group(0, &bind(0, 0)).is_err());
+        assert!(nvdrv.bind_channel_to_group(0, &bind(1, 64)).is_err());
+        assert_eq!(
+            nvdrv.bind_channel_to_group(0, &bind(1, 63)).unwrap(),
+            NV_SUCCESS
+        );
+        assert_eq!(nvdrv.channel_groups[&1], (0, 63));
+        assert!(nvdrv.bind_channel_to_group(0, &bind(1, 0)).is_err());
     }
 
     /// An address space binds channels, not other files.
