@@ -971,6 +971,7 @@ guest_program!(
     "    .p2align 3",
     "    .p2align 3",
     "8:  .ascii \"aoc:u\\0\\0\\0\"",
+    "    .ascii \"acc:u0\\0\\0\"",
     "    .ascii \"ectx:aw\\0\"",
     "    .ascii \"pctl\\0\\0\\0\\0\"",
     "    .ascii \"pctl:a\\0\\0\"",
@@ -2705,7 +2706,7 @@ mod needs_vm {
     #[test]
     fn sm_opens_the_application_services() {
         let run = run_nro(&nro(super::open_the_application_services())).unwrap();
-        assert_eq!(run.result.unwrap().x[22..24], [6, 0]);
+        assert_eq!(run.result.unwrap().x[22..24], [7, 0]);
     }
 
     /// A break that only notifies succeeds. Another break stops the run
