@@ -769,6 +769,14 @@ mod tests {
         fn physical_memory_size(&self) -> u64 {
             unreachable!()
         }
+
+        fn load_u32(&self, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
+        fn update_u32(&self, _: u64, _: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error> {
+            unreachable!()
+        }
     }
 
     /// Sessions, the memory and the handle table of a client, and a

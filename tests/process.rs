@@ -1132,6 +1132,57 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// The checks of svcArbitrateLock (0x1a), svcArbitrateUnlock (0x1b),
+// svcWaitProcessWideKeyAtomic (0x1c) and svcSignalProcessWideKey (0x1d),
+// with the lock at the heap and the key 8 bytes after it.
+guest_program!(
+    lock_and_condition_variable_checks,
+    "    movz x9, #0x20, lsl #32  // the heap: the lock",
+    "    str  xzr, [x9]",
+    "    mov  w0, #0x1234",
+    "    add  x1, x9, #1          // not aligned",
+    "    mov  w2, #0x99",
+    "    svc  #0x1a",
+    "    mov  x19, x0",
+    "    mov  w0, #0x1234",
+    "    movz x1, #0xff80, lsl #32",
+    "    movk x1, #0xffff, lsl #48 // a kernel address",
+    "    svc  #0x1a",
+    "    mov  x20, x0",
+    "    mov  w0, #0x1234",
+    "    mov  x1, x9              // the lock is free: it changed",
+    "    svc  #0x1a",
+    "    mov  x21, x0",
+    "    movz w10, #0x1234",
+    "    movk w10, #0x4000, lsl #16",
+    "    str  w10, [x9]           // 0x1234 holds the lock, with waiters",
+    "    mov  w0, #0x1234",
+    "    mov  x1, x9",
+    "    svc  #0x1a",
+    "    mov  x22, x0             // 0x1234 is not a thread",
+    "    add  x0, x9, #2",
+    "    svc  #0x1b",
+    "    mov  x23, x0",
+    "    mov  x0, x9",
+    "    svc  #0x1b               // no waiter: the lock becomes 0",
+    "    mov  x24, x0",
+    "    mov  w10, #0x99",
+    "    str  w10, [x9]           // the thread holds the lock",
+    "    mov  x0, x9",
+    "    add  x1, x9, #9          // the key, aligned down to 8",
+    "    mov  w2, #0x99",
+    "    mov  x3, #0              // no wait",
+    "    svc  #0x1c",
+    "    mov  x25, x0",
+    "    ldr  w26, [x9]           // the lock",
+    "    ldr  w27, [x9, #8]       // the key",
+    "    add  x0, x9, #8",
+    "    mov  w1, #-1",
+    "    svc  #0x1d",
+    "    ldr  w28, [x9, #8]       // the key: no waiter",
+    "    svc  #0x07",
+);
+
 // svcCreateThread with a priority above 0x3f, the cores 6 and -3, and the
 // default core -2; svcStartThread with a handle that is not in the table,
 // and with the main thread, which runs; then svcCreateThread with the
@@ -2362,6 +2413,20 @@ mod needs_vm {
             run.result.unwrap_err().to_string(),
             "unsupported: svcSetThreadCoreMask with no ideal core (-1)"
         );
+    }
+
+    /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,
+    /// InvalidCurrentMemory (0xd401) for a kernel address, success when
+    /// the lock changed, InvalidHandle (0xe401) for an owner that is not a
+    /// thread. An unlock with no waiter frees the lock. A wait with no
+    /// timeout frees the lock, marks the key and gives TimedOut (0xea01).
+    /// A signal with no waiter clears the key.
+    #[test]
+    fn lock_and_condition_variable_svcs_check_their_arguments() {
+        let run = run_nro(&nro(super::lock_and_condition_variable_checks())).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!(x[19..23], [0xcc01, 0xd401, 0, 0xe401]);
+        assert_eq!(x[23..29], [0xcc01, 0, 0xea01, 0, 1, 0]);
     }
 
     /// The Result codes of Ryujinx KernelResult.cs: InvalidPriority

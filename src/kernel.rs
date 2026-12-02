@@ -126,6 +126,43 @@ const BREAK_NOTIFICATION_ONLY: u32 = 1 << 31;
 /// The most data of svcBreak that the error shows.
 const BREAK_DATA_LIMIT: u64 = 0x40;
 
+/// svcArbitrateLock (`svc 0x1a` in libnx svc.s): W0 is the handle of the
+/// thread that holds the lock, X1 the address of the lock and W2 the tag of
+/// the thread that waits. svcArbitrateUnlock (`svc 0x1b`): X0 is the
+/// address. W0 returns a Result code.
+pub const SVC_ARBITRATE_LOCK: u16 = 0x1a;
+pub const SVC_ARBITRATE_UNLOCK: u16 = 0x1b;
+
+/// svcWaitProcessWideKeyAtomic (`svc 0x1c` in libnx svc.s): X0 is the
+/// address of the lock, X1 the key of the condition variable, W2 the tag
+/// and X3 the timeout in nanoseconds. W0 returns a Result code.
+/// svcSignalProcessWideKey (`svc 0x1d`): X0 is the key and W1 the number of
+/// threads to wake, all of them if it is not positive. It returns nothing.
+pub const SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC: u16 = 0x1c;
+pub const SVC_SIGNAL_PROCESS_WIDE_KEY: u16 = 0x1d;
+
+/// The bit of a lock that threads wait for (HandleWaitMask in Eden
+/// src/core/hle/kernel/svc_types.h).
+const HANDLE_WAIT_MASK: u32 = 1 << 30;
+
+/// The addresses of the kernel: the top 512 GiB of the 64-bit addresses,
+/// less 2 MiB (KernelVirtualAddressSpaceBase and End in Eden
+/// k_memory_layout.h).
+const KERNEL_ADDRESSES: std::ops::Range<u64> = 0u64.wrapping_sub(1 << 39)..u64::MAX - (2 << 20) + 1;
+
+/// The checks of the address of a lock, as in Eden (svc_lock.cpp and
+/// svc_condition_variable.cpp): InvalidCurrentMemory for a kernel address,
+/// then InvalidAddress for an address that is not 4-byte aligned.
+fn check_lock_address(address: u64) -> Option<u32> {
+    if KERNEL_ADDRESSES.contains(&address) {
+        Some(RESULT_INVALID_CURRENT_MEMORY)
+    } else if !address.is_multiple_of(4) {
+        Some(RESULT_INVALID_ADDRESS)
+    } else {
+        None
+    }
+}
+
 /// svcMapPhysicalMemory (`svc 0x2c` in libnx svc.s). X0 is the address and
 /// X1 the size. W0 returns a Result code.
 pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
@@ -371,6 +408,17 @@ pub trait UserMemory {
 
     /// The size of the memory that svcMapPhysicalMemory mapped.
     fn physical_memory_size(&self) -> u64;
+
+    /// The u32 at `va`, which EL0 can read, with one atomic load.
+    /// `InvalidUserAddress` if EL0 cannot read it or `va` is not 4-byte
+    /// aligned.
+    fn load_u32(&self, va: u64) -> Result<u32, Error>;
+
+    /// Changes the u32 at `va`, which EL0 can write, to `change(old)` in
+    /// one atomic step, and gives the old value
+    /// (`GuestMemory::update_u32`). `InvalidUserWrite` if EL0 cannot write
+    /// it or `va` is not 4-byte aligned.
+    fn update_u32(&self, va: u64, change: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error>;
 }
 
 impl<T: UserMemory + ?Sized> UserMemory for &T {
@@ -466,6 +514,14 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
     fn physical_memory_size(&self) -> u64 {
         (**self).physical_memory_size()
     }
+
+    fn load_u32(&self, va: u64) -> Result<u32, Error> {
+        (**self).load_u32(va)
+    }
+
+    fn update_u32(&self, va: u64, change: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error> {
+        (**self).update_u32(va, change)
+    }
 }
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
@@ -533,6 +589,10 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_GET_INFO => "GetInfo",
         SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
         SVC_BREAK => "Break",
+        SVC_ARBITRATE_LOCK => "ArbitrateLock",
+        SVC_ARBITRATE_UNLOCK => "ArbitrateUnlock",
+        SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => "WaitProcessWideKeyAtomic",
+        SVC_SIGNAL_PROCESS_WIDE_KEY => "SignalProcessWideKey",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
     })
@@ -553,6 +613,23 @@ enum Waitable {
     Event(EventId),
 }
 
+/// A wait for a lock or a condition variable of the process. Each is a u32
+/// in user memory (Switchbrew SVC page, ArbitrateLock and
+/// WaitProcessWideKeyAtomic; Eden k_condition_variable.cpp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arbitration {
+    /// The thread waits for the lock at `address` that `owner` holds, to
+    /// take it with its tag `tag`, the handle of the thread.
+    Lock {
+        address: u64,
+        tag: u32,
+        owner: ThreadId,
+    },
+    /// The thread waits for a signal of the condition variable `key`, then
+    /// for the lock at `address`.
+    ConditionVariable { key: u64, address: u64, tag: u32 },
+}
+
 /// The kernel data of a thread.
 struct Thread {
     /// The context of the thread while no core runs it.
@@ -562,6 +639,8 @@ struct Thread {
     /// The objects that a thread in svcWaitSynchronization waits for, in
     /// the order of its handles.
     waits_for: Option<Vec<Waitable>>,
+    /// The lock or the condition variable that the thread waits for.
+    arbitration: Option<Arbitration>,
     /// When the thread began its wait, as an order among the waits.
     wait_order: u64,
     /// The address of the thread-local region.
@@ -726,6 +805,7 @@ impl<M: UserMemory> Kernel<M> {
             context: None,
             deadline: None,
             waits_for: None,
+            arbitration: None,
             wait_order: 0,
             tls: MAIN_THREAD_TLS,
             handles: 1,
@@ -946,6 +1026,225 @@ impl<M: UserMemory> Kernel<M> {
             vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
         }
         reply(vcpu, result)
+    }
+
+    /// svcArbitrateLock: if the lock at `address` still holds the handle of
+    /// its owner with the wait bit, the thread waits until the owner gives
+    /// it the lock (Eden k_condition_variable.cpp, WaitForAddress).
+    /// Otherwise the lock changed, and the call succeeds at once. Smac does
+    /// not raise the priority of the owner.
+    fn arbitrate_lock(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let owner_handle = vcpu.reg(Reg::x(0))? as u32;
+        let address = vcpu.reg(Reg::x(1))?;
+        let tag = vcpu.reg(Reg::x(2))? as u32;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        let Some(value) = self.read_u32(address) else {
+            return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+        };
+        if value != owner_handle | HANDLE_WAIT_MASK {
+            return continue_with(vcpu, RESULT_SUCCESS);
+        }
+        // The owner is a handle of the table: not a pseudo-handle.
+        let Some(owner) = self.handles.thread(owner_handle) else {
+            return continue_with(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, None, None);
+        self.threads.get_mut(&id).unwrap().arbitration = Some(Arbitration::Lock {
+            address,
+            tag,
+            owner,
+        });
+        Ok(Next::Switch)
+    }
+
+    /// svcArbitrateUnlock: the thread gives the lock at `address` to the
+    /// waiter of the highest priority (Eden SignalToAddress).
+    fn arbitrate_unlock(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        if let Some(result) = check_lock_address(address) {
+            return reply(vcpu, result);
+        }
+        let owner = self.scheduler.running(core).unwrap();
+        let (next, value) = self.take_lock_waiter(owner, address);
+        let result = match self.write_u32(address, value) {
+            true => RESULT_SUCCESS,
+            false => RESULT_INVALID_CURRENT_MEMORY,
+        };
+        if let Some(next) = next {
+            self.end_arbitration(next, result);
+        }
+        reply(vcpu, result)
+    }
+
+    /// svcWaitProcessWideKeyAtomic: the thread gives the lock at `address`
+    /// to its next waiter, marks the condition variable `key` (1: it has a
+    /// waiter), and waits for a signal of `key`, then for the lock (Eden
+    /// KConditionVariable::Wait). A timeout of zero does not wait: TimedOut.
+    /// After a timeout, the thread does not hold the lock.
+    fn wait_process_wide_key_atomic(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        core: usize,
+    ) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        // Eden aligns the key down to 4 bytes (svc_condition_variable.cpp).
+        let key = vcpu.reg(Reg::x(1))? & !3;
+        let tag = vcpu.reg(Reg::x(2))? as u32;
+        let timeout = vcpu.reg(Reg::x(3))? as i64;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        let owner = self.scheduler.running(core).unwrap();
+        let (next, value) = self.take_lock_waiter(owner, address);
+        if let Some(next) = next {
+            self.end_arbitration(next, RESULT_SUCCESS);
+        }
+        // Eden does not check this write.
+        self.write_u32(key, 1);
+        if !self.write_u32(address, value) {
+            return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+        }
+        if timeout == 0 {
+            return continue_with(vcpu, RESULT_TIMED_OUT);
+        }
+        let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, None, deadline);
+        self.threads.get_mut(&id).unwrap().arbitration =
+            Some(Arbitration::ConditionVariable { key, address, tag });
+        Ok(Next::Switch)
+    }
+
+    /// svcSignalProcessWideKey: wakes up to `count` threads that wait for
+    /// the condition variable `key`, in the order of their priorities, then
+    /// of their waits. Each one takes its lock if the lock is free, or
+    /// waits for its owner (Eden KConditionVariable::Signal and
+    /// SignalImpl). The key becomes 0 when no thread waits for it.
+    fn signal_process_wide_key(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let key = vcpu.reg(Reg::x(0))? & !3;
+        let count = vcpu.reg(Reg::x(1))? as u32 as i32;
+        let mut waiters = self.arbitration_waiters(|arbitration| {
+            matches!(arbitration, Arbitration::ConditionVariable { key: waits, .. } if waits == key)
+        });
+        let woken = match count {
+            1.. => waiters.len().min(count as usize),
+            _ => waiters.len(),
+        };
+        let rest = waiters.split_off(woken);
+        for id in waiters {
+            self.take_lock_after_signal(id);
+        }
+        if rest.is_empty() {
+            self.write_u32(key, 0);
+        }
+        Ok(Control::Continue)
+    }
+
+    /// A thread that a condition variable signaled takes its lock, as Eden
+    /// SignalImpl does: a free lock (0) gets the tag of the thread, which
+    /// stops waiting. A held lock gets the wait bit, and the thread waits
+    /// for its owner. A lock whose owner is not a thread ends the wait with
+    /// InvalidState.
+    fn take_lock_after_signal(&mut self, id: ThreadId) {
+        let Some(Arbitration::ConditionVariable { address, tag, .. }) =
+            self.threads.get_mut(&id).unwrap().arbitration.take()
+        else {
+            unreachable!("the thread waits for a condition variable");
+        };
+        let old = self
+            .memory
+            .update_u32(address, &mut |old| match old {
+                0 => tag,
+                old => old | HANDLE_WAIT_MASK,
+            })
+            .ok();
+        match old {
+            None => self.end_arbitration(id, RESULT_INVALID_CURRENT_MEMORY),
+            Some(0) => self.end_arbitration(id, RESULT_SUCCESS),
+            Some(old) => match self.handles.thread(old & !HANDLE_WAIT_MASK) {
+                Some(owner) => {
+                    // The thread joins the waiters of the lock now, behind
+                    // those of its priority, as in Eden
+                    // (LockWithPriorityInheritanceComparator).
+                    let thread = self.threads.get_mut(&id).unwrap();
+                    thread.arbitration = Some(Arbitration::Lock {
+                        address,
+                        tag,
+                        owner,
+                    });
+                    thread.wait_order = self.next_wait;
+                    self.next_wait += 1;
+                }
+                None => self.end_arbitration(id, RESULT_INVALID_STATE),
+            },
+        }
+    }
+
+    /// Takes the waiter of the highest priority off the lock at `address`
+    /// that `owner` holds, and gives it the other waiters of the lock, as
+    /// Eden KThread::RemoveWaiterByKey. Gives the waiter and the new value
+    /// of the lock: its tag, with the wait bit if other threads wait, or 0
+    /// if no thread waits.
+    fn take_lock_waiter(&mut self, owner: ThreadId, address: u64) -> (Option<ThreadId>, u32) {
+        let waiters = self.arbitration_waiters(|arbitration| {
+            matches!(arbitration, Arbitration::Lock { address: lock, owner: holder, .. }
+                if lock == address && holder == owner)
+        });
+        let Some(&next) = waiters.first() else {
+            return (None, 0);
+        };
+        for &waiter in &waiters[1..] {
+            if let Some(Arbitration::Lock { owner, .. }) =
+                &mut self.threads.get_mut(&waiter).unwrap().arbitration
+            {
+                *owner = next;
+            }
+        }
+        let Some(Arbitration::Lock { tag, .. }) = self.threads[&next].arbitration else {
+            unreachable!("the waiter waits for a lock");
+        };
+        let wait_bit = if waiters.len() > 1 {
+            HANDLE_WAIT_MASK
+        } else {
+            0
+        };
+        (Some(next), tag | wait_bit)
+    }
+
+    /// The threads whose arbitration matches `filter`, in the order of
+    /// their priorities, then of their waits.
+    fn arbitration_waiters(&self, filter: impl Fn(Arbitration) -> bool) -> Vec<ThreadId> {
+        let mut waiters: Vec<(u8, u64, ThreadId)> = self
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.arbitration.is_some_and(&filter))
+            .map(|(&id, thread)| (self.scheduler.priority(id).unwrap(), thread.wait_order, id))
+            .collect();
+        waiters.sort();
+        waiters.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// Ends the arbitration wait of thread `id` with `result`.
+    fn end_arbitration(&mut self, id: ThreadId, result: u32) {
+        let thread = self.threads.get_mut(&id).unwrap();
+        thread.arbitration = None;
+        thread.deadline = None;
+        thread.context.as_mut().unwrap().x[0] = result.into();
+        self.make_runnable(id);
+    }
+
+    /// The u32 at `va` with one atomic load, if EL0 can read it.
+    fn read_u32(&self, va: u64) -> Option<u32> {
+        self.memory.load_u32(va).ok()
+    }
+
+    /// Writes `value` to the u32 at `va` in one atomic store. False if EL0
+    /// cannot write it.
+    fn write_u32(&self, va: u64, value: u32) -> bool {
+        self.memory.update_u32(va, &mut |_| value).is_ok()
     }
 
     /// svcBreak. A break that only notifies a debugger succeeds: Smac has
@@ -1240,6 +1539,7 @@ impl<M: UserMemory> Kernel<M> {
             context: Some(ThreadContext::new(entry, argument, stack_top, tls)),
             deadline: None,
             waits_for: None,
+            arbitration: None,
             wait_order: 0,
             tls,
             handles: 1,
@@ -1588,7 +1888,8 @@ impl<M: UserMemory> Kernel<M> {
 
     /// Makes the waiting threads whose deadline is `now` or earlier
     /// runnable, in the order of their deadlines, then of their waits. A
-    /// thread in svcWaitSynchronization gets TimedOut.
+    /// thread in svcWaitSynchronization, or that waits for a condition
+    /// variable or for the lock after the signal, gets TimedOut.
     pub fn wake_due(&mut self, now: Instant) {
         let mut due = Vec::new();
         for (&id, thread) in &mut self.threads {
@@ -1596,7 +1897,10 @@ impl<M: UserMemory> Kernel<M> {
                 continue;
             };
             thread.deadline = None;
-            if thread.waits_for.take().is_some() {
+            // A condition variable wait can time out before or after the
+            // signal, as in Eden (ThreadQueueImplForKConditionVariable-
+            // WaitConditionVariable::CancelWait).
+            if thread.waits_for.take().is_some() || thread.arbitration.take().is_some() {
                 thread.context.as_mut().unwrap().x[0] = RESULT_TIMED_OUT.into();
             }
             due.push((deadline, thread.wait_order, id));
@@ -1716,6 +2020,12 @@ impl<M: UserMemory> Kernel<M> {
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
             SVC_BREAK => self.break_(vcpu)?,
+            SVC_ARBITRATE_LOCK => return self.arbitrate_lock(vcpu, core),
+            SVC_ARBITRATE_UNLOCK => self.arbitrate_unlock(vcpu, core)?,
+            SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => {
+                return self.wait_process_wide_key_atomic(vcpu, core);
+            }
+            SVC_SIGNAL_PROCESS_WIDE_KEY => self.signal_process_wide_key(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
             SVC_GET_THREAD_PRIORITY => self.get_thread_priority(vcpu, core)?,
@@ -2179,6 +2489,14 @@ mod tests {
         fn physical_memory_size(&self) -> u64 {
             0
         }
+
+        fn load_u32(&self, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn update_u32(&self, _: u64, _: &mut dyn FnMut(u32) -> u32) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
     }
 
     /// A task runs when it is due, then each period; it writes to a shared
@@ -2242,6 +2560,7 @@ mod tests {
             )),
             deadline: Some(deadline),
             waits_for: None,
+            arbitration: None,
             wait_order,
             tls: 0,
             handles: 1,

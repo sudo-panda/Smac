@@ -5,7 +5,7 @@
 use std::marker::PhantomData;
 use std::ops::BitOr;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::error::check;
 use super::{Error, Vm, sys};
@@ -144,6 +144,43 @@ impl<'vm> GuestMemory<'vm> {
         // words are aligned.
         let target = unsafe { self.atomic_words(offset, words.len()) };
         Ok(update_words(target, words))
+    }
+
+    /// Changes the 32-bit word at `ipa` to `change(old)` in one atomic step,
+    /// and gives the old value. A guest core that changes the word with
+    /// exclusive loads and stores at the same time sees the change as a
+    /// store of another core, so one of the two changes runs again.
+    pub fn update_u32(
+        &mut self,
+        ipa: u64,
+        change: &mut dyn FnMut(u32) -> u32,
+    ) -> Result<u32, Error> {
+        let offset = self.offset(ipa, 4)?;
+        if !ipa.is_multiple_of(4) {
+            return Err(Error::Unsupported(format!(
+                "a 32-bit word at the unaligned IPA {ipa:#x}"
+            )));
+        }
+        // SAFETY: offset() checked that the word is inside the allocation.
+        // The allocation is page aligned and `ipa` is 4-byte aligned, so the
+        // word is aligned. AtomicU32 has the size and alignment of u32. The
+        // guest uses the memory outside the Rust memory model.
+        let word = unsafe { &*self.host.as_ptr().add(offset).cast::<AtomicU32>() };
+        Ok(update_u32(word, change))
+    }
+
+    /// The 32-bit word at `ipa`, with one atomic load.
+    pub fn load_u32(&self, ipa: u64) -> Result<u32, Error> {
+        let offset = self.offset(ipa, 4)?;
+        if !ipa.is_multiple_of(4) {
+            return Err(Error::Unsupported(format!(
+                "a 32-bit word at the unaligned IPA {ipa:#x}"
+            )));
+        }
+        // SAFETY: as in update_u32: the word is inside the allocation and
+        // aligned.
+        let word = unsafe { &*self.host.as_ptr().add(offset).cast::<AtomicU32>() };
+        Ok(word.load(Ordering::Acquire))
     }
 
     /// The `len` 64-bit words at `offset` in the memory, as atomics. The
@@ -288,6 +325,19 @@ fn update_words(target: &[AtomicU64], words: &[u64]) -> Vec<usize> {
     written
 }
 
+/// Changes `word` to `change(old)` with a compare and exchange, again
+/// until no other store comes between the load and the store. Gives the
+/// old value.
+fn update_u32(word: &AtomicU32, change: &mut dyn FnMut(u32) -> u32) -> u32 {
+    let mut old = word.load(Ordering::Acquire);
+    loop {
+        match word.compare_exchange_weak(old, change(old), Ordering::AcqRel, Ordering::Acquire) {
+            Ok(old) => return old,
+            Err(now) => old = now,
+        }
+    }
+}
+
 /// Invalidates the instruction cache for host memory.
 ///
 /// # Safety
@@ -302,6 +352,28 @@ unsafe fn invalidate_instruction_cache(start: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_u32_gives_the_old_value() {
+        let word = AtomicU32::new(5);
+        assert_eq!(update_u32(&word, &mut |old| old | 0x40), 5);
+        assert_eq!(word.load(Ordering::Relaxed), 0x45);
+    }
+
+    #[test]
+    fn update_u32_from_two_threads_loses_no_change() {
+        let word = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..10_000 {
+                        update_u32(&word, &mut |old| old + 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(word.load(Ordering::Relaxed), 20_000);
+    }
 
     #[test]
     fn update_words_writes_the_changed_words_from_the_last() {
