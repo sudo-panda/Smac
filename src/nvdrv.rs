@@ -381,6 +381,10 @@ const ALLOC_OBJ_CTX: u32 = 0xc010_4809;
 /// (Switchbrew NV_services): 24 bytes, read and write.
 const SET_ERROR_NOTIFIER: u32 = 0xc018_480c;
 
+/// NVGPU_IOCTL_CHANNEL_SET_TIMEOUT of the channel devices (Switchbrew
+/// NV_services): 4 bytes, write.
+const SET_TIMEOUT: u32 = 0x4004_4803;
+
 /// NVGPU_IOCTL_CHANNEL_SET_USER_DATA and GET_USER_DATA of the channel
 /// devices (Switchbrew NV_services): 8 bytes, write and read.
 const SET_USER_DATA: u32 = 0x4008_4714;
@@ -610,6 +614,11 @@ impl NvDrv {
             // Smac makes no errors, so it does not keep the memory; Eden
             // also only gives success.
             (Device::NvhostGpu, None) if number == SET_ERROR_NOTIFIER => NV_SUCCESS,
+            // SET_TIMEOUT: the u32 time after which the work of the channel
+            // fails. The work of the GPU of Smac completes at once, so it
+            // never fails; Eden also only gives success (nvhost_gpu.cpp,
+            // ChannelSetTimeout).
+            (Device::NvhostGpu, None) if number == SET_TIMEOUT => NV_SUCCESS,
             // SET_USER_DATA and GET_USER_DATA: a u64 that the channel keeps
             // for the program, 0 at first, as in Eden (nvhost_gpu.cpp,
             // SetClientData and GetClientData).
@@ -1382,9 +1391,10 @@ mod tests {
         );
     }
 
-    /// SET_ERROR_NOTIFIER succeeds and leaves its argument.
+    /// SET_ERROR_NOTIFIER and SET_TIMEOUT succeed and leave their
+    /// argument.
     #[test]
-    fn the_error_notifier_of_a_channel_is_set() {
+    fn the_error_notifier_and_the_timeout_of_a_channel_are_set() {
         let mut context = crate::service::testing::TestContext::default();
         let mut nvdrv = nvdrv();
         let open = open_request(&mut context, "/dev/nvhost-gpu");
@@ -1405,6 +1415,16 @@ mod tests {
         let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
         assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
         assert_eq!(context.regions[2].1, [7; 24]);
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(SET_TIMEOUT.to_le_bytes());
+        let timeout = Request {
+            data,
+            sends: vec![buffer(0x2000, 4)],
+            receives: vec![],
+            ..ioctl
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &timeout).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
     }
 
     /// A channel keeps its user data.
