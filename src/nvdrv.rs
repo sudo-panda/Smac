@@ -365,6 +365,10 @@ const AS_BIND_CHANNEL: u32 = 0x4004_4101;
 /// NV_services, [S2]; Linux nvgpu nvgpu.h): 24 bytes, read and write.
 const TSG_BIND_CHANNEL_EX: u32 = 0xc018_540b;
 
+/// NVGPU_IOCTL_TSG_SET_TIMESLICE of /dev/nvhost-tsg-gpu ([S2] on
+/// Switchbrew NV_services): 4 bytes, read and write.
+const TSG_SET_TIMESLICE: u32 = 0xc004_5408;
+
 /// The subcontexts of a time slice group: the value at 0xB4 of the GPU
 /// characteristics.
 const MAX_SUBCONTEXTS: u32 = 64;
@@ -643,6 +647,10 @@ impl NvDrv {
             (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                 self.bind_channel_to_group(fd, &argument)?
             }
+            // [S2] SET_TIMESLICE: the u32 time slice of the group. The work
+            // of the GPU of Smac completes at once, so time slices change
+            // nothing.
+            (Device::NvhostTsgGpu, None) if number == TSG_SET_TIMESLICE => NV_SUCCESS,
             (Device::NvhostAsGpu, None) if number == AS_BIND_CHANNEL => {
                 self.bind_channel(fd, &argument)?
             }
@@ -1503,6 +1511,33 @@ mod tests {
             NV_INVALID_PARAMETER
         );
         assert!(nvdrv.allocate_object(1, &mut object(0)).is_err());
+    }
+
+    /// SET_TIMESLICE of a group succeeds.
+    #[test]
+    fn the_timeslice_of_a_group_is_set() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-tsg-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        context
+            .regions
+            .push((0x2000, 2000_u32.to_le_bytes().to_vec()));
+        context.regions.push((0x3000, vec![0; 4]));
+        let buffer = |address, size| crate::ipc::Buffer { address, size };
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(TSG_SET_TIMESLICE.to_le_bytes());
+        let ioctl = Request {
+            message_type: 4,
+            command: 1,
+            data,
+            sends: vec![buffer(0x2000, 4)],
+            receives: vec![buffer(0x3000, 4)],
+            ..Request::default()
+        };
+        let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
+        assert_eq!(reply.data, NV_SUCCESS.to_le_bytes());
+        assert_eq!(context.regions[2].1, 2000_u32.to_le_bytes());
     }
 
     /// A group binds a channel once, with a subcontext below 64.
