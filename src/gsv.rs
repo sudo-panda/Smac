@@ -29,6 +29,37 @@ impl GraphicsSupervisor {
         undocumented(context, &call, Vec::new())
     }
 
+    /// The permission checks (201, 301, 401 to 403, 1101, 1102 and 1501 to
+    /// 1503): Lichii says that each tests one bit of the permissions of the
+    /// session and fails when the bit is clear, and that programs ask only
+    /// for what they have. Lichii grants all of them: success and no output
+    /// (nx2_gsv.h, CheckPermission).
+    fn check_permission(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let call = format!("GraphicsSupervisor permission check {}", request.command);
+        undocumented(context, &call, Vec::new())
+    }
+
+    /// Command 115 (QueryGrantedFeatures in Lichii): takes a u64 of feature
+    /// bits and gives the bits that the session grants. Lichii grants all
+    /// of them, so it gives the input back (nx2_gsv.h).
+    fn command_115(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let features = request.bytes::<8>(0).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GraphicsSupervisor 115 with {} bytes of input, not 8",
+                request.data.len()
+            ))
+        })?;
+        undocumented(context, "GraphicsSupervisor 115", features.to_vec())
+    }
+
     /// Command 126 (GetSessionFlag in Lichii): Lichii gives a u32 of 0,
     /// "one bit of the session's state (meaning unknown); clear"
     /// (nx2_gsv.h).
@@ -69,9 +100,64 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::no_output,
         },
         Command {
+            id: 115,
+            name: "QueryGrantedFeatures (Lichii's name)",
+            handler: GraphicsSupervisor::command_115,
+        },
+        Command {
             id: 126,
             name: "GetSessionFlag (Lichii's name)",
             handler: GraphicsSupervisor::command_126,
+        },
+        Command {
+            id: 201,
+            name: "CheckPermission201 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 301,
+            name: "CheckPermission301 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 401,
+            name: "CheckPermission401 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 402,
+            name: "CheckPermission402 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 403,
+            name: "CheckPermission403 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1101,
+            name: "CheckPermission1101 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1102,
+            name: "CheckPermission1102 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1501,
+            name: "CheckPermission1501 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1502,
+            name: "CheckPermission1502 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
+        },
+        Command {
+            id: 1503,
+            name: "CheckPermission1503 (Lichii's name)",
+            handler: GraphicsSupervisor::check_permission,
         },
     ];
     const TIPC: bool = true;
@@ -102,6 +188,25 @@ mod tests {
         }
         assert_eq!(context.warnings.len(), 2);
         assert!(context.warnings[1].starts_with("GraphicsSupervisor 101 "));
+    }
+
+    /// Every permission check succeeds, and the granted features are the
+    /// requested ones.
+    #[test]
+    fn permissions_and_features_are_granted() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        for command in [201, 301, 401, 402, 403, 1101, 1102, 1501, 1502, 1503] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        }
+        let features = Request {
+            data: 0x1234_5678_9abc_u64.to_le_bytes().to_vec(),
+            ..tipc(115)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &features).unwrap();
+        assert_eq!(reply.data, 0x1234_5678_9abc_u64.to_le_bytes());
+        assert_eq!(context.warnings.len(), 11);
     }
 
     #[test]
