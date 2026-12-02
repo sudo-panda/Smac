@@ -6,9 +6,11 @@
 //! framebuffer uses: /dev/nvmap, the memory objects that the GPU and the
 //! display read, and /dev/nvhost-ctrl, which libnx opens for its fences
 //! (nvidia/fence.c, nvFenceInit). Switch 2 programs also open
-//! /dev/nvhost-ctrl-gpu, the control device of the GPU, and
-//! /dev/nvhost-as-gpu, the device of the GPU address spaces (Switchbrew
-//! NV_services), through nvsrv.
+//! /dev/nvhost-ctrl-gpu, the control device of the GPU, /dev/nvhost-as-gpu,
+//! the device of the GPU address spaces, /dev/nvhost-gpu, the device of the
+//! GPU channels (Switchbrew NV_services), and /dev/nvhost-tsg-gpu, the
+//! device of the time slice groups of channels of the Linux nvgpu driver,
+//! through nvsrv.
 //!
 //! The commands and the ioctls are those that libnx sends (services/nv.c;
 //! nvidia/ioctl/nvmap.c), and the values those of Ryujinx
@@ -84,6 +86,8 @@ enum Device {
     NvhostCtrl,
     NvhostCtrlGpu,
     NvhostAsGpu,
+    NvhostTsgGpu,
+    NvhostGpu,
 }
 
 impl Device {
@@ -93,6 +97,8 @@ impl Device {
             Device::NvhostCtrl => "/dev/nvhost-ctrl",
             Device::NvhostCtrlGpu => "/dev/nvhost-ctrl-gpu",
             Device::NvhostAsGpu => "/dev/nvhost-as-gpu",
+            Device::NvhostTsgGpu => "/dev/nvhost-tsg-gpu",
+            Device::NvhostGpu => "/dev/nvhost-gpu",
         }
     }
 }
@@ -428,6 +434,8 @@ impl NvDrv {
             "/dev/nvhost-ctrl" => Device::NvhostCtrl,
             "/dev/nvhost-ctrl-gpu" => Device::NvhostCtrlGpu,
             "/dev/nvhost-as-gpu" => Device::NvhostAsGpu,
+            "/dev/nvhost-tsg-gpu" => Device::NvhostTsgGpu,
+            "/dev/nvhost-gpu" => Device::NvhostGpu,
             _ => return Err(Error::Unimplemented(format!("nvdrv device {path}"))),
         };
         let fd = self.next_fd;
@@ -900,7 +908,12 @@ mod tests {
     /// The GPU devices open, and their ioctls name them.
     #[test]
     fn the_gpu_devices_open() {
-        for path in ["/dev/nvhost-ctrl-gpu", "/dev/nvhost-as-gpu"] {
+        for path in [
+            "/dev/nvhost-ctrl-gpu",
+            "/dev/nvhost-as-gpu",
+            "/dev/nvhost-tsg-gpu",
+            "/dev/nvhost-gpu",
+        ] {
             let mut context = crate::service::testing::TestContext::default();
             let mut nvdrv = nvdrv();
             let open = open_request(&mut context, path);
