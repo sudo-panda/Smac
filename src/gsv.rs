@@ -17,12 +17,15 @@ use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
 use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
+use crate::syncpoint::SyncPoints;
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
-/// objects of nvdrv, and the events of the vertical sync.
+/// objects and the sync points of nvdrv, and the events of the vertical
+/// sync.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
+    pub syncpoints: SyncPoints,
     pub vsync: Vsync,
 }
 
@@ -259,7 +262,7 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 1402",
             "an nvdrv session",
-            Box::new(nvdrv::session(&self.graphics.nvmap)),
+            Box::new(nvdrv::session(&self.graphics)),
         )
     }
 

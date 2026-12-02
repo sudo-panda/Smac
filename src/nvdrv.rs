@@ -19,22 +19,25 @@
 //! output. A device or an ioctl that Smac does not implement stops the run
 //! with an error that names it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::event::EventId;
 use crate::gpu_vm::{AddressSpace, SMALL_PAGE_SIZE};
+use crate::gsv::Graphics;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
 use crate::service::{Command, Context, Registry, Service};
+use crate::syncpoint::SyncPoints;
 
 /// NvResult values of Ryujinx (Types/NvResult.cs).
 pub const NV_SUCCESS: u32 = 0;
 pub const NV_NOT_SUPPORTED: u32 = 2;
 pub const NV_INSUFFICIENT_MEMORY: u32 = 6;
 pub const NV_INVALID_VALUE: u32 = 11;
+pub const NV_ALREADY_ALLOCATED: u32 = 13;
 
 /// The page size of nvmap objects (Ryujinx MemoryManager.PageSize).
 const PAGE_SIZE: u32 = 0x1000;
@@ -106,6 +109,12 @@ impl Device {
 /// A session to nvdrv. Clones of the session share it.
 pub struct NvDrv {
     nvmap: Nvmap,
+    syncpoints: SyncPoints,
+    /// The sync point of each file of /dev/nvhost-gpu, which Open
+    /// allocates, as Eden does when it opens a channel (nvhost_gpu.cpp).
+    channel_syncpoints: BTreeMap<u32, u32>,
+    /// The channel files after ALLOC_GPFIFO_EX2.
+    allocated_gpfifos: BTreeSet<u32>,
     devices: BTreeMap<u32, Device>,
     next_fd: u32,
     /// The events of QueryEvent, by file and event ID.
@@ -122,17 +131,21 @@ pub struct NvDrv {
     channel_groups: BTreeMap<u32, (u32, u32)>,
 }
 
-/// Adds nvdrv to `registry`, with the nvmap objects `nvmap`.
-pub fn register(registry: &mut Registry, nvmap: &Nvmap) {
-    let nvmap = nvmap.clone();
-    registry.register_with(move || session(&nvmap));
+/// Adds nvdrv to `registry`, with the nvmap objects and the sync points of
+/// `graphics`.
+pub fn register(registry: &mut Registry, graphics: &Graphics) {
+    let graphics = graphics.clone();
+    registry.register_with(move || session(&graphics));
 }
 
-/// A new nvdrv session with no open devices, with the nvmap objects
-/// `nvmap`.
-pub fn session(nvmap: &Nvmap) -> NvDrv {
+/// A new nvdrv session with no open devices, with the nvmap objects and
+/// the sync points of `graphics`.
+pub fn session(graphics: &Graphics) -> NvDrv {
     NvDrv {
-        nvmap: nvmap.clone(),
+        nvmap: graphics.nvmap.clone(),
+        syncpoints: graphics.syncpoints.clone(),
+        channel_syncpoints: BTreeMap::new(),
+        allocated_gpfifos: BTreeSet::new(),
         devices: BTreeMap::new(),
         next_fd: 0,
         events: BTreeMap::new(),
@@ -349,6 +362,10 @@ const TSG_BIND_CHANNEL_EX: u32 = 0xc018_540b;
 /// characteristics.
 const MAX_SUBCONTEXTS: u32 = 64;
 
+/// NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 of the channel devices (Switchbrew
+/// NV_services): 32 bytes, read and write.
+const ALLOC_GPFIFO_EX2: u32 = 0xc020_481a;
+
 /// [S2] NVGPU_IOCTL_CHANNEL_OPEN of the channel devices (Switchbrew
 /// NV_services): an s32 runlist, write.
 const CHANNEL_OPEN: u32 = 0x4004_4820;
@@ -465,6 +482,12 @@ impl NvDrv {
             _ => return Err(Error::Unimplemented(format!("nvdrv device {path}"))),
         };
         let fd = self.next_fd;
+        if device == Device::NvhostGpu {
+            let syncpoint = self.syncpoints.allocate().ok_or_else(|| {
+                Error::Unsupported("nvdrv Open of a channel with no free sync point".to_string())
+            })?;
+            self.channel_syncpoints.insert(fd, syncpoint);
+        }
         self.next_fd += 1;
         self.devices.insert(fd, device);
         Ok(reply(&[fd, NV_SUCCESS]))
@@ -549,6 +572,9 @@ impl NvDrv {
             }
             (Device::NvhostGpu, None) if number == CHANNEL_OPEN => {
                 self.open_channel(fd, &argument)?
+            }
+            (Device::NvhostGpu, None) if number == ALLOC_GPFIFO_EX2 => {
+                self.allocate_gpfifo(fd, &mut argument)
             }
             (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                 self.bind_channel_to_group(fd, &argument)?
@@ -644,6 +670,22 @@ impl NvDrv {
         }
         self.channel_groups.insert(channel, (fd, subcontext));
         Ok(NV_SUCCESS)
+    }
+
+    /// ALLOC_GPFIFO_EX2 of the channel `fd`: the u32 number of entries,
+    /// the u32 number of jobs, u32 flags, the fence that the call gives (a
+    /// u32 sync point ID and a u32 value) and three reserved u32 (Eden
+    /// nvhost_gpu.h, IoctlAllocGpfifoEx). As Eden, Smac gives the fence of
+    /// the sync point of the channel, or the NvResult AlreadyAllocated for
+    /// a second call (nvhost_gpu.cpp, AllocGPFIFOEx2).
+    fn allocate_gpfifo(&mut self, fd: u32, argument: &mut [u8]) -> u32 {
+        if !self.allocated_gpfifos.insert(fd) {
+            return NV_ALREADY_ALLOCATED;
+        }
+        let (id, value) = self.syncpoints.fence(self.channel_syncpoints[&fd]);
+        argument[12..16].copy_from_slice(&id.to_le_bytes());
+        argument[16..20].copy_from_slice(&value.to_le_bytes());
+        NV_SUCCESS
     }
 
     /// CHANNEL_OPEN of the channel `fd`: the s32 runlist of the channel.
@@ -994,7 +1036,7 @@ mod tests {
     }
 
     fn nvdrv() -> NvDrv {
-        session(&Nvmap::default())
+        session(&Graphics::default())
     }
 
     /// An Open request of `path`, in a send buffer at 0x1000 of `context`.
@@ -1221,6 +1263,27 @@ mod tests {
         );
         assert_eq!(nvdrv.address_spaces[&3].split, 0x80_0000_0000);
         assert!(nvdrv.initialize_address_space(3, &argument).is_err());
+    }
+
+    /// Each channel gets a sync point, and ALLOC_GPFIFO_EX2 gives its fence
+    /// once.
+    #[test]
+    fn a_gpfifo_gives_the_fence_of_the_channel() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        for path in ["/dev/nvhost-gpu", "/dev/nvhost-gpu"] {
+            context.regions.clear();
+            let open = open_request(&mut context, path);
+            crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        }
+        let mut argument = [0xee; 32];
+        assert_eq!(nvdrv.allocate_gpfifo(1, &mut argument), NV_SUCCESS);
+        assert_eq!(argument[12..20], [2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(argument[20..], [0xee; 12]);
+        assert_eq!(
+            nvdrv.allocate_gpfifo(1, &mut argument),
+            NV_ALREADY_ALLOCATED
+        );
     }
 
     /// A group binds a channel once, with a subcontext below 64.

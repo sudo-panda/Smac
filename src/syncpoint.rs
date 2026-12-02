@@ -1,0 +1,76 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The sync points of the GPU host: counters that the GPU increments when
+//! it completes work, and that programs wait for. Smac has the 192 sync
+//! points of Eden, with the IDs that Eden reserves (nvdrv/core/
+//! syncpoint_manager.h and .cpp): 26 and 27 for the vertical blanks of the
+//! displays, 0xC for VIC, 0x36 for NVDEC and 0x37 for NVJPG.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The number of sync points: Eden's SyncpointCount.
+pub const SYNCPOINT_COUNT: usize = 192;
+
+/// The sync points that Eden reserves when it starts.
+const RESERVED: [usize; 5] = [26, 27, 0xc, 0x36, 0x37];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SyncPoint {
+    reserved: bool,
+    /// The value that the sync point reaches when the work that the
+    /// programs gave completes.
+    max: u32,
+}
+
+/// The sync points, which all the GPU devices share.
+#[derive(Clone)]
+pub struct SyncPoints(Arc<Mutex<Vec<SyncPoint>>>);
+
+impl Default for SyncPoints {
+    fn default() -> SyncPoints {
+        let mut points = vec![SyncPoint::default(); SYNCPOINT_COUNT];
+        for id in RESERVED {
+            points[id].reserved = true;
+        }
+        SyncPoints(Arc::new(Mutex::new(points)))
+    }
+}
+
+impl SyncPoints {
+    /// Reserves the first free sync point from 1, as Eden does
+    /// (FindFreeSyncpoint), or `None` if all are reserved.
+    pub fn allocate(&self) -> Option<u32> {
+        let mut points = self.lock();
+        let id = (1..SYNCPOINT_COUNT).find(|&id| !points[id].reserved)?;
+        points[id].reserved = true;
+        Some(id as u32)
+    }
+
+    /// The fence of the sync point `id`: its ID and its maximum value (Eden
+    /// GetSyncpointFence).
+    pub fn fence(&self, id: u32) -> (u32, u32) {
+        (id, self.lock()[id as usize].max)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<SyncPoint>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Allocation skips 0 and the reserved sync points.
+    #[test]
+    fn allocation_skips_the_reserved_sync_points() {
+        let points = SyncPoints::default();
+        let ids: Vec<u32> = std::iter::from_fn(|| points.allocate()).collect();
+        assert_eq!(ids.len(), SYNCPOINT_COUNT - 1 - RESERVED.len());
+        assert_eq!(ids[..3], [1, 2, 3]);
+        assert!(!ids.contains(&0xc) && !ids.contains(&26) && !ids.contains(&0x37));
+        assert_eq!(points.fence(5), (5, 0));
+    }
+}

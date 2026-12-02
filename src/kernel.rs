@@ -842,7 +842,7 @@ impl<M: UserMemory> Kernel<M> {
         let hid_task = hid::register(&mut registry, &hid_input);
         let nfc_reader = crate::nfp::Reader::default();
         let nfp_task = crate::nfp::register(&mut registry, &nfc_reader, &hid_input);
-        crate::nvdrv::register(&mut registry, &nvmap);
+        crate::nvdrv::register(&mut registry, applet.graphics());
         let display = crate::vi::Display::default();
         crate::vi::register(&mut registry, &display);
         let screen = Screen::default();
