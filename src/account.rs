@@ -4,8 +4,10 @@
 
 //! The user of the console: `account.toml` in the data folder
 //! (smac::data_dir), with the user ID (Uid, 16 bytes; Switchbrew
-//! Account_services) as 32 hexadecimal digits of its bytes in order, and the
-//! nickname:
+//! Account_services) and the nickname. The user ID is 32 hexadecimal
+//! digits: the first u64 of the Uid (`uid[0]` of libnx AccountUid), then the
+//! second, each as a number with its most significant digit first, as
+//! Ryujinx writes user IDs (UserId.cs):
 //!
 //! ```toml
 //! [user]
@@ -27,8 +29,8 @@ use serde::Deserialize;
 /// The size of the nickname in ProfileBase (Switchbrew Account_services).
 const NICKNAME_SIZE: usize = 0x20;
 
-/// The user ID of the default user.
-const DEFAULT_UID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+/// The user ID of the default user: the first u64 is 1.
+const DEFAULT_UID: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// A user: the user ID and the nickname, of at most 0x20 bytes of UTF-8.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,14 +79,20 @@ impl User {
             .map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    /// The user of the user ID `uid`, as 32 hexadecimal digits, and
-    /// `nickname`.
+    /// The user of the user ID `uid`, as 32 hexadecimal digits of its two
+    /// u64, and `nickname`.
     fn new(uid: &str, nickname: String) -> Result<User, String> {
         let mut bytes = [0; 16];
         let digits = uid.len() == 32 && uid.bytes().all(|digit| digit.is_ascii_hexdigit());
         if digits {
-            for (index, byte) in bytes.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&uid[index * 2..index * 2 + 2], 16).unwrap();
+            for (half, digits) in bytes
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([&uid[..16], &uid[16..]])
+            {
+                let value = u64::from_str_radix(digits, 16).unwrap();
+                half.copy_from_slice(&value.to_le_bytes());
             }
         }
         if !digits || bytes == [0; 16] {
@@ -141,7 +149,11 @@ mod tests {
         let folder = folder("default");
         let user = User::load(&folder).unwrap();
         assert_eq!(user, User::default());
-        assert_eq!(user.uid[7], 1);
+        assert_eq!(user.uid[0], 1);
+        assert_eq!(
+            User::new("00000000000000010000000000000000", "Smac".to_string()),
+            Ok(user)
+        );
         assert!(!folder.join("account.toml").exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -155,8 +167,11 @@ mod tests {
         )
         .unwrap();
         let user = User::load(&folder).unwrap();
-        assert_eq!(user.uid[..3], [0x01, 0x23, 0x45]);
-        assert_eq!(user.uid[15], 0x77);
+        // Each u64 is little-endian in the Uid.
+        assert_eq!(user.uid[..3], [0xef, 0xcd, 0xab]);
+        assert_eq!(user.uid[7], 0x01);
+        assert_eq!(user.uid[8], 0x77);
+        assert_eq!(user.uid[15], 0x00);
         assert_eq!(user.nickname, "Player");
         fs::remove_dir_all(folder).unwrap();
     }
