@@ -686,6 +686,12 @@ impl<M: UserMemory> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
+        registry.register::<crate::aoc::AddOnContentManager>();
+        registry.register::<crate::ectx::WriterForApplication>();
+        registry.register::<crate::pctl::ParentalControlServiceFactory<0>>();
+        registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
+        registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
+        registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
         crate::am::register(&mut registry, &crate::am::Applet::default());
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();

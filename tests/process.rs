@@ -610,6 +610,56 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// RegisterClient with TIPC, then GetServiceHandle of each name after label
+// 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
+// the OR of the Results.
+guest_program!(
+    open_the_application_services,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    adr  x20, 8f             // the next name",
+    "    mov  x22, #0             // the count",
+    "    mov  x23, #0             // the Results",
+    "1:  ldr  x11, [x20], #8",
+    "    cbz  x11, 2f",
+    "    mov  w10, #17            // GetServiceHandle",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w10, [x9, #4]       // the special header flag",
+    "    tbz  w10, #31, 3f",
+    "    ldr  w10, [x9, #16]      // the Result after the handle",
+    "    b    4f",
+    "3:  ldr  w10, [x9, #8]       // the Result",
+    "4:  orr  x23, x23, x10",
+    "    add  x22, x22, #1",
+    "    b    1b",
+    "2:  svc  #0x07",
+    "    .p2align 3",
+    "    .p2align 3",
+    "8:  .ascii \"aoc:u\\0\\0\\0\"",
+    "    .ascii \"ectx:aw\\0\"",
+    "    .ascii \"pctl\\0\\0\\0\\0\"",
+    "    .ascii \"pctl:a\\0\\0\"",
+    "    .ascii \"pctl:r\\0\\0\"",
+    "    .ascii \"pctl:s\\0\\0\"",
+    "    .quad 0",
+    "9:  .asciz \"sm:\"",
+);
+
 guest_program!(
     connect_to_an_unknown_port,
     "    adr  x1, 1f",
@@ -1969,6 +2019,14 @@ mod needs_vm {
         run.result.unwrap();
         assert_eq!(run.warnings, ["smac:t warns 7"]);
         assert!(run.debug_output.is_empty());
+    }
+
+    /// The kernel registers the services that Switch 2 programs open when
+    /// they start: sm: gives a session to each of them.
+    #[test]
+    fn sm_opens_the_application_services() {
+        let run = run_nro(&nro(super::open_the_application_services())).unwrap();
+        assert_eq!(run.result.unwrap().x[22..24], [6, 0]);
     }
 
     #[test]
