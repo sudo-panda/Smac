@@ -622,6 +622,10 @@ impl Service for GpuSession {
 /// Lichii describes them (nx2_gsv.h, INx2Vi2Session).
 pub struct Vi2Session;
 
+/// The number of timestamp recorders that Lichii gives (nx2_gsv.h,
+/// GetTimestampRecorderCount).
+const TIMESTAMP_RECORDERS: u32 = 7;
+
 /// The buffer slots of a layer that Lichii gives as ready: slots 0 to 14
 /// (nx2_gsv.h, GetLayerBufferBits).
 const LAYER_BUFFER_SLOTS: u64 = 0x7fff;
@@ -643,6 +647,20 @@ impl Vi2Session {
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
         undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
+    }
+
+    /// Command 5 (GetTimestampRecorderCount in Lichii, a guess): a u32 of
+    /// 7, as Lichii gives (nx2_gsv.h).
+    fn get_timestamp_recorder_count(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "Vi2Session 5",
+            TIMESTAMP_RECORDERS.to_le_bytes().to_vec(),
+        )
     }
 
     /// Command 212 (GetLayerBufferBits in Lichii): takes a u64 layer and
@@ -695,6 +713,11 @@ impl Service for Vi2Session {
             id: 3,
             name: "GetDisplayCount (Lichii's guess)",
             handler: Vi2Session::return_one,
+        },
+        Command {
+            id: 5,
+            name: "GetTimestampRecorderCount (Lichii's guess)",
+            handler: Vi2Session::get_timestamp_recorder_count,
         },
         Command {
             id: 11,
@@ -941,6 +964,8 @@ mod tests {
             let reply = vi2.invoke(&mut context, &tipc(command)).unwrap();
             assert_eq!(reply.data, 1_u32.to_le_bytes());
         }
+        let reply = vi2.invoke(&mut context, &tipc(5)).unwrap();
+        assert_eq!(reply.data, 7_u32.to_le_bytes());
         let error = Session::invoke(&mut supervisor, &mut context, &tipc(305)).unwrap_err();
         assert_eq!(
             error.to_string(),
