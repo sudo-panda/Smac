@@ -195,6 +195,25 @@ impl GraphicsSupervisor {
         )
     }
 
+    /// Command 434 (AttachGpuAddressSpace in Lichii): takes the u32 ID of a
+    /// GPU address space from GpuSession 33. Lichii says the session takes
+    /// a reference on the address space; it records the ID and does not
+    /// use it, and gives success and no output (nx2_gsv.h). Smac gives the
+    /// same.
+    fn command_434(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        if request.bytes::<4>(0).is_none() {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 434 with {} bytes of input, not 4",
+                request.data.len()
+            )));
+        }
+        undocumented(context, "GraphicsSupervisor 434", Vec::new())
+    }
+
     /// Command 497 (OpenGpuSession in Lichii): takes a u64 and gives a copy
     /// handle to a new TIPC session of the GPU (nx2_gsv.h,
     /// INx2GpuSession).
@@ -337,6 +356,11 @@ impl Service for GraphicsSupervisor {
             id: 305,
             name: "OpenViSession (Lichii's name)",
             handler: GraphicsSupervisor::command_305,
+        },
+        Command {
+            id: 434,
+            name: "AttachGpuAddressSpace (Lichii's name)",
+            handler: GraphicsSupervisor::command_434,
         },
         Command {
             id: 497,
@@ -1510,6 +1534,19 @@ mod tests {
         let reply = Session::invoke(&mut gpu, &mut context, &with_id(21, 4)).unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(context.events, [false, true]);
+    }
+
+    #[test]
+    fn a_gpu_address_space_attaches() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let request = Request {
+            data: 1_u32.to_le_bytes().to_vec(),
+            ..tipc(434)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(Session::invoke(&mut supervisor, &mut context, &tipc(434)).is_err());
     }
 
     #[test]
