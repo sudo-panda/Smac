@@ -7,7 +7,7 @@
 //! and big pages above it. The defaults and the checks are those of Eden
 //! (nvhost_as_gpu.h, VM; nvhost_as_gpu.cpp, AllocAsEx).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The size of a small page.
@@ -104,9 +104,37 @@ impl AddressSpace {
 
 /// The mappings of GPU virtual addresses to guest virtual addresses, which
 /// the GPU session makes and the GPU uses. A new mapping replaces the parts
-/// of older mappings that it covers, and keeps their other parts.
+/// of older mappings that it covers, and keeps their other parts. They also
+/// hold the semaphore regions of the GPU (`SemaphoreRegions`).
 #[derive(Clone, Debug, Default)]
-pub struct GpuMappings(Arc<Mutex<BTreeMap<u64, (u64, u64)>>>);
+pub struct GpuMappings {
+    mappings: Arc<Mutex<BTreeMap<u64, (u64, u64)>>>,
+    semaphores: Arc<Mutex<SemaphoreRegions>>,
+}
+
+/// The regions of two pages of GPU memory that hold the semaphores of the
+/// queues of Switch 2 programs. Lichii says that the queues release their
+/// progress into the second page and that GPU acquires read the same
+/// offsets of the first page; something on the console copies the one into
+/// the other, and until that is known Lichii mirrors the releases into the
+/// second page (video_core/nx2.h, Nx2SemaphoreMirror; engines/puller.cpp).
+/// A word of a first page that also gets releases of its own, such as the
+/// fence of a queue at offset 0, keeps them in memory: the mirrored
+/// releases into it go to a shadow that only GPU acquires read, while the
+/// memory holds the value that it held then. A new value in the memory (a
+/// release or a write of the CPU) ends the shadow (nx2.h, Nx2MirrorShadow,
+/// which Lichii has from Eglantine). The words are keyed by their guest
+/// virtual addresses, as Lichii keys them by device addresses.
+#[derive(Debug, Default)]
+struct SemaphoreRegions {
+    /// The first GPU address of each region.
+    starts: HashSet<u64>,
+    /// The words of first pages that releases wrote directly.
+    direct: HashSet<u64>,
+    /// The mirrored release into each direct word that has one, and the
+    /// value of the memory when it came.
+    shadow: HashMap<u64, (u32, u32)>,
+}
 
 impl GpuMappings {
     /// Maps the `size` bytes at the GPU address `gpu` to the guest virtual
@@ -141,8 +169,86 @@ impl GpuMappings {
         (offset < size).then(|| (guest + offset, size - offset))
     }
 
+    /// Makes the two pages at the GPU address `start` a region of
+    /// semaphores.
+    pub fn add_semaphore_region(&self, start: u64) {
+        self.semaphores().starts.insert(start);
+    }
+
+    /// The GPU address of the first page that mirrors a release at the GPU
+    /// address `gpu`, if `gpu` is in the second page of a region.
+    pub fn semaphore_mirror(&self, gpu: u64) -> Option<u64> {
+        let page = gpu & !(SMALL_PAGE_SIZE - 1);
+        let first = page.checked_sub(SMALL_PAGE_SIZE)?;
+        self.semaphores()
+            .starts
+            .contains(&first)
+            .then_some(gpu - SMALL_PAGE_SIZE)
+    }
+
+    /// Notes a release that is not a mirror at the GPU address `gpu`: a
+    /// word of a first page becomes a direct word, and loses its shadow.
+    pub fn note_release(&self, gpu: u64) {
+        let Some(word) = self.word(gpu) else {
+            return;
+        };
+        let mut semaphores = self.semaphores();
+        if semaphores.starts.contains(&(gpu & !(SMALL_PAGE_SIZE - 1))) {
+            semaphores.direct.insert(word);
+            semaphores.shadow.remove(&word);
+        }
+    }
+
+    /// True if a mirrored release at the GPU address `gpu` goes to the
+    /// shadow, because the word is a direct word.
+    pub fn diverts(&self, gpu: u64) -> bool {
+        self.word(gpu)
+            .is_some_and(|word| self.semaphores().direct.contains(&word))
+    }
+
+    /// Keeps the mirrored release of `value` at the GPU address `gpu` in the
+    /// shadow, while the memory holds `memory`.
+    pub fn set_shadow(&self, gpu: u64, value: u32, memory: u32) {
+        if let Some(word) = self.word(gpu) {
+            self.semaphores().shadow.insert(word, (value, memory));
+        }
+    }
+
+    /// The value that a GPU acquire reads at the GPU address `gpu`, where
+    /// the memory holds `memory`: the mirrored release of the shadow, if it
+    /// has one and the memory still holds the value of that time, or else
+    /// `memory`.
+    pub fn acquire_value(&self, gpu: u64, memory: u32) -> u32 {
+        let Some(word) = self.word(gpu) else {
+            return memory;
+        };
+        let mut semaphores = self.semaphores();
+        match semaphores.shadow.get(&word) {
+            Some(&(value, then)) if then == memory => value,
+            Some(_) => {
+                semaphores.shadow.remove(&word);
+                memory
+            }
+            None => memory,
+        }
+    }
+
+    /// The guest virtual address of the u32 that holds the GPU address
+    /// `gpu`, if a mapping holds it.
+    fn word(&self, gpu: u64) -> Option<u64> {
+        self.translate(gpu & !3).map(|(guest, _)| guest)
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, (u64, u64)>> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.mappings
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn semaphores(&self) -> MutexGuard<'_, SemaphoreRegions> {
+        self.semaphores
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -241,6 +347,34 @@ mod tests {
             mappings.translate(0x2800_0800),
             Some((0x40_0000_0800, 0x800))
         );
+    }
+
+    /// Releases into a second page mirror into the first page; a word of
+    /// the first page with releases of its own gets them in its shadow,
+    /// until its memory changes.
+    #[test]
+    fn semaphore_regions_mirror_their_second_page() {
+        let mappings = GpuMappings::default();
+        mappings.map(0x2000_0000, 0x2000, 0x5000);
+        mappings.add_semaphore_region(0x2000_0000);
+        assert_eq!(mappings.semaphore_mirror(0x2000_1010), Some(0x2000_0010));
+        assert_eq!(mappings.semaphore_mirror(0x2000_0010), None);
+        assert_eq!(mappings.semaphore_mirror(0x2000_2010), None);
+        assert!(!mappings.diverts(0x2000_0010));
+        mappings.note_release(0x2000_0000);
+        mappings.note_release(0x2000_1004);
+        assert!(mappings.diverts(0x2000_0000));
+        assert!(!mappings.diverts(0x2000_0004));
+        mappings.set_shadow(0x2000_0000, 3, 1);
+        assert_eq!(mappings.acquire_value(0x2000_0000, 1), 3);
+        assert_eq!(mappings.acquire_value(0x2000_0010, 1), 1);
+        // A new value in the memory ends the shadow.
+        assert_eq!(mappings.acquire_value(0x2000_0000, 2), 2);
+        assert_eq!(mappings.acquire_value(0x2000_0000, 1), 1);
+        // So does a release.
+        mappings.set_shadow(0x2000_0000, 3, 1);
+        mappings.note_release(0x2000_0000);
+        assert_eq!(mappings.acquire_value(0x2000_0000, 1), 1);
     }
 
     #[test]

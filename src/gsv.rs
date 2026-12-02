@@ -935,6 +935,10 @@ impl Service for SyncptSession {
     const TIPC: bool = true;
 }
 
+/// The size of the GPU accessible memory that holds the semaphores of a
+/// queue: two pages (Lichii nx2_gsv.h, SubRegisterMemory).
+const SEMAPHORE_REGION_SIZE: u64 = 0x2000;
+
 /// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
 /// have no public documentation; Lichii describes them (nx2_gsv.h,
 /// INx2GpuSession).
@@ -1134,7 +1138,9 @@ impl GpuSession {
     /// the memory, and maps the memory at the GPU addresses equal to its
     /// own, as Lichii does (nvdrv/devices/nx2_stub_device.h,
     /// Nx2GpuMemoryRegistry::Register). It rejects a last address before
-    /// the first.
+    /// the first. Memory of two pages becomes a semaphore region of the
+    /// GPU (gpu_vm.rs, SemaphoreRegions), as in Lichii (nx2_gsv.h,
+    /// SubRegisterMemory), with a second warning.
     fn create_gpu_accessible_memory(
         &mut self,
         context: &mut dyn Context,
@@ -1162,6 +1168,15 @@ impl GpuSession {
         state.memory.insert(handle, (first, size));
         self.mappings.map(first, size, first);
         drop(state);
+        if size == SEMAPHORE_REGION_SIZE {
+            self.mappings.add_semaphore_region(first);
+            context.warn(format!(
+                "GpuSession 101 gave memory of two pages at {first:#x}: the GPU mirrors its \
+                 releases into the second page to the first page, as Lichii does \
+                 (video_core/nx2.h, Nx2SemaphoreMirror); the console does it in a way that has \
+                 no public documentation"
+            ));
+        }
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
     }
 
@@ -2154,6 +2169,30 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 101 with the first address 0x2000 and the last 0x1000"
         );
+    }
+
+    /// GPU accessible memory of two pages becomes a semaphore region, with
+    /// a second warning; other sizes do not.
+    #[test]
+    fn two_pages_of_gpu_accessible_memory_hold_semaphores() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create(0x2000_0000, 0x2000_1fff)).unwrap();
+        assert_eq!(context.warnings.len(), 2);
+        assert_eq!(
+            gpu.mappings.semaphore_mirror(0x2000_1008),
+            Some(0x2000_0008)
+        );
+        Session::invoke(&mut gpu, &mut context, &create(0x3000_0000, 0x3000_2fff)).unwrap();
+        assert_eq!(context.warnings.len(), 3);
+        assert_eq!(gpu.mappings.semaphore_mirror(0x3000_1008), None);
     }
 
     /// A map job keeps the mapping and completes at once.

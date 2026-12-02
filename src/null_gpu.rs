@@ -311,10 +311,22 @@ impl Channel {
         let payload = self.host_value(SEMAPHORE_C);
         match operation & 0x1f {
             2 if operation >> 24 & 1 == 1 => {
-                write_gpu(mappings, memory, address, &payload.to_le_bytes())
+                release(mappings, memory, address, &payload.to_le_bytes())?;
+                // The mirror of the semaphore regions, as Lichii mirrors
+                // these releases (gpu_vm.rs, SemaphoreRegions; Lichii
+                // video_core/engines/puller.cpp).
+                if let Some(mirror) = mappings.semaphore_mirror(address) {
+                    if mappings.diverts(mirror) {
+                        let then = read_u32(mappings, memory, mirror)?;
+                        mappings.set_shadow(mirror, payload, then);
+                    } else {
+                        write_gpu(mappings, memory, mirror, &payload.to_le_bytes())?;
+                    }
+                }
+                Ok(())
             }
             1 | 4 | 8 => {
-                let value = read_u32(mappings, memory, address)?;
+                let value = read_semaphore(mappings, memory, address)?;
                 let holds = match operation & 0x1f {
                     1 => value == payload,
                     4 => value >= payload,
@@ -352,7 +364,7 @@ impl Channel {
         let size = if wide { 8 } else { 4 };
         match execute & 7 {
             1 if execute >> 25 & 1 == 0 => {
-                write_gpu(mappings, memory, address, &payload.to_le_bytes()[..size])
+                release(mappings, memory, address, &payload.to_le_bytes()[..size])
             }
             operation @ (0 | 2 | 3 | 4 | 5) => {
                 let mut bytes = [0; 8];
@@ -399,10 +411,10 @@ impl Channel {
         let class = self.classes[subchannel];
         match operation & 3 {
             0 if one_word && !reduction => {
-                write_gpu(mappings, memory, address, &payload.to_le_bytes())
+                release(mappings, memory, address, &payload.to_le_bytes())
             }
             1 if class == AMPERE_B => {
-                let value = read_u32(mappings, memory, address)?;
+                let value = read_semaphore(mappings, memory, address)?;
                 let holds = if operation >> 16 & 1 == 1 {
                     value >= payload
                 } else {
@@ -447,8 +459,8 @@ impl Channel {
         let payload = u64::from(self.engine_value(subchannel, REPORT_PAYLOAD_LOWER))
             | u64::from(self.engine_value(subchannel, REPORT_PAYLOAD_UPPER)) << 32;
         match (execute & 3, structure, reduction, wide) {
-            (0, 1, 0, 0) => write_gpu(mappings, memory, address, &payload.to_le_bytes()[..4]),
-            (0, 2, 0, 1) => write_gpu(mappings, memory, address, &payload.to_le_bytes()),
+            (0, 1, 0, 0) => release(mappings, memory, address, &payload.to_le_bytes()[..4]),
+            (0, 2, 0, 1) => release(mappings, memory, address, &payload.to_le_bytes()),
             _ => Err(Error::Unsupported(format!(
                 "GPU REPORT_SEMAPHORE_EXECUTE {execute:#x} of class {class:#x} at \
                  {address:#x}: only releases of one word, or two words of a 64-bit payload, \
@@ -476,7 +488,7 @@ impl Channel {
             | u64::from(self.engine_value(subchannel, I2M_SEMAPHORE_B));
         let payload = self.engine_value(subchannel, I2M_SEMAPHORE_C);
         if launch >> 12 & 1 == 1 && launch >> 1 & 1 == 0 {
-            write_gpu(mappings, memory, address, &payload.to_le_bytes())
+            release(mappings, memory, address, &payload.to_le_bytes())
         } else {
             Err(Error::Unsupported(format!(
                 "GPU inline-to-memory LAUNCH_DMA {launch:#x} at {address:#x}: only semaphores \
@@ -506,7 +518,7 @@ impl Channel {
         match launch >> 3 & 3 {
             0 => Ok(()),
             1 if launch >> 19 & 1 == 0 => {
-                write_gpu(mappings, memory, address, &payload.to_le_bytes()[..size])
+                release(mappings, memory, address, &payload.to_le_bytes()[..size])
             }
             semaphore => Err(Error::Unsupported(format!(
                 "GPU LAUNCH_DMA {launch:#x} with the semaphore type {semaphore} at \
@@ -552,6 +564,30 @@ fn read_u32(
     let mut bytes = [0; 4];
     read_gpu_into(mappings, memory, address, &mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
+}
+
+/// The u32 of a semaphore at the GPU address `address`, as an acquire
+/// reads it (gpu_vm.rs, SemaphoreRegions).
+fn read_semaphore(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+) -> Result<u32, Error> {
+    let value = read_u32(mappings, memory, address)?;
+    Ok(mappings.acquire_value(address, value))
+}
+
+/// A release of `bytes` at the GPU address `address`, which it notes for
+/// the semaphore regions, as Lichii notes the word at the address
+/// (video_core/nx2.h, NoteDirectRelease).
+fn release(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    mappings.note_release(address);
+    write_gpu(mappings, memory, address, bytes)
 }
 
 /// `size` bytes at the GPU address `address`.
@@ -681,6 +717,50 @@ mod tests {
             .run(&entry, &mappings, &mut memory)
             .unwrap();
         assert_eq!(u32_at(&memory, 0x1000), 3);
+    }
+
+    /// A release into the second page of a semaphore region also writes the
+    /// first page; into a word of the first page that has releases of its
+    /// own, it goes to the shadow that acquires read.
+    #[test]
+    fn a_host_semaphore_mirrors_into_a_semaphore_region() {
+        // The region: two more pages at GPU 0x1_0000_2000, guest 0x2000.
+        let release = |offset: u32, payload: u32| {
+            [
+                header(1, 6, SEMAPHORE_A, 4),
+                1,
+                0x2000 + offset,
+                payload,
+                0x0110_0002,
+            ]
+        };
+        let mut words = Vec::new();
+        words.extend(release(0x1010, 3));
+        words.extend(release(0x0000, 5));
+        words.extend(release(0x1000, 4));
+        // ACQUIRE 4 at the direct word, which holds 5: only the shadow
+        // holds 4.
+        words.extend([header(1, 6, SEMAPHORE_A, 4), 1, 0x2000, 4, 0x0000_0001]);
+        let run = |region: bool, words: &[u32]| {
+            let (mappings, mut memory, entry) = setup(words);
+            mappings.map(0x1_0000_2000, 0x2000, 0x2000);
+            memory.0.resize(0x4000, 0);
+            if region {
+                mappings.add_semaphore_region(0x1_0000_2000);
+            }
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .unwrap();
+            memory
+        };
+        let memory = run(true, &words);
+        assert_eq!(u32_at(&memory, 0x3010), 3);
+        assert_eq!(u32_at(&memory, 0x2010), 3);
+        assert_eq!(u32_at(&memory, 0x3000), 4);
+        assert_eq!(u32_at(&memory, 0x2000), 5);
+        // Without the region, nothing mirrors.
+        let memory = run(false, &words[..5]);
+        assert_eq!(u32_at(&memory, 0x2010), 0);
     }
 
     #[test]
