@@ -90,6 +90,14 @@ impl HandleTable {
         }
     }
 
+    /// The event of `handle`, if `handle` names a writable event.
+    pub fn writable_event(&self, handle: u32) -> Option<EventId> {
+        match self.objects.get(&handle) {
+            Some(&Object::WritableEvent(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The address and the size of the transfer memory of `handle`, if
     /// `handle` names transfer memory.
     pub fn transfer_memory(&self, handle: u32) -> Option<(u64, u64)> {
@@ -159,6 +167,8 @@ mod tests {
         assert_eq!(table.transfer_memory(memory), Some((0x1000, 0x2000)));
         assert_eq!(table.transfer_memory(readable), None);
         assert_eq!(table.readable_event(writable), None);
+        assert_eq!(table.writable_event(writable), Some(EventId(3)));
+        assert_eq!(table.writable_event(readable), None);
         assert_eq!(table.readable_event(readable), Some(EventId(3)));
     }
 

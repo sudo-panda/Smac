@@ -403,7 +403,8 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// "smac:t says <u32>" to the debug output, and command 6 (Warn) writes
 /// the warning "smac:t warns <u32>". Command 7 (WriteTransferMemory) takes
 /// a u32 and a copy handle to transfer memory, and writes the u32 at the
-/// start of the memory. It has no other command.
+/// start of the memory. Command 8 (WritableEvent) gives a copy handle to the
+/// writable side of the event of the session. It has no other command.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
@@ -422,6 +423,14 @@ impl AddOne {
         let event = self.event_of(context);
         Ok(Reply {
             copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    fn writable_event(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let event = self.event_of(context);
+        Ok(Reply {
+            copy_handles: vec![context.writable_event_handle(event)?],
             ..Reply::default()
         })
     }
@@ -517,6 +526,11 @@ impl Service for AddOne {
             id: 7,
             name: "WriteTransferMemory",
             handler: AddOne::write_transfer_memory,
+        },
+        Command {
+            id: 8,
+            name: "WritableEvent",
+            handler: AddOne::writable_event,
         },
     ];
 }
