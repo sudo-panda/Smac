@@ -83,6 +83,16 @@ const REPORT_SEMAPHORE_EXECUTE: u32 = 0x168 / 4;
 /// The inline-to-memory LAUNCH_DMA and SET_I2M_SEMAPHORE_A to _C of
 /// AMPERE_B and AMPERE_COMPUTE_B, in words.
 const I2M_LAUNCH_DMA: u32 = 0x1b0 / 4;
+/// The inline-to-memory transfer methods of AMPERE_B and AMPERE_COMPUTE_B
+/// (clc797.h and clc7c0.h): LINE_LENGTH_IN (bytes), LINE_COUNT,
+/// OFFSET_OUT_UPPER (16:0), OFFSET_OUT, PITCH_OUT and LOAD_INLINE_DATA, in
+/// words.
+const I2M_LINE_LENGTH_IN: u32 = 0x180 / 4;
+const I2M_LINE_COUNT: u32 = 0x184 / 4;
+const I2M_OFFSET_OUT_UPPER: u32 = 0x188 / 4;
+const I2M_OFFSET_OUT: u32 = 0x18c / 4;
+const I2M_PITCH_OUT: u32 = 0x190 / 4;
+const I2M_LOAD_INLINE_DATA: u32 = 0x1b4 / 4;
 const I2M_SEMAPHORE_A: u32 = 0x1dc / 4;
 const I2M_SEMAPHORE_B: u32 = 0x1e0 / 4;
 const I2M_SEMAPHORE_C: u32 = 0x1e4 / 4;
@@ -274,6 +284,30 @@ pub struct Channel {
     waits_since: Option<(Instant, bool)>,
     /// The QMDs, which the channels of a GPU share.
     qmds: Qmds,
+    /// The inline-to-memory transfer that waits for its data, if one does.
+    i2m: Option<I2m>,
+}
+
+/// An inline-to-memory transfer: LAUNCH_DMA starts it, LOAD_INLINE_DATA
+/// gives its bytes, and when all have come the engine writes them, line by
+/// line, then releases the semaphore of the launch (clc7c0.h, LAUNCH_DMA
+/// and LOAD_INLINE_DATA).
+#[derive(Clone, Debug)]
+struct I2m {
+    subchannel: usize,
+    launch: u32,
+    address: u64,
+    line_length: u32,
+    line_count: u32,
+    pitch: u32,
+    data: Vec<u8>,
+}
+
+impl I2m {
+    /// The bytes of the transfer.
+    fn size(&self) -> usize {
+        self.line_length as usize * self.line_count as usize
+    }
 }
 
 /// The channels of the null GPU, by the sync point of each channel, which
@@ -599,7 +633,10 @@ impl Channel {
                 self.report_semaphore_execute(subchannel, value, mappings, memory)
             }
             (AMPERE_B | AMPERE_COMPUTE_B, I2M_LAUNCH_DMA) => {
-                self.i2m_semaphore(subchannel, value, mappings, memory)
+                self.i2m_launch(subchannel, value, mappings, memory)
+            }
+            (AMPERE_B | AMPERE_COMPUTE_B, I2M_LOAD_INLINE_DATA) => {
+                self.i2m_data(subchannel, value, mappings, memory)
             }
             (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
                 self.dma_semaphore(subchannel, value, mappings, memory)
@@ -919,11 +956,80 @@ impl Channel {
         }
     }
 
+    /// LAUNCH_DMA of the inline-to-memory engine: starts a transfer of
+    /// LINE_LENGTH_IN bytes times LINE_COUNT lines to OFFSET_OUT_UPPER and
+    /// OFFSET_OUT, PITCH_OUT bytes apart, with DST_MEMORY_LAYOUT 0:0 (0 block
+    /// linear, 1 pitch). A transfer of no bytes releases its semaphore at
+    /// once.
+    fn i2m_launch(
+        &mut self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let value = |method| self.engine_value(subchannel, method);
+        let transfer = I2m {
+            subchannel,
+            launch,
+            address: u64::from(value(I2M_OFFSET_OUT_UPPER) & 0x1_ffff) << 32
+                | u64::from(value(I2M_OFFSET_OUT)),
+            line_length: value(I2M_LINE_LENGTH_IN),
+            line_count: value(I2M_LINE_COUNT),
+            pitch: value(I2M_PITCH_OUT),
+            data: Vec::new(),
+        };
+        if transfer.size() == 0 {
+            return self.i2m_semaphore(subchannel, launch, mappings, memory);
+        }
+        if launch & 1 == 0 {
+            return Err(Error::Unsupported(format!(
+                "GPU inline-to-memory LAUNCH_DMA {launch:#x} at {:#x}: block linear output",
+                transfer.address
+            )));
+        }
+        self.i2m = Some(transfer);
+        Ok(())
+    }
+
+    /// LOAD_INLINE_DATA: a word of the transfer. When all its bytes came,
+    /// the engine writes them and releases the semaphore of the launch.
+    fn i2m_data(
+        &mut self,
+        subchannel: usize,
+        word: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let Some(transfer) = self
+            .i2m
+            .as_mut()
+            .filter(|transfer| transfer.subchannel == subchannel)
+        else {
+            return Err(Error::Unsupported(format!(
+                "GPU LOAD_INLINE_DATA {word:#x} on subchannel {subchannel} with no transfer"
+            )));
+        };
+        transfer.data.extend(word.to_le_bytes());
+        if transfer.data.len() < transfer.size() {
+            return Ok(());
+        }
+        let transfer = self.i2m.take().unwrap();
+        let length = transfer.line_length as usize;
+        for (line, bytes) in transfer.data[..transfer.size()].chunks(length).enumerate() {
+            let address = transfer
+                .address
+                .wrapping_add(line as u64 * u64::from(transfer.pitch));
+            write_gpu(mappings, memory, address, bytes)?;
+        }
+        self.i2m_semaphore(subchannel, transfer.launch, mappings, memory)
+    }
+
     /// The inline-to-memory LAUNCH_DMA of AMPERE_B and AMPERE_COMPUTE_B:
     /// COMPLETION_TYPE 5:4 (2 RELEASE_SEMAPHORE), REDUCTION_ENABLE 1:1 and
     /// SEMAPHORE_STRUCT_SIZE 12:12 (0 four words, 1 one word), with the
     /// address from SET_I2M_SEMAPHORE_A (OFFSET_UPPER 7:0) and _B, and the
-    /// payload of _C. The null GPU does not write the data.
+    /// payload of _C, after the data of the transfer.
     fn i2m_semaphore(
         &self,
         subchannel: usize,
@@ -1961,6 +2067,54 @@ mod tests {
                 .run(&entry, &mappings, &mut memory)
                 .is_err()
         );
+    }
+
+    /// An inline-to-memory transfer writes its lines at their pitch, and
+    /// releases its semaphore after the last word of data.
+    #[test]
+    fn an_inline_to_memory_transfer_writes_its_data() {
+        let words = [
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, I2M_SEMAPHORE_A, 3),
+            1,
+            0x1008,
+            6,
+            // Two lines of 6 bytes, 0x20 bytes apart, at GPU 0x1_0000_1100.
+            header(1, 2, I2M_LINE_LENGTH_IN, 5),
+            6,
+            2,
+            1,
+            0x1100,
+            0x20,
+            // PITCH layout, RELEASE_SEMAPHORE of one word.
+            header(1, 2, I2M_LAUNCH_DMA, 1),
+            1 | 2 << 4 | 1 << 12,
+            header(3, 2, I2M_LOAD_INLINE_DATA, 3),
+            0x4433_2211,
+            0x2211_6655,
+            0x6655_4433,
+        ];
+        let (mappings, mut memory, entry) = setup(&words[..words.len() - 1]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        // The last word has not come: no data and no release yet.
+        assert_eq!(u32_at(&memory, 0x1008), 0);
+        assert_eq!(u32_at(&memory, 0x1100), 0);
+        let (mappings, mut memory, entry) = setup(&words);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(
+            memory.0[0x1100..0x1106],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+        assert_eq!(memory.0[0x1106..0x1108], [0, 0]);
+        assert_eq!(
+            memory.0[0x1120..0x1126],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+        assert_eq!(u32_at(&memory, 0x1008), 6);
     }
 
     /// The GPU address of guest 0 in `setup`.
