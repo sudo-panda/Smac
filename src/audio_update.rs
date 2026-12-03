@@ -1896,7 +1896,7 @@ fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const REVISION_16: u32 = u32::from_le_bytes(*b"REv@");
@@ -1918,6 +1918,12 @@ mod tests {
             splitter_destination_count: 0,
             revision,
         }
+    }
+
+    /// The bytes of an update that changes nothing, for a renderer of
+    /// `config`.
+    pub(crate) fn empty_update(config: RendererConfig) -> Vec<u8> {
+        UpdateInput::new(&RendererState::new(config).unwrap()).bytes()
     }
 
     /// The sections of an update input, which tests change in place.

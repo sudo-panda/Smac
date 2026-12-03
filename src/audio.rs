@@ -8,10 +8,10 @@
 //! gives (IAudioRendererManager, the interface of audren:u), and its audio
 //! renderers. The renderers play no sound.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::audio_update::{RendererConfig, RendererError, RendererState};
 use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Buffer, Reply, Request, auto_select};
@@ -23,12 +23,8 @@ use crate::service::{Command, Context, Registry, Service};
 /// TargetSampleRate), and signal their system events after each one.
 pub const AUDIO_FRAME_PERIOD: Duration = Duration::from_millis(5);
 
-/// The size of AudioRendererParameterInternal (Eden
-/// audio_renderer_parameter.h).
-const PARAMETER_SIZE: usize = 0x34;
-
-/// Registers aud:u, and gives the task that signals the system events of
-/// the started renderers in each audio frame.
+/// Registers aud:u, and gives the task that renders an audio frame of each
+/// started renderer and signals its system event.
 pub fn register(registry: &mut Registry) -> Task {
     let renderers = Renderers::default();
     let service = renderers.clone();
@@ -36,40 +32,49 @@ pub fn register(registry: &mut Registry) -> Task {
         renderers: service.clone(),
     });
     Box::new(move |context: &mut TaskContext<'_>| {
-        for event in renderers.started() {
+        for event in renderers.render_frame() {
             context.signal_event(event);
         }
         Ok(())
     })
 }
 
-/// The system event and the started flag of each audio renderer.
-type RendererList = Vec<(EventId, Arc<AtomicBool>)>;
+/// The system event and the state of each audio renderer.
+type RendererList = Vec<(EventId, Arc<Mutex<RendererState>>)>;
 
 /// The audio renderers of the process.
 #[derive(Clone, Default)]
 struct Renderers(Arc<Mutex<RendererList>>);
 
 impl Renderers {
-    fn add(&self, event: EventId, started: Arc<AtomicBool>) {
-        self.lock().push((event, started));
+    fn add(&self, event: EventId, state: Arc<Mutex<RendererState>>) {
+        self.lock().push((event, state));
     }
 
-    /// The events of the started renderers. A renderer that closed holds
-    /// its flag no more, and leaves the list.
-    fn started(&self) -> Vec<EventId> {
+    /// Renders an audio frame of each started renderer, and gives their
+    /// events. A renderer that closed holds its state no more, and leaves
+    /// the list.
+    fn render_frame(&self) -> Vec<EventId> {
         let mut renderers = self.lock();
-        renderers.retain(|(_, started)| Arc::strong_count(started) > 1);
-        renderers
-            .iter()
-            .filter(|(_, started)| started.load(Ordering::Relaxed))
-            .map(|&(event, _)| event)
-            .collect()
+        renderers.retain(|(_, state)| Arc::strong_count(state) > 1);
+        let mut events = Vec::new();
+        for (event, state) in renderers.iter() {
+            let mut state = lock(state);
+            if state.is_active() {
+                state.render_frame();
+                events.push(*event);
+            }
+        }
+        events
     }
 
     fn lock(&self) -> MutexGuard<'_, RendererList> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        lock(&self.0)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// aud:u (nn::audio::IUserClientSession).
@@ -102,49 +107,22 @@ impl Service for UserClientSession {
     }];
 }
 
-/// The AudioRendererParameterInternal of a renderer (Eden
-/// audio_renderer_parameter.h): the fields that Smac uses.
-#[derive(Clone, Copy, Debug)]
-struct Parameter {
-    sample_rate: u32,
-    sample_count: u32,
-    mix_buffer_count: u32,
-    revision: u32,
-}
-
-impl Parameter {
-    fn parse(command: &str, request: &Request) -> Result<Parameter, Error> {
-        let bytes = request.data.get(..PARAMETER_SIZE).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "IAudioRendererManager {command} with {} bytes of input",
-                request.data.len()
-            ))
-        })?;
-        let u32_at =
-            |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        let parameter = Parameter {
-            sample_rate: u32_at(0),
-            sample_count: u32_at(4),
-            mix_buffer_count: u32_at(8),
-            revision: u32_at(0x30),
-        };
-        if revision_number(parameter.revision).is_none() {
-            return Err(Error::Unsupported(format!(
-                "IAudioRendererManager {command} with the revision {:#x}",
-                parameter.revision
-            )));
-        }
-        Ok(parameter)
+/// The AudioRendererParameterInternal of `command`, with a revision that
+/// the renderer knows (audio_update.rs, revision_number).
+fn parameter(command: &str, request: &Request) -> Result<RendererConfig, Error> {
+    let config = RendererConfig::parse(&request.data).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "IAudioRendererManager {command} with {} bytes of input",
+            request.data.len()
+        ))
+    })?;
+    if crate::audio_update::revision_number(config.revision).is_none() {
+        return Err(Error::Unsupported(format!(
+            "IAudioRendererManager {command} with the revision {:#x}",
+            config.revision
+        )));
     }
-}
-
-/// The number of a revision: the bytes "RE", 'V' (or 'v' for Switch 2
-/// programs, as Lichii reads it: feature_support.h, IsNativeRevision), and
-/// '0' plus the number (Eden feature_support.h, GetRevisionNum).
-fn revision_number(revision: u32) -> Option<u32> {
-    let [r, e, v, number] = revision.to_le_bytes();
-    (r == b'R' && e == b'E' && (v == b'V' || v == b'v') && number >= b'0')
-        .then(|| u32::from(number - b'0'))
+    Ok(config)
 }
 
 /// IAudioRendererManager (nn::audio::detail::IAudioRendererManager,
@@ -165,15 +143,15 @@ impl AudioRendererManager {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        let parameter = Parameter::parse("OpenAudioRenderer", request)?;
+        let config = parameter("OpenAudioRenderer", request)?;
+        let state = match RendererState::new(config) {
+            Ok(state) => Arc::new(Mutex::new(state)),
+            Err(RendererError::Result(result)) => return Ok(Reply::with_result(result)),
+            Err(RendererError::Unsupported(what)) => return Err(Error::Unsupported(what)),
+        };
         let event = context.create_event();
-        let started = Arc::new(AtomicBool::new(false));
-        self.renderers.add(event, started.clone());
-        context.output_object(Box::new(AudioRenderer {
-            parameter,
-            event,
-            started,
-        }));
+        self.renderers.add(event, state.clone());
+        context.output_object(Box::new(AudioRenderer { state, event }));
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
@@ -187,9 +165,9 @@ impl AudioRendererManager {
         _: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        Parameter::parse("GetWorkBufferSize", request)?;
+        parameter("GetWorkBufferSize", request)?;
         let parameter = crate::audio_work_buffer::AudioRendererParameter::parse(&request.data)
-            .expect("Parameter::parse checked the size");
+            .expect("parameter checked the size");
         let size = crate::audio_work_buffer::work_buffer_size(&parameter);
         Ok(Reply {
             data: size.to_le_bytes().to_vec(),
@@ -449,11 +427,10 @@ impl Service for AudioDevice {
 }
 
 /// IAudioRenderer (nn::audio::detail::IAudioRenderer, Switchbrew
-/// Audio_services).
+/// Audio_services): a renderer of audio_update.rs, which plays no sound.
 pub struct AudioRenderer {
-    parameter: Parameter,
+    state: Arc<Mutex<RendererState>>,
     event: EventId,
-    started: Arc<AtomicBool>,
 }
 
 impl AudioRenderer {
@@ -464,36 +441,79 @@ impl AudioRenderer {
         })
     }
 
+    fn config(&self) -> RendererConfig {
+        *lock(&self.state).config()
+    }
+
     /// GetSampleRate (0): the u32 sample rate of the parameter.
     fn get_sample_rate(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        AudioRenderer::reply_u32(self.parameter.sample_rate)
+        AudioRenderer::reply_u32(self.config().sample_rate)
     }
 
     /// GetSampleCount (1): the u32 sample count of the parameter.
     fn get_sample_count(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        AudioRenderer::reply_u32(self.parameter.sample_count)
+        AudioRenderer::reply_u32(self.config().sample_count)
     }
 
     /// GetMixBufferCount (2): the u32 mix buffer count of the parameter.
     fn get_mix_buffer_count(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        AudioRenderer::reply_u32(self.parameter.mix_buffer_count)
+        AudioRenderer::reply_u32(self.config().mix_buffer_count)
     }
 
     /// GetState (3): a u32, 0 for a started renderer and 1 for a stopped
     /// one (Eden audio_renderer.cpp, GetState).
     fn get_state(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        AudioRenderer::reply_u32(u32::from(!self.started.load(Ordering::Relaxed)))
+        AudioRenderer::reply_u32(u32::from(!lock(&self.state).is_active()))
     }
 
-    /// Start (5): the system event comes in each audio frame.
+    /// RequestUpdate (4) and RequestUpdateAuto (10, [3.0.0+]): the input in
+    /// the first send buffer, and the output and the performance data in
+    /// the first and the second receive buffers (map alias buffers for 4,
+    /// auto-select buffers for 10; Eden audio_renderer.cpp). After a
+    /// successful update the system event is clear, as Ryujinx clears it
+    /// (AudioRenderSystem.cs, Update).
+    fn request_update(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let input_buffer = auto_select(&request.sends, &request.pointers, 0);
+        let output_buffer = auto_select(&request.receives, &request.receive_list, 0);
+        let performance_buffer = auto_select(&request.receives, &request.receive_list, 1);
+        let size = |buffer: Option<Buffer>| buffer.map_or(0, |buffer| buffer.size as usize);
+        let mut input = vec![0; size(input_buffer)];
+        if let Some(buffer) = input_buffer {
+            context.read(buffer.address, &mut input)?;
+        }
+        let mut output = vec![0; size(output_buffer)];
+        let mut performance = vec![0; size(performance_buffer)];
+        let result = lock(&self.state).update(&input, &mut output, &mut performance);
+        if let Some(buffer) = output_buffer {
+            context.write(buffer.address, &output)?;
+        }
+        if let Some(buffer) = performance_buffer {
+            context.write(buffer.address, &performance)?;
+        }
+        match result {
+            Ok(()) => {
+                context.clear_event(self.event);
+                Ok(Reply::with_result(RESULT_SUCCESS))
+            }
+            Err(RendererError::Result(result)) => Ok(Reply::with_result(result)),
+            Err(RendererError::Unsupported(what)) => Err(Error::Unsupported(what)),
+        }
+    }
+
+    /// Start (5): the renderer renders an audio frame in each period, and
+    /// its system event comes after each one.
     fn start(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        self.started.store(true, Ordering::Relaxed);
+        lock(&self.state).start();
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
     /// Stop (6).
     fn stop(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        self.started.store(false, Ordering::Relaxed);
+        lock(&self.state).stop();
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
@@ -535,6 +555,11 @@ impl Service for AudioRenderer {
             handler: AudioRenderer::get_state,
         },
         Command {
+            id: 4,
+            name: "RequestUpdate",
+            handler: AudioRenderer::request_update,
+        },
+        Command {
             id: 5,
             name: "Start",
             handler: AudioRenderer::start,
@@ -548,6 +573,11 @@ impl Service for AudioRenderer {
             id: 7,
             name: "QuerySystemEvent",
             handler: AudioRenderer::query_system_event,
+        },
+        Command {
+            id: 10,
+            name: "RequestUpdateAuto",
+            handler: AudioRenderer::request_update,
         },
     ];
 }
@@ -591,11 +621,42 @@ mod tests {
         assert_eq!(context.objects[0].service_name(), "IAudioRendererManager");
     }
 
+    /// RequestUpdate (4) runs an update of the renderer state: an update
+    /// that changes nothing gives the header with the revision.
     #[test]
-    fn revisions_have_numbers() {
-        assert_eq!(revision_number(u32::from_le_bytes(*b"REV9")), Some(9));
-        assert_eq!(revision_number(u32::from_le_bytes(*b"REv@")), Some(16));
-        assert_eq!(revision_number(u32::from_le_bytes(*b"XEV1")), None);
+    fn a_renderer_updates() {
+        let mut context = TestContext::default();
+        let mut manager = AudioRendererManager {
+            renderers: Renderers::default(),
+        };
+        Session::invoke(&mut manager, &mut context, &request(0, parameter(b"REv@"))).unwrap();
+        let mut renderer = context.objects.remove(0);
+        let config = RendererConfig::parse(&parameter(b"REv@")).unwrap();
+        let input = crate::audio_update::tests::empty_update(config);
+        let input_size = input.len() as u64;
+        context.regions = vec![(0x1000, input), (0x8000, vec![0xaa; 0x400])];
+        let reply = renderer
+            .invoke(
+                &mut context,
+                &Request {
+                    message_type: 4,
+                    command: 4,
+                    sends: vec![Buffer {
+                        address: 0x1000,
+                        size: input_size,
+                    }],
+                    receives: vec![Buffer {
+                        address: 0x8000,
+                        size: 0x400,
+                    }],
+                    ..Request::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let mut revision = [0; 4];
+        context.read(0x8000, &mut revision).unwrap();
+        assert_eq!(&revision, b"REv@");
     }
 
     /// A renderer gives its parameter and state, and the task signals its
@@ -628,16 +689,16 @@ mod tests {
         assert_eq!(call(&mut context, 1), Some(240));
         assert_eq!(call(&mut context, 2), Some(4));
         assert_eq!(call(&mut context, 3), Some(1));
-        assert!(renderers.started().is_empty());
+        assert!(renderers.render_frame().is_empty());
         call(&mut context, 5);
         assert_eq!(call(&mut context, 3), Some(0));
-        assert_eq!(renderers.started().len(), 1);
+        assert_eq!(renderers.render_frame().len(), 1);
         call(&mut context, 6);
-        assert!(renderers.started().is_empty());
+        assert!(renderers.render_frame().is_empty());
         // A closed renderer leaves the list.
         drop(call);
         drop(renderer);
-        renderers.started();
+        renderers.render_frame();
         assert!(renderers.lock().is_empty());
     }
 }
