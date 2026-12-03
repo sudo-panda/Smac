@@ -1817,6 +1817,39 @@ guest_program!(
     "    svc  #0x0a",
 );
 
+// The main thread (core 0) disables its preemption (TLS + 0x100), and
+// starts a thread H of a higher priority on core 0. Then it sets a marker
+// at heap + 8, reads its interrupt flag (TLS + 0x102), enables its
+// preemption and calls svcSynchronizePreemptionState (0x36). H keeps the
+// marker that it sees at heap.
+guest_program!(
+    pinned_thread,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x19]",
+    "    mrs  x20, tpidrro_el0",
+    "    mov  w9, #1",
+    "    strh w9, [x20, #0x100]   // preemption disabled",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    mov  x9, #1",
+    "    str  x9, [x19, #8]       // the marker",
+    "    ldrh w21, [x20, #0x102]  // the interrupt flag",
+    "    strh wzr, [x20, #0x100]  // preemption enabled",
+    "    svc  #0x36",
+    "    ldrh w23, [x20, #0x102]  // the flag after the SVC",
+    "    ldr  x22, [x19]          // the marker that H saw",
+    "    svc  #0x07",
+    "2:  ldr  x9, [x0, #8]",
+    "    str  x9, [x0]",
+    "    svc  #0x0a",
+);
+
 // The checks of svcArbitrateLock (0x1a), svcArbitrateUnlock (0x1b),
 // svcWaitProcessWideKeyAtomic (0x1c) and svcSignalProcessWideKey (0x1d),
 // with the lock at the heap and the key 8 bytes after it.
@@ -3428,6 +3461,19 @@ mod needs_vm {
         let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
         let registers = run.result.unwrap();
         assert_eq!(registers.x[20..24], [0, 0, 0xffff_ffff, 0b110]);
+    }
+
+    /// A thread that disabled its preemption keeps its core when a thread of
+    /// a higher priority becomes runnable: the kernel sets its interrupt
+    /// flag instead, and svcSynchronizePreemptionState clears the flag and
+    /// lets the other thread run (Eden KInterruptManager::HandleInterrupt
+    /// and SynchronizePreemptionState).
+    #[test]
+    fn a_thread_that_disabled_its_preemption_keeps_its_core() {
+        let run = run_nro(&nro(super::pinned_thread())).unwrap();
+        let registers = run.result.unwrap();
+        // The flag was set, H saw the marker, and the SVC cleared the flag.
+        assert_eq!(registers.x[21..24], [1, 1, 0]);
     }
 
     /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,

@@ -267,6 +267,18 @@ pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
 /// svcGetThreadCoreMask (`svc 0xe` in libnx svc.s).
 pub const SVC_GET_THREAD_CORE_MASK: u16 = 0x0e;
 
+/// svcSynchronizePreemptionState (`svc 0x36` in libnx svc.s). No
+/// arguments, and no return.
+pub const SVC_SYNCHRONIZE_PREEMPTION_STATE: u16 = 0x36;
+
+/// The u16 count of the thread local region that is not 0 while the thread
+/// disables its preemption, and the u16 flag that the kernel sets when it
+/// pinned the thread instead of preempting it (Switchbrew Thread Local
+/// Region: DisableCounter at 0x100 and InterruptFlag at 0x102; Eden
+/// KThread::GetUserDisableCount and SetInterruptFlag).
+const TLS_DISABLE_COUNT: u64 = 0x100;
+const TLS_INTERRUPT_FLAG: u64 = 0x102;
+
 /// svcSetThreadPriority (`svc 0xd` in libnx svc.s). W0 is the thread
 /// handle and W1 the priority. W0 returns a Result code.
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
@@ -702,6 +714,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_GET_CURRENT_PROCESSOR_NUMBER => "GetCurrentProcessorNumber",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_GET_THREAD_CORE_MASK => "GetThreadCoreMask",
+        SVC_SYNCHRONIZE_PREEMPTION_STATE => "SynchronizePreemptionState",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_CANCEL_SYNCHRONIZATION => "CancelSynchronization",
@@ -813,6 +826,10 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
+    /// The thread that each core keeps although a thread of a higher
+    /// priority waits, because the thread disabled its preemption (Eden
+    /// KProcess::PinCurrentThread).
+    pinned: [Option<ThreadId>; CORE_COUNT],
     /// The settings of the process. The core of the main thread is also the
     /// core of processor ID -2 (`DEFAULT_PROCESSOR`).
     settings: ProcessSettings,
@@ -1009,6 +1026,7 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
+            pinned: [None; CORE_COUNT],
             settings,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
@@ -2455,6 +2473,9 @@ impl<M: UserMemory> Kernel<M> {
     ) -> Result<ThreadId, Error> {
         let context = ThreadContext::save(vcpu)?;
         let id = self.scheduler.stop_running(core, state);
+        if self.pinned[core] == Some(id) {
+            self.pinned[core] = None;
+        }
         self.threads.get_mut(&id).unwrap().context = Some(context);
         // A thread that moved while it ran, and yields, runs on its new
         // core.
@@ -2528,9 +2549,61 @@ impl<M: UserMemory> Kernel<M> {
     }
 
     /// True if the running thread of `core` must stop: a runnable thread of
-    /// a higher priority must preempt it, or it moved to another core.
-    pub fn should_preempt(&self, core: usize) -> bool {
-        self.scheduler.should_preempt(core)
+    /// a higher priority must preempt it, or it moved to another core. A
+    /// pinned thread keeps its core. A thread that disabled its preemption
+    /// becomes pinned instead, with its interrupt flag set, as Horizon pins
+    /// it on an interrupt (Eden KInterruptManager::HandleInterrupt); it
+    /// unpins itself with svcSynchronizePreemptionState.
+    pub fn should_preempt(&mut self, core: usize) -> bool {
+        if !self.scheduler.should_preempt(core) {
+            return false;
+        }
+        let Some(id) = self.scheduler.running(core) else {
+            return false;
+        };
+        if self.pinned[core] == Some(id) {
+            return false;
+        }
+        let tls = self.threads[&id].tls;
+        let mut count = [0; 2];
+        let disabled = self
+            .memory
+            .read(tls + TLS_DISABLE_COUNT, &mut count)
+            .is_ok()
+            && u16::from_le_bytes(count) != 0;
+        if disabled
+            && self
+                .memory
+                .write(tls + TLS_INTERRUPT_FLAG, &1u16.to_le_bytes())
+                .is_ok()
+        {
+            self.pinned[core] = Some(id);
+            return false;
+        }
+        true
+    }
+
+    /// svcSynchronizePreemptionState: if the thread that calls is pinned,
+    /// clears its interrupt flag and unpins it, and then a thread of a
+    /// higher priority can preempt it (Eden svc_synchronization.cpp).
+    fn synchronize_preemption_state(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        core: usize,
+    ) -> Result<Next, Error> {
+        if let Some(id) = self.scheduler.running(core)
+            && self.pinned[core] == Some(id)
+        {
+            let tls = self.threads[&id].tls;
+            self.memory
+                .write(tls + TLS_INTERRUPT_FLAG, &0u16.to_le_bytes())?;
+            self.pinned[core] = None;
+            if self.scheduler.should_preempt(core) {
+                self.switch_out(vcpu, core, State::Runnable)?;
+                return Ok(Next::Switch);
+            }
+        }
+        Ok(Next::Continue)
     }
 
     /// The cores that must stop their running thread, since the last call.
@@ -2659,6 +2732,9 @@ impl<M: UserMemory> Kernel<M> {
             SVC_GET_CURRENT_PROCESSOR_NUMBER => reply(vcpu, core as u32)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
             SVC_GET_THREAD_CORE_MASK => self.get_thread_core_mask(vcpu, core)?,
+            SVC_SYNCHRONIZE_PREEMPTION_STATE => {
+                return self.synchronize_preemption_state(vcpu, core);
+            }
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
