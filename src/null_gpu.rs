@@ -1158,32 +1158,44 @@ impl Channel {
     /// CLEAR_SURFACE with the Metal GPU (metal_gpu.rs): R, G, B and A
     /// ENABLE at 5:2 and MRT_SELECT at 9:6 (clc797.h). Depth and stencil
     /// clears, and clears of some of the channels, give an error.
-    fn metal_clear(&self, subchannel: usize, value: u32, color: [u32; 4]) -> Result<(), Error> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
-            // R_ENABLE 2:2 to A_ENABLE 5:5, and MRT_SELECT 9:6.
-            let channels = value >> 2 & 0xf;
-            let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
-            let failed = |error| Error::Unsupported(format!("GPU CLEAR_SURFACE: {error}"));
-            let desc = self.color_target(subchannel, value >> 6 & 0xf);
-            match channels {
-                0 => {}
-                0xf => gpu.clear(desc, color).map_err(failed)?,
-                _ => gpu.clear_masked(desc, color, channels).map_err(failed)?,
-            }
-            // Z_ENABLE 0:0 and STENCIL_ENABLE 1:1.
-            if value & 3 != 0
-                && let Some(desc) = self.depth_target(subchannel)
-            {
-                let depth = (value & 1 == 1)
-                    .then(|| f32::from_bits(self.engine_value(subchannel, Z_CLEAR_VALUE)));
-                let stencil = (value & 2 == 2)
-                    .then(|| self.engine_value(subchannel, STENCIL_CLEAR_VALUE) & 0xff);
-                gpu.clear_depth(desc, depth, stencil).map_err(failed)?;
+    /// CLEAR_SURFACE with the Metal GPU. A clear that the Metal GPU cannot
+    /// do is skipped with a warning for each reason once, as draws are
+    /// (`metal_draw`).
+    fn metal_clear(
+        &self,
+        subchannel: usize,
+        value: u32,
+        color: [u32; 4],
+        memory: &mut dyn GpuMemory,
+    ) {
+        let Some(gpu) = crate::metal_gpu::metal_gpu() else {
+            return;
+        };
+        // R_ENABLE 2:2 to A_ENABLE 5:5, and MRT_SELECT 9:6.
+        let channels = value >> 2 & 0xf;
+        let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
+        let desc = self.color_target(subchannel, value >> 6 & 0xf);
+        let mut result = match channels {
+            0 => Ok(()),
+            0xf => gpu.clear(desc, color),
+            _ => gpu.clear_masked(desc, color, channels),
+        };
+        // Z_ENABLE 0:0 and STENCIL_ENABLE 1:1.
+        if value & 3 != 0
+            && let Some(desc) = self.depth_target(subchannel)
+        {
+            let depth = (value & 1 == 1)
+                .then(|| f32::from_bits(self.engine_value(subchannel, Z_CLEAR_VALUE)));
+            let stencil =
+                (value & 2 == 2).then(|| self.engine_value(subchannel, STENCIL_CLEAR_VALUE) & 0xff);
+            result = result.and(gpu.clear_depth(desc, depth, stencil));
+        }
+        if let Err(error) = result {
+            let why = error.to_string();
+            if gpu.first_warning(&why) {
+                memory.warn(format!("the Metal GPU skips a clear: {why}"));
             }
         }
-        let _ = (subchannel, value, color);
-        Ok(())
     }
 
     /// A description of the color targets of `subchannel`, for the capture:
@@ -1327,10 +1339,9 @@ impl Channel {
                     ));
                 }
                 if self.render_enabled(subchannel, mappings, memory)? {
-                    self.metal_clear(subchannel, value, color)
-                } else {
-                    Ok(())
+                    self.metal_clear(subchannel, value, color, memory);
                 }
+                Ok(())
             }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);

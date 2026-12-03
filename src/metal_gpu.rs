@@ -111,8 +111,37 @@ pub fn color_format(format: u32) -> Option<MTLPixelFormat> {
         0xf2 => MTLPixelFormat::R16Float,
         0xf3 => MTLPixelFormat::R8Unorm,
         0xf4 => MTLPixelFormat::R8Snorm,
+        0xc1 | 0xc4 => MTLPixelFormat::RGBA32Sint,
+        0xc2 | 0xc5 => MTLPixelFormat::RGBA32Uint,
+        0xc8 => MTLPixelFormat::RGBA16Sint,
+        0xc9 => MTLPixelFormat::RGBA16Uint,
+        0xcc => MTLPixelFormat::RG32Sint,
+        0xcd => MTLPixelFormat::RG32Uint,
+        0xd2 => MTLPixelFormat::RGB10A2Uint,
+        0xd8 => MTLPixelFormat::RGBA8Sint,
+        0xd9 => MTLPixelFormat::RGBA8Uint,
+        0xdc => MTLPixelFormat::RG16Sint,
+        0xdd => MTLPixelFormat::RG16Uint,
+        0xe3 => MTLPixelFormat::R32Sint,
+        0xe4 => MTLPixelFormat::R32Uint,
+        0xec => MTLPixelFormat::RG8Sint,
+        0xed => MTLPixelFormat::RG8Uint,
+        0xf0 => MTLPixelFormat::R16Sint,
+        0xf1 => MTLPixelFormat::R16Uint,
+        0xf5 => MTLPixelFormat::R8Sint,
+        0xf6 => MTLPixelFormat::R8Uint,
         _ => return None,
     })
+}
+
+/// For the integer color target formats of `color_format`, whether they
+/// are signed; None for the others.
+pub fn integer_signed(format: u32) -> Option<bool> {
+    match format {
+        0xc1 | 0xc4 | 0xc8 | 0xcc | 0xd8 | 0xdc | 0xe3 | 0xec | 0xf0 | 0xf5 => Some(true),
+        0xc2 | 0xc5 | 0xc9 | 0xcd | 0xd2 | 0xd9 | 0xdd | 0xe4 | 0xed | 0xf1 | 0xf6 => Some(false),
+        _ => None,
+    }
 }
 
 /// The Metal pixel format of a depth target format of the 3D engine
@@ -599,7 +628,13 @@ impl MetalGpu {
     /// normalized formats that Smac has.
     pub fn clear(&mut self, desc: TargetDesc, color: [u32; 4]) -> Result<(), RenderError> {
         let texture = self.target(desc)?;
-        let [red, green, blue, alpha] = color.map(|bits| f64::from(f32::from_bits(bits)));
+        // SET_COLOR_CLEAR_VALUE holds floats, or integers for the integer
+        // formats; Metal takes the integers of those as doubles.
+        let [red, green, blue, alpha] = color.map(|bits| match integer_signed(desc.format) {
+            Some(true) => f64::from(bits as i32),
+            Some(false) => f64::from(bits),
+            None => f64::from(f32::from_bits(bits)),
+        });
         let pass = MTLRenderPassDescriptor::renderPassDescriptor();
         // SAFETY: index 0 is within the 8 color attachments of a pass.
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -783,6 +818,42 @@ mod tests {
     use super::*;
 
     /// Needs a Metal device: without one, the test says so and passes.
+    /// A clear of an integer target takes SET_COLOR_CLEAR_VALUE as
+    /// integers: RGBA8 UINT holds them as bytes.
+    #[test]
+    fn an_integer_target_clears_to_integers() {
+        let mut gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let desc = TargetDesc {
+            address: 0x1_0000_0000,
+            width: 4,
+            height: 2,
+            format: 0xd9,
+            depth: false,
+        };
+        assert_eq!(integer_signed(0xd9), Some(false));
+        assert_eq!(integer_signed(0xd8), Some(true));
+        assert_eq!(integer_signed(0xd5), None);
+        gpu.clear(desc, [1, 2, 3, 200]).unwrap();
+        gpu.flush();
+        for (buffer, _) in &gpu.in_flight {
+            buffer.waitUntilCompleted();
+        }
+        let texture = gpu.targets[&desc.address].texture.clone();
+        assert_eq!(texture.pixelFormat(), MTLPixelFormat::RGBA8Uint);
+        let bytes = read_texture(&texture, 4, 2);
+        assert!(
+            bytes.chunks(4).all(|pixel| pixel == [1, 2, 3, 200]),
+            "{bytes:?}"
+        );
+    }
+
     #[test]
     fn a_cleared_target_reads_back_its_color() {
         let mut gpu = match MetalGpu::new() {
