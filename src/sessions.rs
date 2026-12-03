@@ -1196,7 +1196,8 @@ mod tests {
         folder.write("hello.txt", b"Hello, client.");
         let romfs = crate::romfs::RomFs::build(&folder.0).unwrap();
         let mut kernel = TestKernel::new();
-        crate::fsp::register(&mut kernel.registry, Some(romfs));
+        let saves = crate::save_data::Saves::new(Err("no data folder".into()), None);
+        crate::fsp::register(&mut kernel.registry, Some(romfs), saves);
         let service = kernel.registry.open("fsp-srv").unwrap();
         let handle = kernel
             .sessions

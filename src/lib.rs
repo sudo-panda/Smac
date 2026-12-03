@@ -188,6 +188,9 @@ pub mod syncpoint;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fsp;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod save_data;
+
 pub mod version;
 
 pub mod clock;

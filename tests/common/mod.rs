@@ -38,6 +38,7 @@ use smac::nso::Nso;
 use smac::process::{Process, ProcessMemory};
 use smac::program::Program;
 use smac::romfs::RomFs;
+use smac::save_data::Saves;
 use smac::service::{Command, Context, Registry, Service};
 use smac::syndrome::SystemRegisterAccess;
 use smac::{boot, vectors};
@@ -702,7 +703,7 @@ pub fn run_image(
 }
 
 /// Like `run_image` for `program`, with fsp-srv and the RomFS of the
-/// program.
+/// program. The run has no data folder, so it has no save data.
 pub fn run_program(
     program: &Program,
     trace: Trace,
@@ -712,8 +713,12 @@ pub fn run_program(
         .romfs
         .as_ref()
         .map(|tree| RomFs::from_tree(tree).unwrap());
+    let saves = Saves::new(
+        Err("the tests have no data folder".into()),
+        program.program_id,
+    );
     run_image_with(&program.image, trace, limit, |kernel| {
-        fsp::register(kernel.registry_mut(), romfs)
+        fsp::register(kernel.registry_mut(), romfs, saves)
     })
 }
 

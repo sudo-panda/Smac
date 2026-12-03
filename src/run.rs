@@ -25,8 +25,9 @@ use crate::process::{Process, ProcessMemory};
 use crate::profile::{InputConfig, Profile, Profiles};
 use crate::program::Program;
 use crate::romfs::RomFs;
+use crate::save_data::Saves;
 use crate::window::Mailbox;
-use crate::{cores, dsu, fsp, nfp};
+use crate::{cores, data_dir, dsu, fsp, nfp};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -172,7 +173,8 @@ pub fn emulate(
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     kernel.set_modules(program.modules.clone());
-    fsp::register(kernel.registry_mut(), romfs);
+    let saves = Saves::new(data_dir::data_dir(), program.program_id);
+    fsp::register(kernel.registry_mut(), romfs, saves);
     // The application areas of amiibo keep the program ID.
     kernel.nfc_reader().set_program_id(program.program_id);
     kernel.set_debug_sink(|text| println!("{text}"));
