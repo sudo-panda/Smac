@@ -376,6 +376,11 @@ const SCISSOR_ENABLE: u32 = 0xe00 / 4;
 /// ZPASS_PIXEL_CNT) of AMPERE_B (clc797.h), in words, and the REPORT
 /// values of SET_REPORT_SEMAPHORE_D that give the passed samples.
 const ZPASS_PIXEL_COUNT: u32 = 0x1514 / 4;
+/// SET_GLOBAL_RENDER_ENABLE_A and SET_RENDER_ENABLE_A of AMPERE_B
+/// (clc797.h), in words: methods B (OFFSET_LOWER) and C (MODE 2:0) follow
+/// each.
+const GLOBAL_RENDER_ENABLE_A: u32 = 0x130 / 4;
+const RENDER_ENABLE_A: u32 = 0x1550 / 4;
 const CLEAR_REPORT_VALUE: u32 = 0x1530 / 4;
 const REPORT_ZPASS_PIXEL_CNT: u32 = 0x02;
 const REPORT_ZPASS_PIXEL_CNT64: u32 = 0x15;
@@ -877,6 +882,49 @@ impl Channel {
         }
     }
 
+    /// Whether draws and clears on `subchannel` render: both
+    /// SET_GLOBAL_RENDER_ENABLE_C and SET_RENDER_ENABLE_C MODE (2:0) must
+    /// allow it (clc797.h). FALSE (0) and TRUE (1) decide alone;
+    /// RENDER_IF_EQUAL (3) and RENDER_IF_NOT_EQUAL (4) compare the u64 at
+    /// the address of methods A and B with the u64 16 bytes after it, as
+    /// Mesa nvk lays them out (nvk_cmd_draw.c,
+    /// nvk_cmd_begin_cond_render_copy_engine). A mode that the program never
+    /// set is TRUE, the value that nvk sets at start.
+    fn render_enabled(
+        &self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<bool, Error> {
+        for a in [GLOBAL_RENDER_ENABLE_A, RENDER_ENABLE_A] {
+            let Some(&mode) = self.engine.get(&(subchannel, a + 2)) else {
+                continue;
+            };
+            let address = u64::from(self.engine_value(subchannel, a) & 0xff) << 32
+                | u64::from(self.engine_value(subchannel, a + 1));
+            let enabled = match mode & 7 {
+                0 => false,
+                1 => true,
+                3 | 4 => {
+                    let mut bytes = [0; 24];
+                    read_gpu_into(mappings, memory, address, &mut bytes)?;
+                    let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let second = u64::from_le_bytes(bytes[16..].try_into().unwrap());
+                    (first == second) == (mode & 7 == 3)
+                }
+                mode => {
+                    return Err(Error::Unsupported(format!(
+                        "GPU render enable mode {mode} at {address:#x}"
+                    )));
+                }
+            };
+            if !enabled {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The ID of the sample counter of the channel.
     fn sample_counter(&self) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1251,8 +1299,11 @@ impl Channel {
                 Ok(())
             }
             (AMPERE_B, END) => {
-                self.metal_draw(subchannel, mappings, memory);
+                let enabled = self.render_enabled(subchannel, mappings, memory);
                 self.indexed = false;
+                if enabled? {
+                    self.metal_draw(subchannel, mappings, memory);
+                }
                 Ok(())
             }
             (AMPERE_B, CLEAR_REPORT_VALUE) => {
@@ -1275,7 +1326,11 @@ impl Channel {
                         self.color_targets(subchannel, "clear")
                     ));
                 }
-                self.metal_clear(subchannel, value, color)
+                if self.render_enabled(subchannel, mappings, memory)? {
+                    self.metal_clear(subchannel, value, color)
+                } else {
+                    Ok(())
+                }
             }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
@@ -3501,6 +3556,34 @@ mod tests {
         assert!(target.depth && state.test && !state.write);
         assert_eq!(state.func, 0x201);
         assert!(state.stencil.is_none());
+    }
+
+    /// Render enable: FALSE and TRUE decide alone; RENDER_IF_EQUAL and
+    /// RENDER_IF_NOT_EQUAL compare the u64 at the address with the u64 16
+    /// bytes after it; a mode never set renders; both the global and the
+    /// regular mode must allow it.
+    #[test]
+    fn render_enable_follows_its_modes() {
+        let enabled = |methods: &[(u32, u32)], second: u64| {
+            let mut words = vec![header(1, 0, SET_OBJECT, 1), AMPERE_B];
+            for &(a, mode) in methods {
+                words.extend([header(1, 0, a, 3), 1, 0x1000, mode]);
+            }
+            let (mappings, mut memory, entry) = setup(&words);
+            memory.0[0x1000..0x1008].copy_from_slice(&5_u64.to_le_bytes());
+            memory.0[0x1010..0x1018].copy_from_slice(&second.to_le_bytes());
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.render_enabled(0, &mappings, &mut memory)
+        };
+        assert!(enabled(&[], 0).unwrap());
+        assert!(!enabled(&[(RENDER_ENABLE_A, 0)], 0).unwrap());
+        assert!(enabled(&[(GLOBAL_RENDER_ENABLE_A, 1)], 0).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 3)], 5).unwrap());
+        assert!(!enabled(&[(RENDER_ENABLE_A, 3)], 6).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 4)], 6).unwrap());
+        assert!(!enabled(&[(GLOBAL_RENDER_ENABLE_A, 0), (RENDER_ENABLE_A, 1)], 0).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 2)], 0).is_err());
     }
 
     /// A clear draws into the color target of MRT_SELECT: its address,
