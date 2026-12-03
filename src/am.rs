@@ -45,6 +45,10 @@ const RESULT_NO_MESSAGES: u32 = 0x680;
 /// parameters has no data (Eden am_results.h, ResultNoDataInChannel).
 const RESULT_NO_DATA_IN_CHANNEL: u32 = 2 << 9 | 128;
 
+/// The display version of an application without a NACP (Eden
+/// application_functions.cpp, GetDisplayVersion).
+const DEFAULT_DISPLAY_VERSION: &str = "1.0.0";
+
 /// The launch parameter kinds of the user channel and of the preselected
 /// user (Eden am_types.h, LaunchParameterKind).
 const LAUNCH_PARAMETER_USER_CHANNEL: u32 = 1;
@@ -837,6 +841,20 @@ impl ApplicationFunctions {
         }
     }
 
+    /// GetDisplayVersion (23, [3.0.0+]): the DisplayVersion of the NACP, a
+    /// NUL-terminated string of 0x10 bytes (Switchbrew
+    /// Applet_Manager_services). Eden gives "1.0.0" for an application
+    /// without a NACP (application_functions.cpp, GetDisplayVersion); Smac
+    /// reads no NACP, so it gives the same.
+    fn get_display_version(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut data = vec![0; 0x10];
+        data[..DEFAULT_DISPLAY_VERSION.len()].copy_from_slice(DEFAULT_DISPLAY_VERSION.as_bytes());
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
     /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
     /// the application uses. Eden gives the system language if the NACP of
     /// the application supports it, and allows all languages with no NACP
@@ -905,6 +923,11 @@ impl Service for ApplicationFunctions {
             id: 21,
             name: "GetDesiredLanguage",
             handler: ApplicationFunctions::get_desired_language,
+        },
+        Command {
+            id: 23,
+            name: "GetDisplayVersion",
+            handler: ApplicationFunctions::get_display_version,
         },
         Command {
             id: 130,
@@ -1322,6 +1345,16 @@ mod tests {
             Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
         assert_eq!(reply.data, b"en-US\0\0\0");
+    }
+
+    /// Without a NACP, the display version is "1.0.0", as in Eden.
+    #[test]
+    fn the_display_version_is_1_0_0() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(23)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, b"1.0.0\0\0\0\0\0\0\0\0\0\0\0");
     }
 
     #[test]
