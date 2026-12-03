@@ -108,6 +108,61 @@ struct NativeState {
     last_memory: u32,
     /// The ID of the next native image pool.
     next_image: u32,
+    /// Each decoder image of command 911, by ID.
+    decoder_images: BTreeMap<u32, DecoderImage>,
+}
+
+/// A decoder image: its layout and its offset in its native memory.
+#[derive(Clone, Copy, Debug)]
+struct DecoderImage {
+    layout: DecoderLayout,
+    offset: u64,
+}
+
+/// The layout of a decoder image, as Lichii and Eglantine compute it
+/// (nx2_gsv.h, Nx2CalculateDecoderImageLayout): word 1 of the preference
+/// is a code (1 and 4 NV12, 2 and 5 BGRA8, others RGBA8), word 2 the width
+/// less 1 (bits 15:0) and the height less 1 (bits 31:16). Rows have a
+/// 64-byte aligned pitch, in blocks of 128 rows, and the chroma plane of
+/// NV12 follows the luma plane.
+#[derive(Clone, Copy, Debug)]
+struct DecoderLayout {
+    nv12: bool,
+    bgra: bool,
+    pitch: u64,
+    chroma_offset: u64,
+    size: u64,
+}
+
+impl DecoderLayout {
+    fn new(code: u32, extent: u32) -> DecoderLayout {
+        const BLOCK_ROWS: u64 = 128;
+        let width = u64::from(extent & 0xffff) + 1;
+        let height = u64::from(extent >> 16) + 1;
+        let nv12 = matches!(code, 1 | 4);
+        let pitch = (width * if nv12 { 1 } else { 4 }).next_multiple_of(64);
+        let chroma_offset = pitch * height.next_multiple_of(BLOCK_ROWS);
+        let chroma = if nv12 {
+            pitch * height.div_ceil(2).next_multiple_of(BLOCK_ROWS)
+        } else {
+            0
+        };
+        DecoderLayout {
+            nv12,
+            bgra: matches!(code, 2 | 5),
+            pitch,
+            chroma_offset,
+            size: chroma_offset + chroma,
+        }
+    }
+
+    /// The layout of the preference at the start of the input of `call`.
+    fn of(call: &str, request: &Request) -> Result<DecoderLayout, Error> {
+        Ok(DecoderLayout::new(
+            tipc_word(call, request, 1)?,
+            tipc_word(call, request, 2)?,
+        ))
+    }
 }
 
 /// A native memory: its size, and its address after a bind (command 423),
@@ -443,21 +498,9 @@ impl GraphicsSupervisor {
         request: &Request,
     ) -> Result<Reply, Error> {
         const CALL: &str = "GraphicsSupervisor 991";
-        let code = tipc_word(CALL, request, 1)?;
-        let extent = tipc_word(CALL, request, 2)?;
+        let layout = DecoderLayout::of(CALL, request)?;
         let count = u64::from(tipc_word(CALL, request, 16)?.max(1));
-        let width = u64::from(extent & 0xffff) + 1;
-        let height = u64::from(extent >> 16) + 1;
-        let nv12 = matches!(code, 1 | 4);
-        const BLOCK_ROWS: u64 = 128;
-        let pitch = (width * if nv12 { 1 } else { 4 }).next_multiple_of(64);
-        let luma = pitch * height.next_multiple_of(BLOCK_ROWS);
-        let chroma = if nv12 {
-            pitch * height.div_ceil(2).next_multiple_of(BLOCK_ROWS)
-        } else {
-            0
-        };
-        let size = (luma + chroma) * count;
+        let size = layout.size * count;
         const ALIGNMENT: u64 = 64 * 128;
         let mut data = size.to_le_bytes().to_vec();
         data.extend_from_slice(&ALIGNMENT.to_le_bytes());
@@ -721,6 +764,7 @@ impl GraphicsSupervisor {
         request: &Request,
     ) -> Result<Reply, Error> {
         const CALL: &str = "GraphicsSupervisor 911";
+        let layout = DecoderLayout::of(CALL, request)?;
         let count = tipc_word(CALL, request, 16)?.max(1);
         let memory = tipc_word(CALL, request, 17)?;
         let mut native = self.graphics.native.lock();
@@ -735,8 +779,83 @@ impl GraphicsSupervisor {
                 "{CALL} with {count} images, more than the IDs after {id}"
             ))
         })?;
+        for index in 0..count {
+            let offset = layout.size * u64::from(index);
+            native
+                .decoder_images
+                .insert(id + index, DecoderImage { layout, offset });
+        }
         drop(native);
         undocumented(context, CALL, id.to_le_bytes().to_vec())
+    }
+
+    /// Command 912 (DestroyDecoderImage in Lichii, FinalizeDecoderImagePool
+    /// in Eglantine): takes the u32 ID of a decoder image and forgets it
+    /// (nx2_gsv.h, DestroyNativeImage).
+    fn command_912(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 912";
+        let id = tipc_word(CALL, request, 0)?;
+        if self
+            .graphics
+            .native
+            .lock()
+            .decoder_images
+            .remove(&id)
+            .is_none()
+        {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown decoder image {id}"
+            )));
+        }
+        undocumented(context, CALL, Vec::new())
+    }
+
+    /// Command 961 (GetCpuUserImageDescriptor in Lichii and Eglantine): takes
+    /// the u32 ID of a
+    /// decoder image, and gives the 128-byte CpuUserImageDescriptor with
+    /// which the SDK copies the image out (nx2_gsv.h): the kind at 0 (8
+    /// RGBA, 9 BGRA, 10 NV12), the offset of the plane in the native memory
+    /// at 8 and its pitch at 0x10, and for NV12 those of the chroma plane at
+    /// 0x18 and 0x20. Lichii and Eglantine give zeros for an image that is
+    /// not a decoder image; Smac gives an error.
+    fn command_961(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 961";
+        let id = tipc_word(CALL, request, 0)?;
+        let image = self
+            .graphics
+            .native
+            .lock()
+            .decoder_images
+            .get(&id)
+            .copied()
+            .ok_or_else(|| {
+                Error::Unsupported(format!("{CALL} with the unknown decoder image {id}"))
+            })?;
+        let layout = image.layout;
+        let mut words = [0u32; 32];
+        words[0] = if layout.nv12 {
+            0xa
+        } else if layout.bgra {
+            0x9
+        } else {
+            0x8
+        };
+        words[2] = image.offset as u32;
+        words[4] = layout.pitch as u32;
+        if layout.nv12 {
+            words[6] = (image.offset + layout.chroma_offset) as u32;
+            words[8] = layout.pitch as u32;
+        }
+        let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        undocumented(context, CALL, data)
     }
 
     /// Command 315 (CreateNativeWindowAliasImagePool in Lichii): takes the
@@ -931,6 +1050,16 @@ impl Service for GraphicsSupervisor {
             id: 911,
             name: "CreateDecoderImage (Lichii's name)",
             handler: GraphicsSupervisor::command_911,
+        },
+        Command {
+            id: 912,
+            name: "DestroyDecoderImage (Lichii's name)",
+            handler: GraphicsSupervisor::command_912,
+        },
+        Command {
+            id: 961,
+            name: "GetCpuImageDescriptor (Lichii's name)",
+            handler: GraphicsSupervisor::command_961,
         },
         Command {
             id: 991,
@@ -4363,6 +4492,38 @@ mod tests {
         }
         let unknown = decoder_images(911, 1, 2);
         assert!(Session::invoke(&mut supervisor, &mut context, &unknown).is_err());
+    }
+
+    /// The CPU descriptor of a decoder image gives its kind, and the
+    /// offsets and pitches of its planes in the native memory; a destroyed
+    /// image has none.
+    #[test]
+    fn decoder_images_have_cpu_descriptors() {
+        let mut context = TestContext::default();
+        let mut supervisor = supervisor_with_memory(&mut context);
+        let request = decoder_images(911, 2, 1);
+        Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+        let with_id = |command: u32, id: u32| Request {
+            data: id.to_le_bytes().to_vec(),
+            ..tipc(command)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &with_id(961, 2)).unwrap();
+        let words: Vec<u32> = reply
+            .data
+            .chunks(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let size = 1920 * (1152 + 640);
+        assert_eq!(words.len(), 32);
+        assert_eq!(
+            words[..10],
+            [0xa, 0, size, 0, 1920, 0, size + 1920 * 1152, 0, 1920, 0]
+        );
+        Session::invoke(&mut supervisor, &mut context, &with_id(912, 2)).unwrap();
+        for command in [961, 912] {
+            let error = Session::invoke(&mut supervisor, &mut context, &with_id(command, 2));
+            assert!(error.is_err(), "{command}");
+        }
     }
 
     /// Native memory gets the IDs 1, 2 and so on.
