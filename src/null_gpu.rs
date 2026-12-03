@@ -1454,8 +1454,9 @@ impl Channel {
             height: value(base + 2),
             depth: value(base + 3),
             layer: value(base + 4),
-            // HEIGHT 7:4.
+            // HEIGHT 7:4 and DEPTH 11:8.
             block_height_log2: value(base) >> 4 & 0xf,
+            block_depth_log2: value(base) >> 8 & 0xf,
             origin_x: value(origin),
             origin_y: value(origin + 1),
         };

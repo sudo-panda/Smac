@@ -31,6 +31,8 @@ pub struct BlockLinear {
     pub layer: u32,
     /// BLOCK_SIZE HEIGHT: log2 of the GOBs in a block.
     pub block_height_log2: u32,
+    /// BLOCK_SIZE DEPTH: log2 of the slices of GOBs in a block.
+    pub block_depth_log2: u32,
     /// The origin: X in bytes, or in elements with the remap, and Y in rows.
     pub origin_x: u32,
     pub origin_y: u32,
@@ -120,20 +122,29 @@ impl Surface {
             let start = self.address + u64::from(y) * u64::from(self.pitch) + x as u64;
             return vec![(0, start, length)];
         };
+        // A block is 1 GOB wide, 2^height GOBs high and 2^depth slices of
+        // GOBs deep; in it the GOBs go down Y, then on in Z. Blocks go
+        // along X, then down Y, then on in Z (Mesa nil/tiling.rs).
         let width = layout.width as usize * element;
         let gobs_in_row = width.div_ceil(GOB_WIDTH);
-        let gobs_per_block = 1usize << layout.block_height_log2;
-        let block_height = GOB_HEIGHT * gobs_per_block;
+        let (height_log2, depth_log2) = (layout.block_height_log2, layout.block_depth_log2);
+        let block_bytes = GOB_SIZE << (height_log2 + depth_log2);
+        let block_height = GOB_HEIGHT << height_log2;
+        let blocks_high = (layout.height as usize).div_ceil(block_height);
+        let z = layout.layer as usize;
+        let slice = (z >> depth_log2) * gobs_in_row * blocks_high * block_bytes
+            + ((z & ((1 << depth_log2) - 1)) << height_log2) * GOB_SIZE;
         let row = (layout.origin_y + y) as usize;
         let (block_row, gob_in_block) = (row / block_height, row % block_height / GOB_HEIGHT);
+        let row_start = slice + block_row * gobs_in_row * block_bytes + gob_in_block * GOB_SIZE;
         let mut runs = Vec::new();
         let mut done = 0;
         while done < length {
             let column = layout.origin_x as usize * element + x + done;
             let piece = (16 - column % 16).min(length - done);
-            let gob =
-                (block_row * gobs_in_row + column / GOB_WIDTH) * gobs_per_block + gob_in_block;
-            let offset = gob * GOB_SIZE + gob_offset(column % GOB_WIDTH, row % GOB_HEIGHT, true);
+            let offset = row_start
+                + column / GOB_WIDTH * block_bytes
+                + gob_offset(column % GOB_WIDTH, row % GOB_HEIGHT, true);
             runs.push((done, self.address + offset as u64, piece));
             done += piece;
         }
@@ -169,16 +180,6 @@ impl Surface {
 
 /// Runs `copy` on `memory`.
 pub fn run(copy: &Copy, memory: &mut dyn Memory) -> Result<(), String> {
-    for surface in [copy.src, copy.dst] {
-        if let Some(layout) = surface.block_linear
-            && (layout.layer != 0 || layout.depth > 1)
-        {
-            return Err(format!(
-                "a block-linear copy of layer {} of a surface of depth {}",
-                layout.layer, layout.depth
-            ));
-        }
-    }
     let (src_element, dst_element) = match copy.remap {
         Some(remap) => (
             remap.component_size * remap.src_components,
@@ -268,6 +269,7 @@ mod tests {
             depth: 1,
             layer: 0,
             block_height_log2: 1,
+            block_depth_log2: 0,
             origin_x: 0,
             origin_y: 0,
         };
@@ -312,6 +314,50 @@ mod tests {
         run(&back, &mut memory).unwrap();
         assert_eq!(memory.0[0xc000..0xc020], pitch[8 * 128 + 16..8 * 128 + 48]);
         assert_eq!(memory.0[0xc020..0xc040], pitch[9 * 128 + 16..9 * 128 + 48]);
+    }
+
+    #[test]
+    fn slices_of_a_3d_surface_go_to_their_gobs() {
+        // 64 bytes by 8 rows by 4 slices, in blocks of 1 GOB high and 2
+        // slices deep: slice 1 is the second GOB of the first block, and
+        // slice 2 the first GOB of the next block slice.
+        let mut memory = Flat(vec![0; 0x10000]);
+        for z in 0..4u32 {
+            memory.0[..512].fill(z as u8 + 1);
+            let copy = Copy {
+                src: Surface {
+                    address: 0x10000,
+                    pitch: 64,
+                    block_linear: None,
+                },
+                dst: Surface {
+                    address: 0x18000,
+                    pitch: 0,
+                    block_linear: Some(BlockLinear {
+                        width: 64,
+                        height: 8,
+                        depth: 4,
+                        layer: z,
+                        block_height_log2: 0,
+                        block_depth_log2: 1,
+                        origin_x: 0,
+                        origin_y: 0,
+                    }),
+                },
+                line_length: 64,
+                lines: 8,
+                remap: None,
+            };
+            run(&copy, &mut memory).unwrap();
+        }
+        for (gob, z) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            assert!(
+                memory.0[0x8000 + gob * GOB_SIZE..0x8000 + (gob + 1) * GOB_SIZE]
+                    .iter()
+                    .all(|&byte| byte == z),
+                "GOB {gob}"
+            );
+        }
     }
 
     #[test]
