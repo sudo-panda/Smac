@@ -431,7 +431,7 @@ impl MetalGpu {
     /// The texture of the color target `desc`: the texture at its address,
     /// or a new one if the address has none, or one of another size or
     /// format.
-    fn target(&mut self, desc: TargetDesc) -> Result<Texture, RenderError> {
+    pub(crate) fn target(&mut self, desc: TargetDesc) -> Result<Texture, RenderError> {
         if let Some(target) = self.targets.get(&desc.address)
             && target.desc == desc
         {

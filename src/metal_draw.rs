@@ -243,6 +243,7 @@ fn vertex_format(widths: u32, numerical: u32) -> Option<MTLVertexFormat> {
         (0x18, UNORM) => MTLVertexFormat::UChar2Normalized,
         (0x1d, UNORM) => MTLVertexFormat::UCharNormalized,
         (0x30, UNORM) => MTLVertexFormat::UInt1010102Normalized,
+        (0x30, SNORM) => MTLVertexFormat::Int1010102Normalized,
         _ => return None,
     })
 }
@@ -1033,8 +1034,8 @@ impl MetalGpu {
         let mut bound = Vec::new();
         for binding in &translation.textures {
             let kind = match binding.kind {
-                TextureKind::D2 => MTLTextureType::Type2D,
-                TextureKind::D2Array => MTLTextureType::Type2DArray,
+                TextureKind::D2 | TextureKind::Depth2D => MTLTextureType::Type2D,
+                TextureKind::D2Array | TextureKind::Depth2DArray => MTLTextureType::Type2DArray,
                 TextureKind::D3 => MTLTextureType::Type3D,
                 TextureKind::Cube => MTLTextureType::TypeCube,
                 TextureKind::CubeArray => MTLTextureType::TypeCubeArray,
@@ -1418,6 +1419,13 @@ fn texture_view(
         blue: MTLTextureSwizzle::Blue,
         alpha: MTLTextureSwizzle::Alpha,
     };
+    // Depth and stencil textures read without a swizzle.
+    let format = texture.pixelFormat();
+    let channels = if crate::metal_gpu::has_depth(format) || crate::metal_gpu::has_stencil(format) {
+        identity
+    } else {
+        channels
+    };
     let have = texture.textureType();
     if have == kind && channels == identity {
         return Ok(texture.clone());
@@ -1463,6 +1471,10 @@ mod tests {
             Some(MTLVertexFormat::UChar4Normalized)
         );
         assert_eq!(vertex_format(0x3e, 7), None);
+        assert_eq!(
+            vertex_format(0x30, 1),
+            Some(MTLVertexFormat::Int1010102Normalized)
+        );
         assert_eq!(primitive_type(4), Some(MTLPrimitiveType::Triangle));
         assert_eq!(primitive_type(5), Some(MTLPrimitiveType::TriangleStrip));
         assert_eq!(primitive_type(7), None);
@@ -1839,6 +1851,23 @@ mod tests {
             state.attributes[0] = 0x01 << 21 | 4 << 27;
         });
         assert_eq!(one_color(&pixels), [0, 0xff, 0, 0xff]);
+    }
+
+    /// A depth texture reads without the swizzle of its header; a color
+    /// texture takes it.
+    #[test]
+    fn depth_textures_read_without_a_swizzle() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let mut swizzled = header(0x08, 2, false);
+        swizzled.swizzle = [5, 4, 3, 2];
+        for (desc, identity) in [(DEPTH, true), (TARGET, false)] {
+            let texture = gpu.target(desc).unwrap();
+            let view = texture_view(&texture, &swizzled, MTLTextureType::Type2D).unwrap();
+            let red = view.swizzle().red;
+            assert_eq!(red == MTLTextureSwizzle::Red, identity, "{desc:?}");
+        }
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
