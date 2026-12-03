@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::EventId;
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
@@ -19,7 +19,7 @@ use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
 use crate::service::{
-    Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented, undocumented_from,
+    Command, Context, Deferral, STUB_REPLY_ZEROED_SIZE, Service, undocumented, undocumented_from,
 };
 use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
@@ -2575,6 +2575,35 @@ pub struct Vi2Session {
     /// The counter ticks of the last present of each timestamp recorder,
     /// by the recorder number of the present minus 1.
     recorded_ticks: [Option<u64>; 15],
+    /// The deadline of the last present (Lichii nx2_present_pacer.h,
+    /// Nx2PresentPacer).
+    last_deadline: Option<Instant>,
+    /// The deadline of the present that waits for it.
+    pending: Option<Instant>,
+}
+
+/// The deadline of the next present, after the present whose deadline was
+/// `last`, with `interval` between presents: the last deadline plus the
+/// interval, or now for the first present and for a present more than one
+/// interval late (Lichii nx2_present_pacer.h, Nx2PresentPacer::Advance).
+fn present_deadline(last: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match last {
+        Some(last) if now <= last + interval + interval => last + interval,
+        _ => now,
+    }
+}
+
+/// The time between presents for the timing word of a present (word 12):
+/// the swap interval in bits 31:16, from 1 to 4 vertical blanks, at the
+/// refresh rate in bits 15:0, from 30 to 240 Hz, else 60 Hz (Lichii
+/// nx2_gsv.h, PresentInterval).
+fn present_interval(timing: u32) -> Duration {
+    let swap_interval = (timing >> 16).clamp(1, 4);
+    let refresh_rate = match timing & 0xffff {
+        rate @ 30..=240 => rate,
+        _ => 60,
+    };
+    Duration::from_nanos(1_000_000_000 * u64::from(swap_interval) / u64::from(refresh_rate))
 }
 
 /// The bytes of the u32 `values`, in order.
@@ -2938,6 +2967,26 @@ impl Vi2Session {
                 ))
             })?
             & 0xf;
+        // The present waits for its vertical blank, as Lichii paces it
+        // (PaceToVblank): the null GPU completes the frame at once.
+        let now = Instant::now();
+        let deadline = match self.pending.take() {
+            Some(deadline) => deadline,
+            None => {
+                let timing = tipc_word("Vi2Session 229", request, 10)?;
+                let deadline = present_deadline(self.last_deadline, now, present_interval(timing));
+                self.last_deadline = Some(deadline);
+                deadline
+            }
+        };
+        if now < deadline {
+            self.pending = Some(deadline);
+            context.defer(Deferral {
+                until: Some(deadline),
+                events: Vec::new(),
+            })?;
+            return Ok(Reply::default());
+        }
         if recorder != 0 {
             let frequency = crate::console::Console::Switch2.counter_frequency() as u128;
             let ticks = context.uptime().as_nanos() * frequency / 1_000_000_000;
@@ -3286,6 +3335,35 @@ impl Service for Vi2Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presents_wait_for_their_vertical_blank() {
+        // 60 Hz with a swap interval of 1, 30 Hz with 2, and 60 Hz for a
+        // rate out of range; a swap interval of 0 counts as 1.
+        assert_eq!(
+            present_interval(0x0001_003c),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            present_interval(0x0002_003c),
+            Duration::from_nanos(33_333_333)
+        );
+        assert_eq!(
+            present_interval(0x0001_0000),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            present_interval(0x0000_0078),
+            Duration::from_nanos(8_333_333)
+        );
+        let now = Instant::now();
+        let interval = Duration::from_millis(16);
+        assert_eq!(present_deadline(None, now, interval), now);
+        assert_eq!(present_deadline(Some(now), now, interval), now + interval);
+        // A present more than one interval late starts again from now.
+        let late = now + 3 * interval;
+        assert_eq!(present_deadline(Some(now), late, interval), late);
+    }
     use crate::kernel::RESULT_SUCCESS;
     use crate::service::Session;
     use crate::service::testing::{self, TestContext};
