@@ -220,6 +220,9 @@ struct AppletState {
     handheld: bool,
     /// True after PopLaunchParameter gave the preselected user.
     preselected_user_popped: bool,
+    /// The IdleTimeDetectionExtension: 0 disabled, 1 extended, 2 extended
+    /// unsafe (Eden am_types.h); disabled until the application sets it.
+    idle_time_detection_extension: u32,
 }
 
 impl AppletState {
@@ -628,6 +631,38 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetIdleTimeDetectionExtension (62): takes a u32
+    /// IdleTimeDetectionExtension, which Eden keeps
+    /// (am/service/self_controller.cpp). Smac has no idle detection.
+    fn set_idle_time_detection_extension(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let extension = request.bytes::<4>(0).map(u32::from_le_bytes);
+        let Some(extension @ 0..=2) = extension else {
+            return Err(Error::Unsupported(format!(
+                "ISelfController SetIdleTimeDetectionExtension with {extension:?}"
+            )));
+        };
+        self.applet.lock().idle_time_detection_extension = extension;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetIdleTimeDetectionExtension (63): the u32 that the application
+    /// set.
+    fn idle_time_detection_extension(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let extension = self.applet.lock().idle_time_detection_extension;
+        Ok(Reply {
+            data: extension.to_le_bytes().to_vec(),
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
     /// GetGraphicsSupervisor (2000, [S2]): a handle to a new TIPC session
     /// of the graphics supervisor (Switchbrew Applet_Manager_services page;
     /// `crate::gsv`): a session, not an output object. Switchbrew does not
@@ -737,6 +772,16 @@ impl SelfController {
 impl Service for SelfController {
     const NAME: &'static str = "ISelfController";
     const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 62,
+            name: "SetIdleTimeDetectionExtension",
+            handler: SelfController::set_idle_time_detection_extension,
+        },
+        Command {
+            id: 63,
+            name: "GetIdleTimeDetectionExtension",
+            handler: SelfController::idle_time_detection_extension,
+        },
         Command {
             id: 11,
             name: "SetOperationModeChangedNotification",
@@ -1162,6 +1207,26 @@ mod tests {
             error.to_string(),
             "unsupported: ISelfController SetFocusHandlingMode with 0 bytes of input, not 3"
         );
+    }
+
+    /// The idle time detection extension is disabled until the
+    /// application sets it, and stays as it set it.
+    #[test]
+    fn the_idle_time_detection_extension_is_kept() {
+        let mut controller = SelfController::new(Applet::default());
+        let mut context = TestContext::default();
+        let reply = Session::invoke(&mut controller, &mut context, &request(63)).unwrap();
+        assert_eq!(reply.data, 0u32.to_le_bytes());
+        for (extension, accepted) in [(1u32, true), (3, false)] {
+            let set = Request {
+                data: extension.to_le_bytes().to_vec(),
+                ..request(62)
+            };
+            let reply = Session::invoke(&mut controller, &mut context, &set);
+            assert_eq!(reply.is_ok(), accepted);
+        }
+        let reply = Session::invoke(&mut controller, &mut context, &request(63)).unwrap();
+        assert_eq!(reply.data, 1u32.to_le_bytes());
     }
 
     #[test]
