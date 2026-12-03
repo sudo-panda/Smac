@@ -335,7 +335,8 @@ impl MacroHost for MacroRunner<'_> {
     }
 
     fn read(&mut self, address: u64, words: &mut [u32]) -> Result<(), Error> {
-        let bytes = read_gpu(self.mappings, self.memory, address, words.len() * 4)?;
+        let bytes = read_gpu(self.mappings, self.memory, address, words.len() * 4)
+            .map_err(|error| within(error, format!("an MME DMA read of {} words", words.len())))?;
         for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *word = u32::from_le_bytes(*bytes);
         }
@@ -523,7 +524,13 @@ impl Channel {
                     done,
                 } => {
                     let start = address + u64::from(done) * 4;
-                    let words = read_gpu(mappings, memory, start, (length - done) as usize * 4)?;
+                    let words = read_gpu(mappings, memory, start, (length - done) as usize * 4)
+                        .map_err(|error| {
+                            within(
+                                error,
+                                format!("a GPFIFO entry of {length} words at {address:#x}"),
+                            )
+                        })?;
                     for (index, word) in words.as_chunks::<4>().0.iter().enumerate() {
                         let pending = self.pending;
                         self.blocked = None;
@@ -1065,11 +1072,17 @@ impl Channel {
                 // ProcessSemaphoreExecute).
                 let value = if wide {
                     let mut bytes = [0; 8];
-                    read_gpu_into(mappings, memory, address, &mut bytes)?;
-                    u64::from_le_bytes(bytes)
+                    read_gpu_into(mappings, memory, address, &mut bytes)
+                        .map(|()| u64::from_le_bytes(bytes))
                 } else {
-                    u64::from(read_semaphore(mappings, memory, address)?)
-                };
+                    read_semaphore(mappings, memory, address).map(u64::from)
+                }
+                .map_err(|error| {
+                    within(
+                        error,
+                        format!("a semaphore acquire of the operation {operation}"),
+                    )
+                })?;
                 let holds = match operation {
                     0 => value == payload,
                     2 => value >= payload,
@@ -1706,6 +1719,15 @@ fn read_semaphore(
     memory: &mut dyn GpuMemory,
     address: u64,
 ) -> Result<u32, Error> {
+    // An address that is not mapped reads 0, as in Eden and Lichii
+    // (video_core/memory_manager.cpp, ReadBlockImpl).
+    if !is_mapped(mappings, address, 4) {
+        memory.warn(format!(
+            "a GPU semaphore acquire reads {address:#x}, which is not mapped; Smac reads 0, as \
+             Eden and Lichii do"
+        ));
+        return Ok(0);
+    }
     let value = read_u32(mappings, memory, address)?;
     Ok(mappings.acquire_value(address, value))
 }
@@ -1781,6 +1803,14 @@ fn write_gpu(
         done += piece;
     }
     Ok(())
+}
+
+/// `error` with the place where it happened.
+fn within(error: Error, place: String) -> Error {
+    match error {
+        Error::Unsupported(what) => Error::Unsupported(format!("{what}, in {place}")),
+        error => error,
+    }
 }
 
 fn translate(mappings: &GpuMappings, gpu: u64) -> Result<(u64, u64), Error> {
@@ -1968,6 +1998,31 @@ mod tests {
     /// A channel waits at an acquire that does not hold, and resumes at
     /// the same word when the CPU releases it. It reads the words after it
     /// again, and its sync point grows when its work is done.
+    /// An acquire at an address that is not mapped reads 0, with a
+    /// warning: an acquire of 0 holds, and the release after it runs.
+    #[test]
+    fn an_acquire_of_unmapped_memory_reads_0() {
+        let words = [
+            header(1, 6, SEMAPHORE_A, 4),
+            2,
+            0,
+            0,
+            0x0000_0001,
+            header(1, 6, SEMAPHORE_A, 4),
+            1,
+            0x1004,
+            7,
+            0x0110_0002,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1004), 7);
+        assert_eq!(memory.1.len(), 1);
+        assert!(memory.1[0].contains("0x200000000, which is not mapped"));
+    }
+
     #[test]
     fn a_channel_waits_for_the_cpu() {
         // ACQUIRE 1 at GPU 0x1_0000_1000, then a release of 7 at
@@ -2110,7 +2165,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unsupported: GPU access to 0x200000000, which is not mapped"
+            "unsupported: GPU access to 0x200000000, which is not mapped, in a GPFIFO entry of 1 \
+             words at 0x200000000"
         );
     }
 
