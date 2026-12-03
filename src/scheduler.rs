@@ -56,6 +56,10 @@ struct Thread {
     core: usize,
     /// The cores that the thread may run on: bit `n` for core `n`.
     affinity: u64,
+    /// The ideal core that svcSetThreadCoreMask gave last, which can be -1
+    /// (IdealCoreDontCare), as Eden keeps it (KThread::SetCoreMask,
+    /// m_virtual_ideal_core_id).
+    ideal: i32,
     state: State,
     /// The order in which runnable threads of one priority run.
     queued: u64,
@@ -79,6 +83,7 @@ impl Scheduler {
             priority,
             core,
             affinity: 1 << core,
+            ideal: core as i32,
             state: State::Created,
             queued: 0,
         };
@@ -125,13 +130,20 @@ impl Scheduler {
     }
 
     /// The core that runs thread `id`, if one does.
-    /// Sets the cores that the thread `id` may run on: bit `n` for core
-    /// `n` (svcSetThreadCoreMask).
-    pub fn set_affinity(&mut self, id: ThreadId, mask: u64) {
+    /// Sets the ideal core of thread `id` and the cores that it may run
+    /// on: bit `n` for core `n` (svcSetThreadCoreMask).
+    pub fn set_affinity(&mut self, id: ThreadId, ideal: i32, mask: u64) {
+        let thread = self.threads.get_mut(&id).expect("a thread of the process");
+        thread.ideal = ideal;
+        thread.affinity = mask;
+    }
+
+    /// The ideal core and the affinity mask of thread `id`
+    /// (svcGetThreadCoreMask).
+    pub fn core_mask(&self, id: ThreadId) -> Option<(i32, u64)> {
         self.threads
-            .get_mut(&id)
-            .expect("a thread of the process")
-            .affinity = mask;
+            .get(&id)
+            .map(|thread| (thread.ideal, thread.affinity))
     }
 
     pub fn running_core(&self, id: ThreadId) -> Option<usize> {
@@ -282,7 +294,7 @@ mod tests {
         }
         assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
         assert_eq!(scheduler.take_next(1), None);
-        scheduler.set_affinity(ThreadId(3), 0b11);
+        scheduler.set_affinity(ThreadId(3), 0, 0b11);
         assert_eq!(scheduler.take_next(1), Some(ThreadId(3)));
         assert_eq!(scheduler.core(ThreadId(3)), Some(1));
         assert_eq!(scheduler.core(ThreadId(2)), Some(0));

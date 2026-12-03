@@ -264,6 +264,9 @@ pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 /// code.
 pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
 
+/// svcGetThreadCoreMask (`svc 0xe` in libnx svc.s).
+pub const SVC_GET_THREAD_CORE_MASK: u16 = 0x0e;
+
 /// svcSetThreadPriority (`svc 0xd` in libnx svc.s). W0 is the thread
 /// handle and W1 the priority. W0 returns a Result code.
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
@@ -698,6 +701,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_THREAD_PRIORITY => "SetThreadPriority",
         SVC_GET_CURRENT_PROCESSOR_NUMBER => "GetCurrentProcessorNumber",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
+        SVC_GET_THREAD_CORE_MASK => "GetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
         SVC_CANCEL_SYNCHRONIZATION => "CancelSynchronization",
@@ -2110,6 +2114,22 @@ impl<M: UserMemory> Kernel<M> {
     /// moves to the highest core of the mask, as in Eden; Horizon can move
     /// such a thread between the cores of the mask later. The affinity
     /// mask is checked, and Smac does not keep it.
+    /// svcGetThreadCoreMask: W2 is a thread handle. W1 returns the ideal
+    /// core and X2 the affinity mask (Switchbrew SVC; libnx svc.s, where X0
+    /// and X1 keep the output pointers; Eden KThread::GetCoreMask).
+    fn get_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(2))? as u32;
+        let Some((ideal, mask)) = self
+            .thread_of(handle, core)
+            .and_then(|id| self.scheduler.core_mask(id))
+        else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        vcpu.set_reg(Reg::x(1), ideal as u32 as u64)?;
+        vcpu.set_reg(Reg::x(2), mask)?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
     fn set_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let mut ideal = vcpu.reg(Reg::x(1))? as u32 as i32;
@@ -2134,11 +2154,13 @@ impl<M: UserMemory> Kernel<M> {
         };
         let new_core = match ideal {
             IDEAL_CORE_NO_UPDATE => {
-                let current = self.scheduler.core(id).unwrap();
-                if mask & 1 << current == 0 {
+                // Eden KThread::SetCoreMask keeps the ideal core.
+                let (kept, _) = self.scheduler.core_mask(id).unwrap();
+                if kept < 0 || mask & 1 << kept == 0 {
                     return reply(vcpu, RESULT_INVALID_COMBINATION);
                 }
-                current
+                ideal = kept;
+                kept as usize
             }
             IDEAL_CORE_DONT_CARE => {
                 let current = self.scheduler.core(id).unwrap();
@@ -2152,7 +2174,7 @@ impl<M: UserMemory> Kernel<M> {
             ideal => ideal as usize,
         };
         self.move_thread(id, new_core);
-        self.scheduler.set_affinity(id, mask);
+        self.scheduler.set_affinity(id, ideal, mask);
         reply(vcpu, RESULT_SUCCESS)
     }
 
@@ -2627,6 +2649,7 @@ impl<M: UserMemory> Kernel<M> {
             // numbers its cores as the cores of the NPDM.
             SVC_GET_CURRENT_PROCESSOR_NUMBER => reply(vcpu, core as u32)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
+            SVC_GET_THREAD_CORE_MASK => self.get_thread_core_mask(vcpu, core)?,
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),

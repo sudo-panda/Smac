@@ -1768,6 +1768,7 @@ guest_program!(
 // A thread S of priority 0x20 spins on core 1 until a flag at heap + 8 is
 // set. Then svcSetThreadCoreMask of the main thread (core 0) with no ideal
 // core (-1) and the cores 1 and 2: on core 1, S would never let it run.
+// svcGetThreadCoreMask then gives the ideal core -1 and the mask.
 // Then a thread of priority 0x3f on core 0 sets a flag, while the main
 // thread spins until it sees the flag. Then it sets the flag of S.
 guest_program!(
@@ -1788,6 +1789,12 @@ guest_program!(
     "    mov  x2, #0b110",
     "    svc  #0x0f",
     "    mov  x20, x0",
+    "    movz x2, #0xffff, lsl #16",
+    "    movk x2, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x0e",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x23, x2",
     "    adr  x1, 2f",
     "    mov  x2, x19",
     "    add  x3, x19, #0x10, lsl #12",
@@ -3418,7 +3425,8 @@ mod needs_vm {
     #[test]
     fn a_thread_without_an_ideal_core_moves_into_its_mask() {
         let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
-        assert_eq!(run.result.unwrap().x[20], 0);
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..24], [0, 0, 0xffff_ffff, 0b110]);
     }
 
     /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,
