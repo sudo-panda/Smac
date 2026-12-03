@@ -355,6 +355,29 @@ const GLOBAL_BASE_INSTANCE_INDEX: u32 = 0x1438 / 4;
 const CT_SELECT: u32 = 0x121c / 4;
 const VIEWPORT_SCALE_X: u32 = 0xa00 / 4;
 const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
+/// The blend methods of AMPERE_B (clc797.h), in words:
+/// SET_BLEND_STATE_PER_TARGET, SET_BLEND_CONST_RED (GREEN, BLUE and ALPHA
+/// follow), SET_BLEND_SEPARATE_FOR_ALPHA, the common equation
+/// (SET_BLEND_COLOR_OP, _COLOR_SOURCE_COEFF, _COLOR_DEST_COEFF, _ALPHA_OP,
+/// _ALPHA_SOURCE_COEFF and _ALPHA_DEST_COEFF), SET_BLEND(i),
+/// SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j) (the equation of target j
+/// follows it in the same order, 8 words a target), SET_CT_WRITE(i) and
+/// SET_SINGLE_CT_WRITE_CONTROL.
+const BLEND_STATE_PER_TARGET: u32 = 0x12e4 / 4;
+const BLEND_CONST_RED: u32 = 0x131c / 4;
+const BLEND_SEPARATE_FOR_ALPHA: u32 = 0x133c / 4;
+const BLEND_EQUATION: [u32; 6] = [
+    0x1340 / 4,
+    0x1344 / 4,
+    0x1348 / 4,
+    0x134c / 4,
+    0x1350 / 4,
+    0x1358 / 4,
+];
+const BLEND: u32 = 0x1360 / 4;
+const BLEND_PER_TARGET: u32 = 0x1e00 / 4;
+const CT_WRITE: u32 = 0x1a00 / 4;
+const SINGLE_CT_WRITE_CONTROL: u32 = 0xf90 / 4;
 const VERTEX_ATTRIBUTE_A: u32 = 0x1160 / 4;
 const VERTEX_STREAM_SIZE_A: u32 = 0x600 / 4;
 const VERTEX_STREAM_A_FORMAT: u32 = 0x1c00 / 4;
@@ -848,7 +871,7 @@ impl Channel {
     /// The state of the draw at END on `subchannel` (clc797.h; Eden
     /// DrawManager::DrawEnd).
     fn draw_state(&self, subchannel: usize) -> Result<crate::metal_draw::DrawState, String> {
-        use crate::metal_draw::{DrawState, IndexBuffer, Stream};
+        use crate::metal_draw::{Blend, DrawState, IndexBuffer, Stream};
         let value = |method: u32| self.engine_value(subchannel, method);
         let float = |method: u32| f32::from_bits(value(method));
         let select = value(CT_SELECT);
@@ -903,8 +926,44 @@ impl Channel {
                 divisor: value(VERTEX_STREAM_A_FORMAT + 4 * j + 3),
             };
         }
+        let per_target = value(BLEND_STATE_PER_TARGET) & 1 == 1;
+        let single_write = value(SINGLE_CT_WRITE_CONTROL) & 1 == 1;
+        let blends = (0..targets.len() as u32)
+            .map(|n| {
+                let (separate, equation) = if per_target {
+                    let base = BLEND_PER_TARGET + 8 * n;
+                    (value(base), [1, 2, 3, 4, 5, 6].map(|i| value(base + i)))
+                } else {
+                    (value(BLEND_SEPARATE_FOR_ALPHA), BLEND_EQUATION.map(&value))
+                };
+                let [
+                    color_op,
+                    color_source,
+                    color_dest,
+                    mut alpha_op,
+                    mut alpha_source,
+                    mut alpha_dest,
+                ] = equation;
+                // Without SEPARATE_FOR_ALPHA, alpha blends as the color does.
+                if separate & 1 == 0 {
+                    (alpha_op, alpha_source, alpha_dest) = (color_op, color_source, color_dest);
+                }
+                Blend {
+                    enabled: value(BLEND + n) & 1 == 1,
+                    color_op,
+                    color_source,
+                    color_dest,
+                    alpha_op,
+                    alpha_source,
+                    alpha_dest,
+                    write: value(CT_WRITE + if single_write { 0 } else { n }),
+                }
+            })
+            .collect();
         Ok(DrawState {
             topology: value(BEGIN) & 0xffff,
+            blends,
+            blend_constant: [0, 1, 2, 3].map(|i| float(BLEND_CONST_RED + i)),
             first,
             count,
             base_vertex: value(GLOBAL_BASE_VERTEX_INDEX) as i32,
@@ -3134,6 +3193,18 @@ mod tests {
             header(1, 0, VERTEX_ARRAY_START, 2),
             0,
             3,
+            // Blending of target 0 with the common equation: ADD, ONE,
+            // ONE_MINUS_SRC_ALPHA, and alpha as the color (not separate).
+            header(1, 0, BLEND_EQUATION[0], 3),
+            0x8006,
+            0x4001,
+            0x4303,
+            header(1, 0, BLEND, 1),
+            1,
+            header(1, 0, CT_WRITE, 1),
+            0x1111,
+            header(1, 0, BLEND_CONST_RED, 1),
+            0.5_f32.to_bits(),
             header(1, 0, BEGIN, 1),
             4,
         ];
@@ -3163,6 +3234,20 @@ mod tests {
         );
         assert_eq!(state.attributes[0], 0x01 << 21 | 7 << 27);
         assert_eq!(state.base_instance, 0);
+        assert_eq!(
+            state.blends,
+            [crate::metal_draw::Blend {
+                enabled: true,
+                color_op: 0x8006,
+                color_source: 0x4001,
+                color_dest: 0x4303,
+                alpha_op: 0x8006,
+                alpha_source: 0x4001,
+                alpha_dest: 0x4303,
+                write: 0x1111,
+            }]
+        );
+        assert_eq!(state.blend_constant, [0.5, 0.0, 0.0, 0.0]);
         let stream = state.streams[0];
         assert_eq!(
             (stream.address, stream.stride, stream.enabled),

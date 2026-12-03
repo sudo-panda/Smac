@@ -19,13 +19,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDataType, MTLDevice,
-    MTLFunction, MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction,
-    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureSwizzle,
-    MTLTextureSwizzleChannels, MTLTextureType, MTLVertexDescriptor, MTLVertexFormat,
-    MTLVertexStepFunction, MTLViewport,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLColorWriteMask, MTLCommandBuffer,
+    MTLCommandEncoder, MTLCommandQueue, MTLDataType, MTLDevice, MTLFunction,
+    MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels,
+    MTLTextureType, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
 };
 
 use crate::metal_gpu::{MetalGpu, TargetDesc};
@@ -67,6 +68,23 @@ pub struct IndexBuffer {
     pub first: u32,
 }
 
+/// The blend state of a color target: SET_BLEND(i) ENABLE, the equation of
+/// SET_BLEND_COLOR_OP and the methods after it (or of the
+/// SET_BLEND_PER_TARGET methods), and SET_CT_WRITE (clc797.h). The ops and
+/// coefficients have the OGL or the D3D values of clc797.h.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Blend {
+    pub enabled: bool,
+    pub color_op: u32,
+    pub color_source: u32,
+    pub color_dest: u32,
+    pub alpha_op: u32,
+    pub alpha_source: u32,
+    pub alpha_dest: u32,
+    /// R_ENABLE 0:0, G_ENABLE 4:4, B_ENABLE 8:8 and A_ENABLE 12:12.
+    pub write: u32,
+}
+
 /// The state of a draw.
 #[derive(Clone, Debug)]
 pub struct DrawState {
@@ -81,6 +99,10 @@ pub struct DrawState {
     pub index_buffer: Option<IndexBuffer>,
     /// The color target of each attachment (SET_CT_SELECT order).
     pub targets: Vec<TargetDesc>,
+    /// The blend state of each attachment.
+    pub blends: Vec<Blend>,
+    /// SET_BLEND_CONST_RED, _GREEN, _BLUE and _ALPHA.
+    pub blend_constant: [f32; 4],
     /// Viewport 0: SET_VIEWPORT_SCALE_X/Y/Z and _OFFSET_X/Y/Z.
     pub viewport: [f32; 6],
     /// SET_VIEWPORT_Z_CLIP RANGE: true for -w..w.
@@ -337,6 +359,8 @@ impl MetalGpu {
             znear: f64::from(offset_z - scale_z),
             zfar: f64::from(offset_z + scale_z),
         });
+        let [red, green, blue, alpha] = state.blend_constant;
+        encoder.setBlendColorRed_green_blue_alpha(red, green, blue, alpha);
         let mut keep = Vec::new();
         for (stage, program, constant_buffers) in [
             (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
@@ -669,6 +693,7 @@ impl MetalGpu {
         for target in &state.targets {
             target.format.hash(&mut hasher);
         }
+        state.blends.hash(&mut hasher);
         for input in &vertex.translation.inputs {
             if let Input::Attribute(n) = input {
                 let attribute = state.attributes[*n as usize];
@@ -691,12 +716,15 @@ impl MetalGpu {
             let format = crate::metal_gpu::color_format(target.format)
                 .ok_or_else(|| error(format!("the color target format {:#x}", target.format)))?;
             // SAFETY: index below 8, the color attachments of a pipeline.
-            unsafe {
+            let attachment = unsafe {
                 descriptor
                     .colorAttachments()
                     .objectAtIndexedSubscript(index)
+            };
+            attachment.setPixelFormat(format);
+            if let Some(blend) = state.blends.get(index) {
+                set_blend(&attachment, blend)?;
             }
-            .setPixelFormat(format);
         }
         let layout = MTLVertexDescriptor::new();
         let first_stream = vertex.translation.buffer_slots as usize;
@@ -907,6 +935,81 @@ impl MetalGpu {
     }
 }
 
+/// The Metal operation of a blend op of clc797.h (SET_BLEND_COLOR_OP: OGL
+/// FUNC_ADD 0x8006 to MAX 0x8008, FUNC_SUBTRACT 0x800a and
+/// FUNC_REVERSE_SUBTRACT 0x800b, or D3D ADD 1 to MAX 5).
+fn blend_operation(op: u32) -> Option<MTLBlendOperation> {
+    Some(match op {
+        0x8006 | 1 => MTLBlendOperation::Add,
+        0x800a | 2 => MTLBlendOperation::Subtract,
+        0x800b | 3 => MTLBlendOperation::ReverseSubtract,
+        0x8007 | 4 => MTLBlendOperation::Min,
+        0x8008 | 5 => MTLBlendOperation::Max,
+        _ => return None,
+    })
+}
+
+/// The Metal factor of a blend coefficient of clc797.h
+/// (SET_BLEND_COLOR_SOURCE_COEFF: the OGL values and the D3D values).
+fn blend_factor(factor: u32) -> Option<MTLBlendFactor> {
+    Some(match factor {
+        0x4000 | 0x1 => MTLBlendFactor::Zero,
+        0x4001 | 0x2 => MTLBlendFactor::One,
+        0x4300 | 0x3 => MTLBlendFactor::SourceColor,
+        0x4301 | 0x4 => MTLBlendFactor::OneMinusSourceColor,
+        0x4302 | 0x5 => MTLBlendFactor::SourceAlpha,
+        0x4303 | 0x6 => MTLBlendFactor::OneMinusSourceAlpha,
+        0x4304 | 0x7 => MTLBlendFactor::DestinationAlpha,
+        0x4305 | 0x8 => MTLBlendFactor::OneMinusDestinationAlpha,
+        0x4306 | 0x9 => MTLBlendFactor::DestinationColor,
+        0x4307 | 0xa => MTLBlendFactor::OneMinusDestinationColor,
+        0x4308 | 0xb => MTLBlendFactor::SourceAlphaSaturated,
+        0xc001 | 0xe => MTLBlendFactor::BlendColor,
+        0xc002 | 0xf => MTLBlendFactor::OneMinusBlendColor,
+        0xc003 => MTLBlendFactor::BlendAlpha,
+        0xc004 => MTLBlendFactor::OneMinusBlendAlpha,
+        0xc900 | 0x10 => MTLBlendFactor::Source1Color,
+        0xc901 | 0x11 => MTLBlendFactor::OneMinusSource1Color,
+        0xc902 | 0x12 => MTLBlendFactor::Source1Alpha,
+        0xc903 | 0x13 => MTLBlendFactor::OneMinusSource1Alpha,
+        _ => return None,
+    })
+}
+
+/// Sets the blending and the write mask of `attachment` from `blend`.
+fn set_blend(
+    attachment: &MTLRenderPipelineColorAttachmentDescriptor,
+    blend: &Blend,
+) -> Result<(), RenderError> {
+    let mut mask = MTLColorWriteMask::None;
+    for (bit, channel) in [
+        (0, MTLColorWriteMask::Red),
+        (4, MTLColorWriteMask::Green),
+        (8, MTLColorWriteMask::Blue),
+        (12, MTLColorWriteMask::Alpha),
+    ] {
+        if blend.write >> bit & 1 == 1 {
+            mask |= channel;
+        }
+    }
+    attachment.setWriteMask(mask);
+    if !blend.enabled {
+        return Ok(());
+    }
+    let operation = |op| blend_operation(op).ok_or_else(|| error(format!("the blend op {op:#x}")));
+    let factor = |factor| {
+        blend_factor(factor).ok_or_else(|| error(format!("the blend coefficient {factor:#x}")))
+    };
+    attachment.setBlendingEnabled(true);
+    attachment.setRgbBlendOperation(operation(blend.color_op)?);
+    attachment.setSourceRGBBlendFactor(factor(blend.color_source)?);
+    attachment.setDestinationRGBBlendFactor(factor(blend.color_dest)?);
+    attachment.setAlphaBlendOperation(operation(blend.alpha_op)?);
+    attachment.setSourceAlphaBlendFactor(factor(blend.alpha_source)?);
+    attachment.setDestinationAlphaBlendFactor(factor(blend.alpha_dest)?);
+    Ok(())
+}
+
 /// TEXTURE_TYPE_TWO_D_ARRAY of the texture header (clb097tex.h).
 const TEXTURE_TYPE_TWO_D_ARRAY: u32 = 5;
 
@@ -1059,26 +1162,36 @@ mod tests {
         }
     }
 
-    /// A triangle that covers an 8 by 4 target, with a passthrough vertex
-    /// program and a pixel program of one color, fills the target with
-    /// that color.
-    #[test]
-    fn a_draw_fills_its_target_with_the_color_of_its_pixel_program() {
-        let mut gpu = match MetalGpu::new() {
-            Ok(gpu) => gpu,
+    /// The target of `draw_color`: 8 by 4 pixels of A8B8G8R8 UNORM.
+    const TARGET: TargetDesc = TargetDesc {
+        address: 0x10_0000,
+        width: 8,
+        height: 4,
+        format: 0xd5,
+    };
+
+    /// A Metal GPU, or None on a machine without a Metal device.
+    fn metal() -> Option<MetalGpu> {
+        match MetalGpu::new() {
+            Ok(gpu) => Some(gpu),
             Err(error) if error.to_string().contains("no Metal device") => {
                 eprintln!("skipped: this machine has no Metal device");
-                return;
+                None
             }
             Err(error) => panic!("{error}"),
-        };
+        }
+    }
+
+    /// Draws a triangle that covers `TARGET`, with a passthrough vertex
+    /// program and a pixel program of the color `rgba`, with `blend`, and
+    /// gives the pixels of the target.
+    fn draw_color(gpu: &mut MetalGpu, rgba: [f32; 4], blend: Blend) -> Vec<u8> {
         // The vertex program at 0x1000, the pixel program at 0x2000, and
         // three vertices of a position and an attribute at 0x3000.
         let mut memory = vec![0_u8; 0x4000];
         let vertex = vertex_passthrough();
         memory[0x1000..0x1000 + vertex.len()].copy_from_slice(&vertex);
-        let green = [0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits);
-        let pixel = pixel_constant(green);
+        let pixel = pixel_constant(rgba.map(f32::to_bits));
         memory[0x2000..0x2000 + pixel.len()].copy_from_slice(&pixel);
         let positions = [[-1.0_f32, -1.0], [3.0, -1.0], [-1.0, 3.0]];
         for (i, [x, y]) in positions.iter().enumerate() {
@@ -1103,12 +1216,7 @@ mod tests {
             instanced: false,
             divisor: 0,
         };
-        let target = TargetDesc {
-            address: 0x10_0000,
-            width: 8,
-            height: 4,
-            format: 0xd5,
-        };
+        let target = TARGET;
         let state = DrawState {
             topology: 4,
             first: 0,
@@ -1126,6 +1234,8 @@ mod tests {
             attributes,
             streams,
             texture_headers: 0,
+            blends: vec![blend],
+            blend_constant: [0.0; 4],
         };
         let mut read = |address: u64, bytes: &mut [u8]| {
             let at = address as usize;
@@ -1140,8 +1250,83 @@ mod tests {
         gpu.draw(&state, &mut read).unwrap();
         let (width, height, pixels) = gpu.read_rgba(target.address).unwrap().unwrap();
         assert_eq!((width, height), (8, 4));
-        for pixel in pixels.chunks(4) {
-            assert_eq!(pixel, [0, 0xff, 0, 0xff]);
-        }
+        pixels
+    }
+
+    /// The color of each pixel of `pixels`, which must all be the same.
+    fn one_color(pixels: &[u8]) -> [u8; 4] {
+        let first: [u8; 4] = pixels[..4].try_into().unwrap();
+        assert!(pixels.chunks(4).all(|pixel| pixel == first), "{pixels:?}");
+        first
+    }
+
+    /// Writes R, G, B and A, without blending.
+    const OPAQUE: Blend = Blend {
+        enabled: false,
+        color_op: 0,
+        color_source: 0,
+        color_dest: 0,
+        alpha_op: 0,
+        alpha_source: 0,
+        alpha_dest: 0,
+        write: 0x1111,
+    };
+
+    /// A triangle that covers an 8 by 4 target, with a passthrough vertex
+    /// program and a pixel program of one color, fills the target with
+    /// that color.
+    #[test]
+    fn a_draw_fills_its_target_with_the_color_of_its_pixel_program() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], OPAQUE);
+        assert_eq!(one_color(&pixels), [0, 0xff, 0, 0xff]);
+    }
+
+    /// On a red target, green blended with ADD and coefficients ONE and
+    /// ONE gives yellow; green with only the B and A write enables keeps
+    /// red.
+    #[test]
+    fn draws_blend_and_mask_their_writes() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+        let add = Blend {
+            enabled: true,
+            color_op: 0x8006,
+            color_source: 0x4001,
+            color_dest: 0x4001,
+            alpha_op: 0x8006,
+            alpha_source: 0x4001,
+            alpha_dest: 0x4000,
+            write: 0x1111,
+        };
+        gpu.clear(TARGET, red).unwrap();
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], add);
+        assert_eq!(one_color(&pixels), [0xff, 0xff, 0, 0xff]);
+        gpu.clear(TARGET, red).unwrap();
+        let masked = Blend {
+            write: 0x1100,
+            ..OPAQUE
+        };
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], masked);
+        assert_eq!(one_color(&pixels), [0xff, 0, 0, 0xff]);
+    }
+
+    /// The blend ops and coefficients have their OGL and D3D values.
+    #[test]
+    fn blend_values_map_to_metal() {
+        assert_eq!(blend_operation(0x8006), Some(MTLBlendOperation::Add));
+        assert_eq!(blend_operation(3), Some(MTLBlendOperation::ReverseSubtract));
+        assert_eq!(blend_operation(0x8009), None);
+        assert_eq!(
+            blend_factor(0x4303),
+            Some(MTLBlendFactor::OneMinusSourceAlpha)
+        );
+        assert_eq!(blend_factor(0x6), Some(MTLBlendFactor::OneMinusSourceAlpha));
+        assert_eq!(blend_factor(0xc001), Some(MTLBlendFactor::BlendColor));
+        assert_eq!(blend_factor(0x4400), None);
     }
 }
