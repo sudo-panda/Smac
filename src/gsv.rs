@@ -619,30 +619,55 @@ impl GraphicsSupervisor {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        let (Some(id), Some(address), Some(size), Some(_), Some(_)) = (
+        if request.data.len() < 0x20 {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                request.data.len()
+            )));
+        }
+        self.bind_native_memory("GraphicsSupervisor 423", context, request)
+    }
+
+    /// Command 114 (BindNativeMemory in Lichii, CreateNativeMemoryBlock in
+    /// Eglantine): as command 423, without the GPU accessible memory
+    /// (nx2_gsv.h, BindNativeMemory).
+    fn command_114(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        self.bind_native_memory("GraphicsSupervisor 114", context, request)
+    }
+
+    /// Binds the native memory of the u32 ID at offset 0 to the u64 address
+    /// at offset 4, with the u64 size at offset 12 if the memory has none
+    /// (Lichii nx2_gsv.h, BindMemory).
+    fn bind_native_memory(
+        &mut self,
+        call: &str,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(address), Some(size)) = (
             request.bytes::<4>(0).map(u32::from_le_bytes),
             request.bytes::<8>(4).map(u64::from_le_bytes),
             request.bytes::<8>(12).map(u64::from_le_bytes),
-            request.bytes::<4>(0x14),
-            request.bytes::<8>(0x18),
         ) else {
             return Err(Error::Unsupported(format!(
-                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                "{call} with {} bytes of input",
                 request.data.len()
             )));
         };
         let mut native = self.graphics.native.lock();
         let memory = native.memories.get_mut(&id).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "GraphicsSupervisor 423 with the unknown native memory {id}"
-            ))
+            Error::Unsupported(format!("{call} with the unknown native memory {id}"))
         })?;
         memory.address = Some(address);
         if memory.size == 0 {
             memory.size = size;
         }
         drop(native);
-        undocumented(context, "GraphicsSupervisor 423", Vec::new())
+        undocumented(context, call, Vec::new())
     }
 
     /// Command 429 (CreateNativeImage in Lichii): takes the preference of an
@@ -860,6 +885,11 @@ impl Service for GraphicsSupervisor {
             id: 101,
             name: "Unknown101",
             handler: GraphicsSupervisor::no_output,
+        },
+        Command {
+            id: 114,
+            name: "BindNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_114,
         },
         Command {
             id: 202,
@@ -4298,6 +4328,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
+        );
+        // Command 114 binds memory 1 with the input of 423 without its last
+        // 12 bytes.
+        let mut bind_114 = bind(1);
+        bind_114.data.truncate(0x14);
+        bind_114.command = 114;
+        bind_114.message_type = 16 + 114;
+        let reply = Session::invoke(&mut supervisor, &mut context, &bind_114).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&1].address,
+            Some(0x20_0400_0000)
         );
         // Command 429: pools of 3 and 1 images get the IDs 1 and 4.
         let image = |count: u32, memory: u32| {
