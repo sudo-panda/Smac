@@ -804,6 +804,56 @@ fn generated_msl_compiles_with_the_metal_compiler() {
     }
 }
 
+/// A vertex program with a subroutine: 0x80 MOV R10, 0x30 (the return
+/// point 0xb0, from the code start at 0x80); 0x90 CALL 0xc0; 0xa0 MOV R1,
+/// 1 (not reached); 0xb0 AST R0..R3; 0xc0 MOV R0, 0; 0xd0 MOV R2, 0; 0xe0
+/// MOV R3, 1.0; 0xf0 RET R10; 0x100 EXIT.
+fn vertex_call() -> Vec<u8> {
+    let header = HeaderBuilder::new(1).field(428, 4, 0xf);
+    let call = |offset: i64, target: i64| {
+        Builder::new(0x944)
+            .set(32, 82, ((target - offset - 16) as u64) & ((1 << 50) - 1))
+            .bit(86, true)
+            .set(87, 90, 7)
+    };
+    let ret = |offset: i64, reg: u8| {
+        Builder::new(0x950)
+            .set(24, 32, u64::from(reg))
+            .set(32, 82, ((0x80 - offset - 16) as u64) & ((1 << 50) - 1))
+            .bit(86, true)
+            .set(87, 90, 7)
+    };
+    program(
+        header,
+        &[
+            mov_imm(10, 0x30),
+            call(0x90, 0xc0),
+            mov_imm(1, 1),
+            ast(0, 0x70, 4),
+            mov_imm(0, 0),
+            mov_imm(2, 0),
+            mov_imm(3, 0x3f80_0000),
+            ret(0xf0, 10),
+        ],
+    )
+}
+
+#[test]
+fn calls_and_returns_branch_through_the_program_counter() {
+    let t = translated(Stage::Vertex, &vertex_call());
+    for text in [
+        "smac_pc = 0xc0u; continue;",
+        "smac_pc = uint(int(r10) + 128); continue;",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+    if metal_compiler()
+        && let Err(error) = compile_msl(&t.msl)
+    {
+        panic!("{error}\n{}", t.msl);
+    }
+}
+
 /// A renderer may declare integer attributes as integer vectors, and
 /// read scaled ones as floats: the MSL still compiles, because `smac_u`
 /// takes integer vectors as their bits.

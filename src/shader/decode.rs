@@ -1519,6 +1519,39 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 base: i64::from(offset) + 16 + rel,
             }
         }
+        // CALL.REL.NOINC: the program keeps the return offset in a register
+        // that RET reads, so the call is a branch to the byte offset in
+        // 32..82 from the next instruction (Lichii lower_to_maxwell.h,
+        // "CALL.REL.NOINC with R55 holding the return PC"); .NOINC at 86.
+        0x944 => {
+            let rel = word.signed_field(32, 82);
+            word.ignore(86, 87);
+            let cond = pred_src(word, 87, 90, false);
+            let target = u32::try_from(i64::from(offset) + 16 + rel)
+                .map_err(|_| format!("CALL target {rel:#x}"))?;
+            Op::Bra { target, cond }
+        }
+        // RET.REL.NODEC: a branch to the register in 24..32 plus the byte
+        // offset in 32..82 from the next instruction (Lichii, "RET.REL.NODEC
+        // epilogue restoring the call link"); BRXU: as BRX, with the
+        // uniform register in 24..30 ("Captured BRX / BRXU").
+        0x950 | 0x958 => {
+            let reg = if opcode == 0x958 {
+                Reg::Ugpr(word.field(24, 30) as u8)
+            } else {
+                gpr(word, 24)
+            };
+            let rel = word.signed_field(32, 82);
+            word.ignore(86, 87);
+            let cond = pred_src(word, 87, 90, false);
+            if !cond.is_true() {
+                return Err("RET or BRXU condition".into());
+            }
+            Op::Brx {
+                reg,
+                base: i64::from(offset) + 16 + rel,
+            }
+        }
         // EXIT: NAK `OpExit`, lines 4222 to 4236.
         0x94d => {
             expect(word, 84, 86, 0, "EXIT mode")?;
