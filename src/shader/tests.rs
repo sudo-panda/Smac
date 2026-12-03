@@ -306,6 +306,13 @@ fn pixel_gather() -> Vec<u8> {
                 .set(60, 62, 1)
                 .set(75, 77, 2),
             ipa(35, 0x3fc),
+            // FSWZADD R36, R4, R5, PPNN... (ops 0x1b: lane 0 a+b, 1 a-b,
+            // 2 b-a, 3 b).
+            Builder::new(0x822)
+                .set(16, 24, r(36))
+                .set(24, 32, r(4))
+                .set(32, 40, 0x1b)
+                .set(64, 72, r(5)),
             // IMAD.X R28, R4, R5, ~R6, P0.
             alu(0x024, 1, 28, 4)
                 .set(32, 40, r(5))
@@ -705,6 +712,7 @@ fn gathers_offsets_and_the_new_memory_forms() {
         "p1 = ((r4 >> 9u) & 1u) != 0u;",
         "r34 = smac_u(float(((r4 << 16u) >> 24u)));",
         "(smac_front_facing ? 0xffffffffu : 0u)",
+        "uint op = (27u >> ((3u - smac_quad_lane) * 2u)) & 3u;",
         "uint smac_quad_lane [[thread_index_in_quadgroup]]",
     ] {
         assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);

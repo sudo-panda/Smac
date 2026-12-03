@@ -800,6 +800,21 @@ impl<'a> Emitter<'a> {
                 };
                 self.assign(&mut out, *dst, v.into());
             }
+            Op::Fswzadd { dst, a, b, ops } => {
+                if self.stage != Stage::Pixel {
+                    return Err("FSWZADD outside the pixel stage".into());
+                }
+                self.quad_lane = true;
+                let (a, b) = (self.reg(*a), self.reg(*b));
+                out.push(format!("float a = smac_f({a}), b = smac_f({b});"));
+                out.push(format!(
+                    "uint op = ({ops}u >> ((3u - smac_quad_lane) * 2u)) & 3u;"
+                ));
+                out.push(
+                    "float v = op == 0u ? a + b : op == 1u ? a - b : op == 2u ? b - a : b;".into(),
+                );
+                self.assign(&mut out, *dst, "smac_u(v)".into());
+            }
             Op::R2p { src, mask, byte } => {
                 let src = self.reg(*src);
                 for i in 0..7u8 {

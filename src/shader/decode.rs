@@ -442,6 +442,14 @@ pub enum Op {
         sat: bool,
         f32: bool,
     },
+    /// FSWZADD: for quad lane i, op i of `ops` (2 bits each, lane 0 in
+    /// bits 7..6): 0 a + b, 1 a - b, 2 b - a, 3 b.
+    Fswzadd {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        ops: u8,
+    },
     /// R2P: predicate i, for each bit i of `mask`, from bit i of byte
     /// `byte` of `src`.
     R2p {
@@ -1426,6 +1434,17 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 mode,
                 in_bounds,
             }
+        }
+        // FSWZADD: NAK `OpFSwzAdd`, lines 1132 to 1165 (A at 24..32, B at
+        // 64..72, the lane ops at 32..40); .NDV at 77 and the rounding and
+        // FTZ at 78..81 do not change the sum here.
+        0x822 => {
+            let dst = dst(word);
+            let a = gpr(word, 24);
+            let b = gpr(word, 64);
+            let ops = word.field(32, 40) as u8;
+            word.ignore(77, 81);
+            Op::Fswzadd { dst, a, b, ops }
         }
         // R2P with an immediate mask: Lichii lower_to_maxwell.h ("R2P PR,
         // register, immediate mask, byte select (76-77)").
