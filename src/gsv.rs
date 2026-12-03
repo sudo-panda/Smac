@@ -396,6 +396,26 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 901", Vec::new())
     }
 
+    /// Command 1001: the SDK sends it before 1002, as it sends 901 before
+    /// 902 (NX2_NOTES.md row 105). Lichii and Eglantine
+    /// (CreateVideoEncoderContext) give success without output (nx2_gsv.h,
+    /// Stub).
+    fn command_1001(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 1001", Vec::new())
+    }
+
+    /// Command 1002: a copy handle to a new video session, the creator
+    /// session of the video encoder in Lichii and Eglantine (nx2_gsv.h,
+    /// OpenVideoSession).
+    fn command_1002(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 1002",
+            "a video session",
+            Box::new(VideoSession),
+        )
+    }
+
     /// Commands 902, 905 and 906 (OpenVideoDecoderSession in Lichii): a
     /// copy handle to a new TIPC session of the video decoder. Lichii and
     /// Eglantine give the same session for the three (nx2_gsv.h,
@@ -788,6 +808,16 @@ impl Service for GraphicsSupervisor {
             id: 906,
             name: "OpenVideoDecoderSessionWithVersion (Lichii's name)",
             handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 1001,
+            name: "Unknown1001",
+            handler: GraphicsSupervisor::command_1001,
+        },
+        Command {
+            id: 1002,
+            name: "Unknown1002",
+            handler: GraphicsSupervisor::command_1002,
         },
         Command {
             id: 204,
@@ -3043,7 +3073,15 @@ mod tests {
             context.objects.pop().unwrap().service_name(),
             "VideoSession"
         );
-        assert_eq!(context.warnings.len(), 5);
+        // The video encoder: 1001 before 1002, as 901 before 902.
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1001)).unwrap();
+        assert_eq!(reply, Reply::default());
+        Session::invoke(&mut supervisor, &mut context, &tipc(1002)).unwrap();
+        assert_eq!(
+            context.objects.pop().unwrap().service_name(),
+            "VideoSession"
+        );
+        assert_eq!(context.warnings.len(), 7);
     }
 
     /// The second session shares the events of the IDs.
