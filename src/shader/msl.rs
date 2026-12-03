@@ -680,20 +680,32 @@ impl<'a> Emitter<'a> {
                 shift,
                 high,
                 neg,
+                carry,
+                overflow,
             } => {
                 let (a, b) = (self.int(a)?, self.int(b)?);
-                let v = if *high {
-                    if *neg {
-                        return Err("LEA.HI with a negated product".into());
-                    }
+                let shifted = if *high {
                     let c = self.int(c)?;
-                    format!("(uint((((ulong({c}) << 32) | ulong({a})) << {shift}) >> 32) + {b})")
-                } else if *neg {
-                    format!("((0u - ({a} << {shift})) + {b})")
+                    format!("uint((((ulong({c}) << 32) | ulong({a})) << {shift}) >> 32)")
                 } else {
-                    format!("(({a} << {shift}) + {b})")
+                    format!("({a} << {shift})")
                 };
-                self.assign(&mut out, *dst, v);
+                // The carry out is that of the 64-bit sum: the negation of
+                // LEA adds !x + 1, whose carry counts too (NAK `OpLea`).
+                let term = match (neg, carry.is_some()) {
+                    (false, _) => format!("ulong({shifted})"),
+                    (true, false) => format!("(ulong(~{shifted}) + 1ul)"),
+                    (true, true) => format!("ulong(~{shifted})"),
+                };
+                let carry_in = match carry {
+                    Some(pred) => format!(" + ulong({} ? 1u : 0u)", self.pred(*pred)),
+                    None => String::new(),
+                };
+                out.push(format!("ulong v = {term} + ulong({b}){carry_in};"));
+                self.assign(&mut out, *dst, "uint(v)".into());
+                if let Some(p) = self.pred_dst(*overflow) {
+                    out.push(format!("{p} = (v >> 32) != 0ul;"));
+                }
             }
             Op::Prmt { dst, a, sel, b } => {
                 let (a, sel, b) = (self.int(a)?, self.int(sel)?, self.int(b)?);

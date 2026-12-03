@@ -328,6 +328,18 @@ fn pixel_many_operations() -> Vec<u8> {
             .set(64, 72, r(RZ))
             .set(75, 80, 2)
             .set(81, 84, 7),
+        // LEA R40, P3, R1, R2, 0x4; LEA.X R41, PT, R1, R2, RZ, 0x0, P3.
+        alu(0x011, 1, 40, 1)
+            .set(32, 40, r(2))
+            .set(64, 72, r(RZ))
+            .set(75, 80, 4)
+            .set(81, 84, 3),
+        alu(0x011, 1, 41, 1)
+            .set(32, 40, r(2))
+            .set(64, 72, r(RZ))
+            .bit(74, true)
+            .set(81, 84, 7)
+            .set(87, 90, 3),
         // R2UR UR6, R1; FADD R20, R1, UR6 (form 6); CS2R R22, SRZ.
         Builder::new(0x3c2)
             .set(16, 22, 6)
@@ -492,7 +504,9 @@ fn many_operations() {
         "r15 = smac_u(ceil(smac_f(r1)));",
         "r17 = uint(true ? min(int(r1), int(r2)) : max(int(r1), int(r2)));",
         "r18 = (!p2 ? r1 : r2);",
-        "r19 = ((r1 << 2) + r2);",
+        "ulong v = ulong((r1 << 2)) + ulong(r2);",
+        "p3 = (v >> 32) != 0ul;",
+        "ulong v = ulong((r1 << 0)) + ulong(r2) + ulong(p3 ? 1u : 0u);",
         "u6 = r1;",
         "r20 = smac_u((smac_f(r1) + smac_f(u6)));",
         "r22 = 0u;",

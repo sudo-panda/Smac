@@ -430,6 +430,10 @@ pub enum Op {
         ty: ShfType,
         high: bool,
     },
+    /// LEA: `dst` = (a << shift, or with `high` the high word of
+    /// (c:a) << shift) + b, with the carry `carry` (LEA.X) added and the
+    /// carry out written to `overflow`. `neg` negates the shifted value
+    /// (LEA) or inverts it (LEA.X), as NAK `OpLea` and `OpLeaX` fold.
     Lea {
         dst: Reg,
         a: Src,
@@ -438,6 +442,8 @@ pub enum Op {
         shift: u8,
         high: bool,
         neg: bool,
+        carry: Option<Pred>,
+        overflow: Pred,
     },
     Prmt {
         dst: Reg,
@@ -948,13 +954,17 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
             let a = alu.a(word, n);
             let (b, c) = alu.b_and_c(word, n, n)?;
             let neg = word.bit(72);
-            expect(word, 74, 75, 0, "LEA .X")?;
-            unused_carry(word)?;
+            // .X (bit 74) adds the carry predicate of 87..90 (NAK
+            // `OpLeaX`, lines 1983 to 2039).
+            let carry = if word.bit(74) {
+                Some(pred_src(word, 87, 90, alu.uniform))
+            } else {
+                unused_carry(word)?;
+                None
+            };
             let shift = word.field(75, 80) as u8;
             let high = word.bit(80);
-            if !pred_dst(word, 81, alu.uniform).is_discard() {
-                return Err("LEA predicate output".into());
-            }
+            let overflow = pred_dst(word, 81, alu.uniform);
             Op::Lea {
                 dst,
                 a,
@@ -963,6 +973,8 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
                 shift,
                 high,
                 neg,
+                carry,
+                overflow,
             }
         }
         // LOP3, ULOP3: NAK `OpLop3`, lines 2068 to 2126. With .PAND clear
