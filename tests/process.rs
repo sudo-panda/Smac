@@ -635,6 +635,58 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// Gets a session to smac:t, then sends it a CMIF Wait(20) request, which
+// waits 20 ms, and reads the counter before and after the request.
+guest_program!(
+    deferred_request,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF Wait(20): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    mov  w10, #11",
+    "    str  w10, [x9, #24]",
+    "    mov  w10, #20",
+    "    str  w10, [x9, #32]",
+    "    mrs  x22, cntvct_el0",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    mov  x23, x0             // the Result of the SVC",
+    "    mrs  x24, cntvct_el0",
+    "    sub  x24, x24, x22       // the counter ticks of the request",
+    "    ldr  w25, [x9, #24]      // the Result of the reply",
+    "    ldr  w26, [x9, #32]      // the output: the count of calls",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
 guest_program!(
     service_warning,
     "    adr  x1, 9f",
@@ -2975,6 +3027,23 @@ mod needs_vm {
         let run = run_nro(&nro(super::service_debug_text())).unwrap();
         run.result.unwrap();
         assert_eq!(run.debug_output, ["smac:t says 7"]);
+    }
+
+    /// A service that defers a request makes the thread wait, and then the
+    /// thread sends the request again: the reply comes after the wait, from
+    /// the second call, and the registers of the thread stay.
+    #[test]
+    fn a_deferred_request_waits_and_is_sent_again() {
+        let run = run_nro(&nro(super::deferred_request())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[23], 0);
+        assert_eq!(registers.x[25..27], [0, 2]);
+        // At least 20 ms of the 19.2 MHz counter, and less than 1 s.
+        assert!(
+            (384_000..19_200_000).contains(&registers.x[24]),
+            "{} ticks",
+            registers.x[24]
+        );
     }
 
     /// The warning of a service goes to the warnings of the kernel, not to

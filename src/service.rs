@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::EventId;
 use crate::hv::Error;
@@ -143,6 +143,14 @@ pub fn undocumented_from(
 pub const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
 
 /// What a service can ask the kernel to do.
+/// A request that waits (`Context::defer`): until `until`, if it is set,
+/// or until one of `events` is signaled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Deferral {
+    pub until: Option<Instant>,
+    pub events: Vec<EventId>,
+}
+
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its
     /// handle, or `None` if no service has the name. An error stops the
@@ -226,6 +234,24 @@ pub trait Context {
     /// Signals the event `id`: the threads that wait for it wake after the
     /// request.
     fn signal_event(&mut self, id: EventId);
+
+    /// The ID of the thread that sent the request.
+    fn thread(&self) -> u64 {
+        0
+    }
+
+    /// Makes the request wait: the kernel drops the reply of the service,
+    /// the thread that sent the request waits until `deferral.until` or
+    /// until one of `deferral.events` is signaled, and then sends the same
+    /// request again. A service that defers changes nothing else in the
+    /// request. This is how Horizon services reply late (for example a
+    /// present that waits for the vertical blank); the contexts of tests
+    /// cannot wait.
+    fn defer(&mut self, deferral: Deferral) -> Result<(), Error> {
+        Err(Error::Unsupported(format!(
+            "a request that waits ({deferral:?}) in a context that cannot wait"
+        )))
+    }
 
     /// Clears the event `id`.
     fn clear_event(&mut self, id: EventId);

@@ -793,6 +793,10 @@ struct Thread {
     /// True after svcCancelSynchronization of a thread that did not wait in
     /// svcWaitSynchronization: its next one gives Cancelled.
     wait_cancelled: bool,
+    /// True while the thread waits for a deferred request
+    /// (`Context::defer`): it sends the request again when it wakes, so
+    /// its wake leaves its registers as they are.
+    restarts: bool,
 }
 
 /// What a core does after an SVC.
@@ -1016,6 +1020,7 @@ impl<M: UserMemory> Kernel<M> {
             tls: MAIN_THREAD_TLS,
             handles: 1,
             wait_cancelled: false,
+            restarts: false,
         };
         let mut kernel = Kernel {
             memory,
@@ -2047,6 +2052,7 @@ impl<M: UserMemory> Kernel<M> {
             tls,
             handles: 1,
             wait_cancelled: false,
+            restarts: false,
         };
         self.threads.insert(id, thread);
         self.scheduler.add(id, priority as u8, core);
@@ -2282,9 +2288,11 @@ impl<M: UserMemory> Kernel<M> {
             else {
                 continue;
             };
-            let context = thread.context.as_mut().unwrap();
-            context.x[0] = RESULT_SUCCESS.into();
-            context.x[1] = index as u64;
+            if !std::mem::take(&mut thread.restarts) {
+                let context = thread.context.as_mut().unwrap();
+                context.x[0] = RESULT_SUCCESS.into();
+                context.x[1] = index as u64;
+            }
             thread.waits_for = None;
             thread.deadline = None;
             woken.push((thread.wait_order, waiter));
@@ -2529,7 +2537,10 @@ impl<M: UserMemory> Kernel<M> {
             // A condition variable wait can time out before or after the
             // signal, as in Eden (ThreadQueueImplForKConditionVariable-
             // WaitConditionVariable::CancelWait).
-            if thread.waits_for.take().is_some() || thread.arbitration.take().is_some() {
+            let restarts = std::mem::take(&mut thread.restarts);
+            if (thread.waits_for.take().is_some() || thread.arbitration.take().is_some())
+                && !restarts
+            {
                 thread.context.as_mut().unwrap().x[0] = RESULT_TIMED_OUT.into();
             }
             due.push((deadline, thread.wait_order, id));
@@ -2741,7 +2752,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_CANCEL_SYNCHRONIZATION => self.cancel_synchronization(vcpu, core)?,
             SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
-            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
+            SVC_SEND_SYNC_REQUEST => return self.send_sync_request(vcpu, core),
             _ => return Err(Error::UnimplementedSvc { number }),
         };
         Ok(match control {
@@ -2836,12 +2847,14 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
-    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let Some(&mut Object::Session(id)) = self.handles.get_mut(handle) else {
             vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
-            return Ok(Control::Continue);
+            return Ok(Next::Continue);
         };
+        let thread = self.scheduler.running(core).map_or(0, |id| id.0);
+        let mut deferral = None;
         let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
         let mut message = [0; MESSAGE_SIZE];
         self.memory.read(tls, &mut message)?;
@@ -2861,6 +2874,8 @@ impl<M: UserMemory> Kernel<M> {
             events: &mut self.events,
             debug_texts: &mut debug_texts,
             warnings: &mut warnings,
+            thread,
+            deferral: &mut deferral,
         };
         let outcome = self
             .sessions
@@ -2874,6 +2889,18 @@ impl<M: UserMemory> Kernel<M> {
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));
         }
+        if let Some(deferral) = deferral {
+            // The thread waits, and then runs the SVC again: its PC goes
+            // back to the `svc` instruction, and X0 keeps the handle.
+            let id = self.switch_out(vcpu, core, State::Waiting)?;
+            let thread = self.threads.get_mut(&id).unwrap();
+            let context = thread.context.as_mut().unwrap();
+            context.pc -= 4;
+            thread.restarts = true;
+            let events = deferral.events.into_iter().map(Waitable::Event).collect();
+            self.begin_wait(id, Some(events), deferral.until);
+            return Ok(Next::Switch);
+        }
         let result = match outcome {
             Outcome::Reply(reply) => {
                 self.memory.write(tls, reply.as_ref())?;
@@ -2885,7 +2912,7 @@ impl<M: UserMemory> Kernel<M> {
             Outcome::Closed => RESULT_PORT_REMOTE_CLOSED,
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
-        Ok(Control::Continue)
+        Ok(Next::Continue)
     }
 
     /// svcGetInfo RandomEntropy (11, Switchbrew SVC page): a handle of 0
@@ -3372,6 +3399,7 @@ mod tests {
             tls: 0,
             handles: 1,
             wait_cancelled: false,
+            restarts: false,
         };
         kernel.threads.insert(id, thread);
     }
