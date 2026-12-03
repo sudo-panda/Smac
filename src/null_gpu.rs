@@ -333,7 +333,29 @@ pub struct Channel {
     /// True while a macro runs: its methods come to `call`, and the MME did
     /// their MME DMA work.
     in_macro: bool,
+    /// True after DRAW_INDEX_BUFFER: the draw at END is indexed (Eden
+    /// DrawManager, draw_indexed).
+    indexed: bool,
 }
+
+/// END, DRAW_INDEX_BUFFER (the index count) and the other methods of a
+/// draw of AMPERE_B (clc797.h), in words.
+const END: u32 = 0x1614 / 4;
+const DRAW_INDEX_BUFFER: u32 = 0x17e0 / 4;
+const INDEX_BUFFER_A: u32 = 0x17c8 / 4;
+const INDEX_BUFFER_E: u32 = 0x17d8 / 4;
+const INDEX_BUFFER_F: u32 = 0x17dc / 4;
+const VERTEX_ARRAY_START: u32 = 0xd74 / 4;
+const DRAW_VERTEX_ARRAY: u32 = 0xd78 / 4;
+const GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434 / 4;
+const CT_SELECT: u32 = 0x121c / 4;
+const VIEWPORT_SCALE_X: u32 = 0xa00 / 4;
+const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
+const VERTEX_ATTRIBUTE_A: u32 = 0x1160 / 4;
+const VERTEX_STREAM_SIZE_A: u32 = 0x600 / 4;
+const VERTEX_STREAM_A_FORMAT: u32 = 0x1c00 / 4;
+const VERTEX_STREAM_INSTANCE_A: u32 = 0x1880 / 4;
+const TEX_HEADER_POOL_A: u32 = 0x1574 / 4;
 
 /// SET_CONSTANT_BUFFER_SELECTOR_B (ADDRESS_UPPER 7:0) and _C, and
 /// LOAD_CONSTANT_BUFFER_OFFSET (15:0) and LOAD_CONSTANT_BUFFER(0) to (15)
@@ -791,6 +813,110 @@ impl Channel {
         }
     }
 
+    /// END with the Metal GPU (metal_draw.rs): draws with the state of the
+    /// registers of `subchannel`. A draw that the Metal GPU cannot do is
+    /// skipped, with a warning for each reason once: the null GPU keeps
+    /// the memory, semaphores and sync points right, so only its pixels
+    /// are missing.
+    fn metal_draw(&self, subchannel: usize, mappings: &GpuMappings, memory: &mut dyn GpuMemory) {
+        let Some(gpu) = crate::metal_gpu::metal_gpu() else {
+            return;
+        };
+        let state = self.draw_state(subchannel);
+        let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut read = |at: u64, bytes: &mut [u8]| {
+            is_mapped(mappings, at, bytes.len() as u64)
+                && read_gpu_into(mappings, memory, at, bytes).is_ok()
+        };
+        let result = match state {
+            Ok(state) => gpu
+                .draw(&state, &mut read)
+                .map_err(|error| error.to_string()),
+            Err(why) => Err(why),
+        };
+        if let Err(why) = result
+            && gpu.first_warning(&why)
+        {
+            memory.warn(format!("the Metal GPU skips a draw: {why}"));
+        }
+    }
+
+    /// The state of the draw at END on `subchannel` (clc797.h; Eden
+    /// DrawManager::DrawEnd).
+    fn draw_state(&self, subchannel: usize) -> Result<crate::metal_draw::DrawState, String> {
+        use crate::metal_draw::{DrawState, IndexBuffer, Stream};
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let float = |method: u32| f32::from_bits(value(method));
+        let select = value(CT_SELECT);
+        let mut targets = Vec::new();
+        for n in 0..(select & 0xf) {
+            let target = self.color_target(subchannel, select >> (4 + 3 * n) & 7);
+            if target.format == 0 {
+                return Err(format!("color target {n} of {:#x} is disabled", select));
+            }
+            targets.push(target);
+        }
+        let mut programs = [None; 2];
+        for stage in 0..PIPELINES {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            let shader = value(base);
+            let address =
+                u64::from(value(base + 0x14 / 4) & 0xff) << 32 | u64::from(value(base + 0x18 / 4));
+            match (shader & 1, shader >> 4 & 0xf) {
+                (1, 1) => programs[0] = Some(address),
+                (1, 5) => programs[1] = Some(address),
+                (1, kind) => return Err(format!("the shader stage type {kind}")),
+                _ => {}
+            }
+        }
+        let [Some(vertex_program), Some(pixel_program)] = programs else {
+            return Err("a draw without a vertex or a pixel program".into());
+        };
+        let index_buffer = self.indexed.then(|| IndexBuffer {
+            address: u64::from(value(INDEX_BUFFER_A) & 0xff) << 32
+                | u64::from(value(INDEX_BUFFER_A + 1)),
+            size_log2: value(INDEX_BUFFER_E) & 3,
+            first: value(INDEX_BUFFER_F),
+        });
+        let (first, count) = if self.indexed {
+            (0, value(DRAW_INDEX_BUFFER))
+        } else {
+            (value(VERTEX_ARRAY_START), value(DRAW_VERTEX_ARRAY))
+        };
+        let mut streams = [Stream::default(); 16];
+        for (j, stream) in streams.iter_mut().enumerate() {
+            let j = j as u32;
+            let format = value(VERTEX_STREAM_A_FORMAT + 4 * j);
+            *stream = Stream {
+                address: u64::from(value(VERTEX_STREAM_A_FORMAT + 4 * j + 1) & 0xff) << 32
+                    | u64::from(value(VERTEX_STREAM_A_FORMAT + 4 * j + 2)),
+                size: u64::from(value(VERTEX_STREAM_SIZE_A + 2 * j) & 0xff) << 32
+                    | u64::from(value(VERTEX_STREAM_SIZE_A + 2 * j + 1)),
+                stride: format & 0xfff,
+                enabled: format >> 12 & 1 == 1,
+                instanced: value(VERTEX_STREAM_INSTANCE_A + j) & 1 == 1,
+            };
+        }
+        Ok(DrawState {
+            topology: value(BEGIN) & 0xffff,
+            first,
+            count,
+            base_vertex: value(GLOBAL_BASE_VERTEX_INDEX) as i32,
+            index_buffer,
+            targets,
+            viewport: [0, 1, 2, 3, 4, 5].map(|i| float(VIEWPORT_SCALE_X + i)),
+            depth_minus_one_to_one: value(VIEWPORT_Z_CLIP) & 1 == 0,
+            vertex_program,
+            pixel_program,
+            vertex_constant_buffers: self.constant_buffers[0].to_vec(),
+            pixel_constant_buffers: self.constant_buffers[4].to_vec(),
+            attributes: std::array::from_fn(|i| value(VERTEX_ATTRIBUTE_A + i as u32)),
+            streams,
+            texture_headers: u64::from(value(TEX_HEADER_POOL_A) & 0xff) << 32
+                | u64::from(value(TEX_HEADER_POOL_A + 1)),
+        })
+    }
+
     /// CLEAR_SURFACE with the Metal GPU (metal_gpu.rs): R, G, B and A
     /// ENABLE at 5:2 and MRT_SELECT at 9:6 (clc797.h). Depth and stencil
     /// clears, and clears of some of the channels, give an error.
@@ -917,6 +1043,15 @@ impl Channel {
             }
             (AMPERE_B, BEGIN) => {
                 self.capture_draw(subchannel, mappings, memory);
+                Ok(())
+            }
+            (AMPERE_B, DRAW_INDEX_BUFFER) => {
+                self.indexed = true;
+                Ok(())
+            }
+            (AMPERE_B, END) => {
+                self.metal_draw(subchannel, mappings, memory);
+                self.indexed = false;
                 Ok(())
             }
             (AMPERE_B, CLEAR_SURFACE) => {
@@ -2936,6 +3071,89 @@ mod tests {
             channel.color_targets(0, "draw"),
             "draw: 2 color targets; 0x100002000 1280x720 format 0xd5; 0x200000000 1280x720 \
              format 0xd5"
+        );
+    }
+
+    /// The state of a draw comes from the methods: its topology and
+    /// vertices, color targets, viewport, programs and vertex streams. A
+    /// draw without a pixel program gives an error.
+    #[test]
+    fn a_draw_takes_its_state_from_the_methods() {
+        let program = |stage: u32, kind: u32, address: u32| {
+            [
+                header(1, 0, PIPELINE_SHADER + stage * PIPELINE_STRIDE, 1),
+                1 | kind << 4,
+                header(
+                    1,
+                    0,
+                    PIPELINE_SHADER + stage * PIPELINE_STRIDE + 0x14 / 4,
+                    2,
+                ),
+                1,
+                address,
+            ]
+        };
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            // One color target: target 2.
+            header(1, 0, CT_SELECT, 1),
+            1 | 2 << 4,
+            header(1, 0, (0x800 + 2 * 0x40) / 4, 5),
+            1,
+            0x8000,
+            8,
+            4,
+            0xd5,
+            header(1, 0, VIEWPORT_SCALE_X, 6),
+            4.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            0.5_f32.to_bits(),
+            4.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            0.5_f32.to_bits(),
+            // Stream 0: stride 32, enabled, at GPU 0x1_0000_3000.
+            header(1, 0, VERTEX_STREAM_A_FORMAT, 3),
+            32 | 1 << 12,
+            1,
+            0x3000,
+            header(1, 0, VERTEX_ATTRIBUTE_A, 1),
+            0x01 << 21 | 7 << 27,
+            header(1, 0, VERTEX_ARRAY_START, 2),
+            0,
+            3,
+            header(1, 0, BEGIN, 1),
+            4,
+        ];
+        words.extend(program(1, 1, 0x1000));
+        let without_pixel = words.len();
+        words.extend(program(5, 5, 0x2000));
+        let mut channel = Channel::default();
+        let (mappings, mut memory, entry) = setup(&words[..without_pixel]);
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(
+            channel.draw_state(0).err().as_deref(),
+            Some("a draw without a vertex or a pixel program")
+        );
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let state = channel.draw_state(0).unwrap();
+        assert_eq!((state.topology, state.first, state.count), (4, 0, 3));
+        assert!(state.index_buffer.is_none());
+        assert_eq!(state.targets.len(), 1);
+        assert_eq!(state.targets[0].address, 0x1_0000_8000);
+        assert_eq!(state.viewport, [4.0, 2.0, 0.5, 4.0, 2.0, 0.5]);
+        assert!(state.depth_minus_one_to_one);
+        assert_eq!(
+            (state.vertex_program, state.pixel_program),
+            (0x1_0000_1000, 0x1_0000_2000)
+        );
+        assert_eq!(state.attributes[0], 0x01 << 21 | 7 << 27);
+        let stream = state.streams[0];
+        assert_eq!(
+            (stream.address, stream.stride, stream.enabled),
+            (0x1_0000_3000, 32, true)
         );
     }
 

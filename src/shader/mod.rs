@@ -215,4 +215,4 @@ impl fmt::Display for ShaderError {
 impl std::error::Error for ShaderError {}
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

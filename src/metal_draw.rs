@@ -1,0 +1,886 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Draws of the 3D engine with Metal (metal_gpu.rs): the state of a draw,
+//! read from the registers of the null GPU, becomes a Metal render
+//! pipeline (the programs translated by `crate::shader`), its buffers and
+//! textures, and a draw into the color targets.
+//!
+//! This first version draws without depth, stencil and blending, with
+//! one default sampler, and with textures of mipmap level 0 that it uploads
+//! once from guest memory or takes from the color targets.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ptr::NonNull;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDataType, MTLDevice,
+    MTLFunction, MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLStoreAction, MTLTexture, MTLVertexDescriptor,
+    MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
+};
+
+use crate::metal_gpu::{MetalGpu, TargetDesc};
+use crate::renderer::RenderError;
+use crate::shader::{self, Input, Stage, TextureKind, Translation};
+use crate::texture_header::{Layout, TextureHeader};
+
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+/// Reads guest GPU memory: copies the bytes at a GPU address, and gives
+/// false if they are not mapped.
+pub type ReadGpu<'a> = dyn FnMut(u64, &mut [u8]) -> bool + 'a;
+
+/// The bytes of a program that a draw reads at most.
+const PROGRAM_BYTES: usize = 0x10000;
+
+/// A vertex stream: SET_VERTEX_STREAM_A_FORMAT (STRIDE 11:0, ENABLE 12),
+/// _LOCATION_A/B, SET_VERTEX_STREAM_SIZE_A/B and
+/// SET_VERTEX_STREAM_INSTANCE_A (clc797.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Stream {
+    pub address: u64,
+    pub size: u64,
+    pub stride: u32,
+    pub enabled: bool,
+    pub instanced: bool,
+}
+
+/// The index buffer of an indexed draw: SET_INDEX_BUFFER_A/B (address),
+/// E (INDEX_SIZE 1:0: 0 one byte, 1 two, 2 four) and F (first).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexBuffer {
+    pub address: u64,
+    pub size_log2: u32,
+    pub first: u32,
+}
+
+/// The state of a draw.
+#[derive(Clone, Debug)]
+pub struct DrawState {
+    /// BEGIN OP (clc797.h): 0 points, 1 lines, 3 line strip, 4 triangles,
+    /// 5 triangle strip, ...
+    pub topology: u32,
+    pub first: u32,
+    pub count: u32,
+    pub base_vertex: i32,
+    pub index_buffer: Option<IndexBuffer>,
+    /// The color target of each attachment (SET_CT_SELECT order).
+    pub targets: Vec<TargetDesc>,
+    /// Viewport 0: SET_VIEWPORT_SCALE_X/Y/Z and _OFFSET_X/Y/Z.
+    pub viewport: [f32; 6],
+    /// SET_VIEWPORT_Z_CLIP RANGE: true for -w..w.
+    pub depth_minus_one_to_one: bool,
+    /// The program addresses of the vertex and pixel stages.
+    pub vertex_program: u64,
+    pub pixel_program: u64,
+    /// The constant buffers of the vertex (bind group 0) and pixel (bind
+    /// group 4) stages, by slot.
+    pub vertex_constant_buffers: Vec<Option<(u64, u32)>>,
+    pub pixel_constant_buffers: Vec<Option<(u64, u32)>>,
+    /// SET_VERTEX_ATTRIBUTE_A(0) to (31).
+    pub attributes: [u32; 32],
+    pub streams: [Stream; 16],
+    /// SET_TEX_HEADER_POOL_A/B: the address of the texture headers.
+    pub texture_headers: u64,
+}
+
+/// A translated and compiled program.
+pub(crate) struct Program {
+    translation: Translation,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+}
+
+/// The caches of the draws, which `MetalGpu` keeps.
+#[derive(Default)]
+pub(crate) struct DrawCaches {
+    programs: HashMap<(u64, u64), Result<std::rc::Rc<Program>, String>>,
+    pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    textures: HashMap<(u64, [u32; 8]), Texture>,
+    sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    /// The warnings of skipped draws, each once.
+    warned: std::collections::HashSet<String>,
+}
+
+fn error(what: impl Into<String>) -> RenderError {
+    RenderError::new(what)
+}
+
+/// `size` bytes at `address`; pages that are not mapped read as 0.
+fn read_bytes(read: &mut ReadGpu<'_>, address: u64, size: usize) -> Vec<u8> {
+    const PAGE: u64 = 0x1000;
+    let mut bytes = vec![0; size];
+    let mut done = 0;
+    while done < size {
+        let at = address + done as u64;
+        let piece = ((PAGE - at % PAGE) as usize).min(size - done);
+        let _ = read(at, &mut bytes[done..done + piece]);
+        done += piece;
+    }
+    bytes
+}
+
+/// The Metal vertex format of SET_VERTEX_ATTRIBUTE_A COMPONENT_BIT_WIDTHS
+/// (26:21) and NUMERICAL_TYPE (29:27) (clc797.h), for the float inputs of
+/// the translated programs.
+fn vertex_format(widths: u32, numerical: u32) -> Option<MTLVertexFormat> {
+    const FLOAT: u32 = 7;
+    const UNORM: u32 = 2;
+    const SNORM: u32 = 1;
+    Some(match (widths, numerical) {
+        (0x01, FLOAT) => MTLVertexFormat::Float4,
+        (0x02, FLOAT) => MTLVertexFormat::Float3,
+        (0x04, FLOAT) => MTLVertexFormat::Float2,
+        (0x12, FLOAT) => MTLVertexFormat::Float,
+        (0x03, FLOAT) => MTLVertexFormat::Half4,
+        (0x0f, FLOAT) => MTLVertexFormat::Half2,
+        (0x1b, FLOAT) => MTLVertexFormat::Half,
+        (0x0a | 0x2f, UNORM) => MTLVertexFormat::UChar4Normalized,
+        (0x0a | 0x2f, SNORM) => MTLVertexFormat::Char4Normalized,
+        (0x03, UNORM) => MTLVertexFormat::UShort4Normalized,
+        (0x03, SNORM) => MTLVertexFormat::Short4Normalized,
+        (0x0f, UNORM) => MTLVertexFormat::UShort2Normalized,
+        (0x0f, SNORM) => MTLVertexFormat::Short2Normalized,
+        (0x18, UNORM) => MTLVertexFormat::UChar2Normalized,
+        (0x1d, UNORM) => MTLVertexFormat::UCharNormalized,
+        (0x30, UNORM) => MTLVertexFormat::UInt1010102Normalized,
+        _ => return None,
+    })
+}
+
+/// The Metal primitive type of a BEGIN OP, for the topologies that Metal
+/// has.
+fn primitive_type(topology: u32) -> Option<MTLPrimitiveType> {
+    Some(match topology {
+        0 => MTLPrimitiveType::Point,
+        1 => MTLPrimitiveType::Line,
+        3 => MTLPrimitiveType::LineStrip,
+        4 => MTLPrimitiveType::Triangle,
+        5 => MTLPrimitiveType::TriangleStrip,
+        _ => return None,
+    })
+}
+
+/// The Metal format and the bytes and texels of a block of a texture
+/// header's format, for the formats that Smac uploads: (format, bytes per
+/// block, block width, block height). COMPONENTS and DATA_TYPE values are
+/// those of clb097tex.h.
+fn texture_format(header: &TextureHeader) -> Option<(MTLPixelFormat, usize, usize, usize)> {
+    const UNORM: u32 = 2;
+    let unorm = header.data_types == [UNORM; 4];
+    let srgb = header.srgb;
+    let pick = |linear, srgb_format| if srgb { srgb_format } else { linear };
+    Some(match header.components {
+        0x08 if unorm => (
+            pick(MTLPixelFormat::RGBA8Unorm, MTLPixelFormat::RGBA8Unorm_sRGB),
+            4,
+            1,
+            1,
+        ),
+        0x1d if header.data_types[0] == UNORM => (MTLPixelFormat::R8Unorm, 1, 1, 1),
+        0x18 if header.data_types[0] == UNORM => (MTLPixelFormat::RG8Unorm, 2, 1, 1),
+        0x24 => (
+            pick(MTLPixelFormat::BC1_RGBA, MTLPixelFormat::BC1_RGBA_sRGB),
+            8,
+            4,
+            4,
+        ),
+        0x25 => (
+            pick(MTLPixelFormat::BC2_RGBA, MTLPixelFormat::BC2_RGBA_sRGB),
+            16,
+            4,
+            4,
+        ),
+        0x26 => (
+            pick(MTLPixelFormat::BC3_RGBA, MTLPixelFormat::BC3_RGBA_sRGB),
+            16,
+            4,
+            4,
+        ),
+        0x27 => (MTLPixelFormat::BC4_RUnorm, 8, 4, 4),
+        0x28 => (MTLPixelFormat::BC5_RGUnorm, 16, 4, 4),
+        0x17 => (
+            pick(
+                MTLPixelFormat::BC7_RGBAUnorm,
+                MTLPixelFormat::BC7_RGBAUnorm_sRGB,
+            ),
+            16,
+            4,
+            4,
+        ),
+        0x40 => (
+            pick(MTLPixelFormat::ASTC_4x4_LDR, MTLPixelFormat::ASTC_4x4_sRGB),
+            16,
+            4,
+            4,
+        ),
+        0x42 => (
+            pick(MTLPixelFormat::ASTC_6x6_LDR, MTLPixelFormat::ASTC_6x6_sRGB),
+            16,
+            6,
+            6,
+        ),
+        0x44 => (
+            pick(MTLPixelFormat::ASTC_8x8_LDR, MTLPixelFormat::ASTC_8x8_sRGB),
+            16,
+            8,
+            8,
+        ),
+        _ => return None,
+    })
+}
+
+/// Sets a vertex attribute: its format, its byte offset in the vertex and
+/// its buffer slot.
+fn set_attribute(
+    attribute: &objc2_metal::MTLVertexAttributeDescriptor,
+    format: MTLVertexFormat,
+    offset: usize,
+    buffer: usize,
+) {
+    attribute.setFormat(format);
+    // SAFETY: the offset is below 2^14 (OFFSET 20:7) and the buffer slot
+    // below 31; Metal checks both when it makes the pipeline.
+    unsafe {
+        attribute.setOffset(offset);
+        attribute.setBufferIndex(buffer);
+    }
+}
+
+/// Sets the layout of a vertex buffer: its stride, step function and step
+/// rate.
+fn set_layout(
+    layout: &objc2_metal::MTLVertexBufferLayoutDescriptor,
+    stride: usize,
+    step: MTLVertexStepFunction,
+    rate: usize,
+) {
+    layout.setStepFunction(step);
+    // SAFETY: the stride is below 2^12 (STRIDE 11:0) and a multiple of 4
+    // or more; Metal checks it when it makes the pipeline.
+    unsafe {
+        layout.setStride(stride);
+        layout.setStepRate(rate);
+    }
+}
+
+impl MetalGpu {
+    /// Draws `state`, or gives why it cannot. `read` reads guest GPU memory.
+    pub fn draw(&mut self, state: &DrawState, read: &mut ReadGpu<'_>) -> Result<(), RenderError> {
+        if state.targets.is_empty() {
+            return Ok(());
+        }
+        let primitive = primitive_type(state.topology)
+            .ok_or_else(|| error(format!("the topology {}", state.topology)))?;
+        let vertex = self.program(Stage::Vertex, state.vertex_program, read)?;
+        let pixel = self.program(Stage::Pixel, state.pixel_program, read)?;
+        let flip_y = state.viewport[1] > 0.0;
+        let pipeline = self.pipeline(state, &vertex, &pixel, flip_y)?;
+        let textures = [
+            self.bound_textures(
+                &vertex.translation,
+                &state.vertex_constant_buffers,
+                state,
+                read,
+            )?,
+            self.bound_textures(
+                &pixel.translation,
+                &state.pixel_constant_buffers,
+                state,
+                read,
+            )?,
+        ];
+        let sampler = self.sampler()?;
+        let targets: Vec<_> = state
+            .targets
+            .iter()
+            .map(|&desc| self.target_texture(desc))
+            .collect::<Result<_, _>>()?;
+
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        for (index, texture) in targets.iter().enumerate() {
+            // SAFETY: Metal has 8 color attachments; SET_CT_SELECT has 8.
+            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+            attachment.setTexture(Some(texture));
+            attachment.setLoadAction(MTLLoadAction::Load);
+            attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        let buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| error("no command buffer"))?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        encoder.setRenderPipelineState(&pipeline);
+        let [scale_x, scale_y, scale_z, offset_x, offset_y, offset_z] = state.viewport;
+        let height = 2.0 * scale_y.abs();
+        encoder.setViewport(MTLViewport {
+            originX: f64::from(offset_x - scale_x.abs()),
+            originY: f64::from(offset_y - scale_y.abs()),
+            width: f64::from(2.0 * scale_x.abs()),
+            height: f64::from(height),
+            znear: f64::from(offset_z - scale_z),
+            zfar: f64::from(offset_z + scale_z),
+        });
+        let mut keep = Vec::new();
+        for (stage, program, constant_buffers) in [
+            (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
+            (Stage::Pixel, &pixel, &state.pixel_constant_buffers),
+        ] {
+            for (index, &slot) in program.translation.constant_buffers.iter().enumerate() {
+                let (address, size) = constant_buffers
+                    .get(slot as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or((0, 0));
+                let bytes = read_bytes(read, address, (size as usize).max(16));
+                let data = self.buffer(&bytes)?;
+                // SAFETY: the buffer outlives the command buffer (`keep`),
+                // and its index is a buffer slot of the function.
+                unsafe {
+                    match stage {
+                        Stage::Vertex => {
+                            encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, index)
+                        }
+                        Stage::Pixel => {
+                            encoder.setFragmentBuffer_offset_atIndex(Some(&data), 0, index)
+                        }
+                    }
+                }
+                keep.push(data);
+            }
+        }
+        for (stage, bound) in [Stage::Vertex, Stage::Pixel].into_iter().zip(&textures) {
+            for (slot, texture) in bound {
+                // SAFETY: the texture and sampler slots are those of the
+                // function.
+                unsafe {
+                    match stage {
+                        Stage::Vertex => {
+                            encoder.setVertexTexture_atIndex(Some(texture), *slot as usize);
+                            encoder.setVertexSamplerState_atIndex(Some(&sampler), *slot as usize);
+                        }
+                        Stage::Pixel => {
+                            encoder.setFragmentTexture_atIndex(Some(texture), *slot as usize);
+                            encoder.setFragmentSamplerState_atIndex(Some(&sampler), *slot as usize);
+                        }
+                    }
+                }
+            }
+        }
+        // The vertex streams of the attributes, at the buffer slots after
+        // those of the vertex function.
+        let first_stream = vertex.translation.buffer_slots as usize;
+        for stream in self.used_streams(state, &vertex.translation) {
+            let desc = state.streams[stream];
+            let bytes = read_bytes(read, desc.address, (desc.size as usize).max(16));
+            let data = self.buffer(&bytes)?;
+            // SAFETY: as for the constant buffers.
+            unsafe {
+                encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, first_stream + stream);
+            }
+            keep.push(data);
+        }
+        if let Some(zeros) = self.zero_attribute_needed(state, &vertex.translation) {
+            let data = self.buffer(&[0; 16])?;
+            // SAFETY: as for the constant buffers.
+            unsafe {
+                encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, first_stream + zeros);
+            }
+            keep.push(data);
+        }
+        match state.index_buffer {
+            None => {
+                // SAFETY: the pipeline's vertex descriptor reads the bound
+                // streams; Metal checks the counts.
+                unsafe {
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        primitive,
+                        state.first as usize,
+                        state.count as usize,
+                        1,
+                    );
+                }
+            }
+            Some(index) => {
+                let size = 1usize << index.size_log2;
+                let mut bytes = read_bytes(
+                    read,
+                    index.address + u64::from(index.first) * size as u64,
+                    state.count as usize * size,
+                );
+                let index_type = if size == 4 {
+                    MTLIndexType::UInt32
+                } else {
+                    if size == 1 {
+                        bytes = bytes
+                            .iter()
+                            .flat_map(|&i| u16::from(i).to_le_bytes())
+                            .collect();
+                    }
+                    MTLIndexType::UInt16
+                };
+                bytes.extend_from_slice(&[0; 4]);
+                let data = self.buffer(&bytes)?;
+                // SAFETY: the index buffer holds `count` indices.
+                unsafe {
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                        primitive,
+                        state.count as usize,
+                        index_type,
+                        &data,
+                        0,
+                        1,
+                        state.base_vertex as isize,
+                        0,
+                    );
+                }
+                keep.push(data);
+            }
+        }
+        encoder.endEncoding();
+        buffer.commit();
+        drop(keep);
+        Ok(())
+    }
+
+    /// A shared buffer with `bytes`.
+    fn buffer(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RenderError> {
+        let pointer = NonNull::from(bytes).cast();
+        // SAFETY: `bytes` is valid for its length; Metal copies it.
+        unsafe {
+            self.device.newBufferWithBytes_length_options(
+                pointer,
+                bytes.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| error(format!("no buffer of {} bytes", bytes.len())))
+    }
+
+    /// The translated and compiled program of `stage` at `address`.
+    fn program(
+        &mut self,
+        stage: Stage,
+        address: u64,
+        read: &mut ReadGpu<'_>,
+    ) -> Result<std::rc::Rc<Program>, RenderError> {
+        let bytes = read_bytes(read, address, PROGRAM_BYTES);
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let key = (address, hasher.finish());
+        if let Some(program) = self.draw_caches.programs.get(&key) {
+            return program.clone().map_err(error);
+        }
+        let program = shader::translate(stage, &bytes)
+            .map_err(|e| format!("the {stage:?} program at {address:#x}: {e}"))
+            .and_then(|translation| {
+                let options = objc2_metal::MTLCompileOptions::new();
+                options.setMathMode(objc2_metal::MTLMathMode::Safe);
+                self.device
+                    .newLibraryWithSource_options_error(
+                        &NSString::from_str(&translation.msl),
+                        Some(&options),
+                    )
+                    .map(|library| {
+                        std::rc::Rc::new(Program {
+                            translation,
+                            library,
+                        })
+                    })
+                    .map_err(|e| {
+                        format!(
+                            "the MSL of the {stage:?} program at {address:#x}: {}",
+                            e.localizedDescription()
+                        )
+                    })
+            });
+        self.draw_caches.programs.insert(key, program.clone());
+        program.map_err(error)
+    }
+
+    /// The function `smac_main` of `program`, with the function constants.
+    fn function(
+        program: &Program,
+        depth_minus_one_to_one: bool,
+        flip_y: bool,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, RenderError> {
+        let constants = MTLFunctionConstantValues::new();
+        for (index, value) in [depth_minus_one_to_one, flip_y].into_iter().enumerate() {
+            let value = objc2::runtime::Bool::new(value);
+            // SAFETY: a bool for the bool function constant at `index`.
+            unsafe {
+                constants.setConstantValue_type_atIndex(
+                    NonNull::from(&value).cast(),
+                    MTLDataType::Bool,
+                    index,
+                );
+            }
+        }
+        program
+            .library
+            .newFunctionWithName_constantValues_error(
+                &NSString::from_str(&program.translation.entry),
+                &constants,
+            )
+            .map_err(|e| error(format!("the function: {}", e.localizedDescription())))
+    }
+
+    /// The streams that the attributes of the vertex program read.
+    fn used_streams(&self, state: &DrawState, vertex: &Translation) -> Vec<usize> {
+        let mut streams: Vec<usize> = vertex
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::Attribute(n) => {
+                    let attribute = state.attributes[*n as usize];
+                    (attribute >> 6 & 1 == 0).then_some((attribute & 0x1f) as usize)
+                }
+                _ => None,
+            })
+            .filter(|&stream| stream < state.streams.len())
+            .collect();
+        streams.sort_unstable();
+        streams.dedup();
+        streams
+    }
+
+    /// The buffer slot (after the streams) of the zero buffer for inactive
+    /// attributes, if one is read.
+    fn zero_attribute_needed(&self, state: &DrawState, vertex: &Translation) -> Option<usize> {
+        vertex
+            .inputs
+            .iter()
+            .any(|input| {
+                matches!(input, Input::Attribute(n) if state.attributes[*n as usize] >> 6 & 1 == 1)
+            })
+            .then_some(state.streams.len())
+    }
+
+    /// The render pipeline of a draw.
+    fn pipeline(
+        &mut self,
+        state: &DrawState,
+        vertex: &Program,
+        pixel: &Program,
+        flip_y: bool,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, RenderError> {
+        let mut hasher = DefaultHasher::new();
+        // The programs live in the program cache, so their addresses name
+        // them.
+        (
+            vertex as *const Program as usize,
+            pixel as *const Program as usize,
+            flip_y,
+            state.depth_minus_one_to_one,
+        )
+            .hash(&mut hasher);
+        for target in &state.targets {
+            target.format.hash(&mut hasher);
+        }
+        for input in &vertex.translation.inputs {
+            if let Input::Attribute(n) = input {
+                let attribute = state.attributes[*n as usize];
+                attribute.hash(&mut hasher);
+                if let Some(stream) = state.streams.get((attribute & 0x1f) as usize) {
+                    (stream.stride, stream.instanced).hash(&mut hasher);
+                }
+            }
+        }
+        let key = hasher.finish();
+        if let Some(pipeline) = self.draw_caches.pipelines.get(&key) {
+            return Ok(pipeline.clone());
+        }
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        let vertex_function = Self::function(vertex, state.depth_minus_one_to_one, flip_y)?;
+        let pixel_function = Self::function(pixel, state.depth_minus_one_to_one, flip_y)?;
+        descriptor.setVertexFunction(Some(&vertex_function));
+        descriptor.setFragmentFunction(Some(&pixel_function));
+        for (index, target) in state.targets.iter().enumerate() {
+            let format = crate::metal_gpu::color_format(target.format)
+                .ok_or_else(|| error(format!("the color target format {:#x}", target.format)))?;
+            // SAFETY: index below 8, the color attachments of a pipeline.
+            unsafe {
+                descriptor
+                    .colorAttachments()
+                    .objectAtIndexedSubscript(index)
+            }
+            .setPixelFormat(format);
+        }
+        let layout = MTLVertexDescriptor::new();
+        let first_stream = vertex.translation.buffer_slots as usize;
+        let zero_slot = first_stream + state.streams.len();
+        for input in &vertex.translation.inputs {
+            let Input::Attribute(n) = *input else {
+                continue;
+            };
+            let attribute = state.attributes[n as usize];
+            // SAFETY: n is below 32, the attributes of a descriptor.
+            let out = unsafe { layout.attributes().objectAtIndexedSubscript(n as usize) };
+            if attribute >> 6 & 1 == 1 {
+                set_attribute(&out, MTLVertexFormat::Float4, 0, zero_slot);
+                continue;
+            }
+            let format = vertex_format(attribute >> 21 & 0x3f, attribute >> 27 & 7)
+                .ok_or_else(|| error(format!("the vertex attribute format {attribute:#x}")))?;
+            set_attribute(
+                &out,
+                format,
+                (attribute >> 7 & 0x3fff) as usize,
+                first_stream + (attribute & 0x1f) as usize,
+            );
+        }
+        for stream in self.used_streams(state, &vertex.translation) {
+            let desc = state.streams[stream];
+            // SAFETY: a buffer slot below 31.
+            let out = unsafe {
+                layout
+                    .layouts()
+                    .objectAtIndexedSubscript(first_stream + stream)
+            };
+            let step = if desc.instanced {
+                MTLVertexStepFunction::PerInstance
+            } else {
+                MTLVertexStepFunction::PerVertex
+            };
+            set_layout(&out, (desc.stride as usize).max(4), step, 1);
+        }
+        if self
+            .zero_attribute_needed(state, &vertex.translation)
+            .is_some()
+        {
+            // SAFETY: a buffer slot below 31.
+            let out = unsafe { layout.layouts().objectAtIndexedSubscript(zero_slot) };
+            set_layout(&out, 16, MTLVertexStepFunction::Constant, 0);
+        }
+        descriptor.setVertexDescriptor(Some(&layout));
+        let pipeline = self
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .map_err(|e| error(format!("the pipeline: {}", e.localizedDescription())))?;
+        self.draw_caches.pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    /// The texture of each texture binding of `translation`: its slot and
+    /// its texture.
+    fn bound_textures(
+        &mut self,
+        translation: &Translation,
+        constant_buffers: &[Option<(u64, u32)>],
+        state: &DrawState,
+        read: &mut ReadGpu<'_>,
+    ) -> Result<Vec<(u32, Texture)>, RenderError> {
+        let mut bound = Vec::new();
+        for binding in &translation.textures {
+            if binding.kind != TextureKind::D2 {
+                return Err(error(format!("the texture kind {:?}", binding.kind)));
+            }
+            let (address, _) = constant_buffers
+                .get(binding.cbuf as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| error(format!("constant buffer {} is not bound", binding.cbuf)))?;
+            let handle = u32::from_le_bytes(
+                read_bytes(read, address + u64::from(binding.offset), 4)
+                    .try_into()
+                    .unwrap(),
+            );
+            // The texture header index in bits 19:0 (Eden texture_cache,
+            // TexturePair: the sampler index is in bits 31:20).
+            let index = u64::from(handle & 0xf_ffff);
+            let words: [u32; 8] = read_bytes(read, state.texture_headers + index * 32, 32)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let texture = self.texture(&words, read)?;
+            bound.push((binding.slot, texture));
+        }
+        Ok(bound)
+    }
+
+    /// The texture of the texture header `words`: a color target at its
+    /// address, or a texture uploaded once from guest memory.
+    fn texture(
+        &mut self,
+        words: &[u32; 8],
+        read: &mut ReadGpu<'_>,
+    ) -> Result<Texture, RenderError> {
+        let header = TextureHeader::decode(words).map_err(error)?;
+        if let Some(texture) = self.target_at(header.address) {
+            return Ok(texture);
+        }
+        if let Some(texture) = self.draw_caches.textures.get(&(header.address, *words)) {
+            return Ok(texture.clone());
+        }
+        let (format, block_bytes, block_width, block_height) =
+            texture_format(&header).ok_or_else(|| {
+                error(format!(
+                    "the texture format {:#x} {:?}",
+                    header.components, header.data_types
+                ))
+            })?;
+        let blocks_wide = (header.width as usize).div_ceil(block_width);
+        let blocks_high = (header.height as usize).div_ceil(block_height);
+        let row_bytes = blocks_wide * block_bytes;
+        let linear = match header.layout {
+            Layout::BlockLinear { block_height_log2 } => {
+                let size =
+                    crate::tiling::block_linear_size(row_bytes, blocks_high, block_height_log2);
+                let tiled = read_bytes(read, header.address, size);
+                crate::tiling::deswizzle(&tiled, row_bytes, blocks_high, block_height_log2, true)
+            }
+            Layout::Pitch { pitch } => {
+                let pitch = pitch as usize;
+                let tiled = read_bytes(read, header.address, pitch * blocks_high);
+                tiled
+                    .chunks(pitch)
+                    .flat_map(|row| row[..row_bytes.min(row.len())].to_vec())
+                    .collect()
+            }
+        };
+        let texture = self.upload(format, header.width, header.height, &linear, row_bytes)?;
+        self.draw_caches
+            .textures
+            .insert((header.address, *words), texture.clone());
+        Ok(texture)
+    }
+
+    /// The default sampler: linear filtering, clamped to the edge.
+    fn sampler(&mut self) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, RenderError> {
+        if let Some(sampler) = &self.draw_caches.sampler {
+            return Ok(sampler.clone());
+        }
+        let descriptor = MTLSamplerDescriptor::new();
+        descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        descriptor.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        let sampler = self
+            .device
+            .newSamplerStateWithDescriptor(&descriptor)
+            .ok_or_else(|| error("no sampler"))?;
+        self.draw_caches.sampler = Some(sampler.clone());
+        Ok(sampler)
+    }
+
+    /// Notes that a draw was skipped for `why`, and gives true the first
+    /// time.
+    pub fn first_warning(&mut self, why: &str) -> bool {
+        self.draw_caches.warned.insert(why.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal_gpu::MetalGpu;
+    use crate::shader::tests::{pixel_constant, vertex_passthrough};
+
+    #[test]
+    fn vertex_formats_and_topologies_map_to_metal() {
+        assert_eq!(vertex_format(0x01, 7), Some(MTLVertexFormat::Float4));
+        assert_eq!(
+            vertex_format(0x0a, 2),
+            Some(MTLVertexFormat::UChar4Normalized)
+        );
+        assert_eq!(vertex_format(0x01, 4), None);
+        assert_eq!(primitive_type(4), Some(MTLPrimitiveType::Triangle));
+        assert_eq!(primitive_type(5), Some(MTLPrimitiveType::TriangleStrip));
+        assert_eq!(primitive_type(7), None);
+    }
+
+    /// A triangle that covers an 8 by 4 target, with a passthrough vertex
+    /// program and a pixel program of one color, fills the target with
+    /// that color.
+    #[test]
+    fn a_draw_fills_its_target_with_the_color_of_its_pixel_program() {
+        let mut gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        // The vertex program at 0x1000, the pixel program at 0x2000, and
+        // three vertices of a position and an attribute at 0x3000.
+        let mut memory = vec![0_u8; 0x4000];
+        let vertex = vertex_passthrough();
+        memory[0x1000..0x1000 + vertex.len()].copy_from_slice(&vertex);
+        let green = [0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits);
+        let pixel = pixel_constant(green);
+        memory[0x2000..0x2000 + pixel.len()].copy_from_slice(&pixel);
+        let positions = [[-1.0_f32, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+        for (i, [x, y]) in positions.iter().enumerate() {
+            let words = [*x, *y, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            for (j, word) in words.iter().enumerate() {
+                let at = 0x3000 + i * 32 + j * 4;
+                memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // R32_G32_B32_A32 (0x01 in 26:21) FLOAT (7 in 29:27) from stream 0,
+        // at offsets 0 and 16 (20:7).
+        let float4 = 0x01 << 21 | 7 << 27;
+        let mut attributes = [1 << 6; 32];
+        attributes[0] = float4;
+        attributes[1] = float4 | 16 << 7;
+        let mut streams = [Stream::default(); 16];
+        streams[0] = Stream {
+            address: 0x3000,
+            size: 96,
+            stride: 32,
+            enabled: true,
+            instanced: false,
+        };
+        let target = TargetDesc {
+            address: 0x10_0000,
+            width: 8,
+            height: 4,
+            format: 0xd5,
+        };
+        let state = DrawState {
+            topology: 4,
+            first: 0,
+            count: 3,
+            base_vertex: 0,
+            index_buffer: None,
+            targets: vec![target],
+            viewport: [4.0, 2.0, 0.5, 4.0, 2.0, 0.5],
+            depth_minus_one_to_one: false,
+            vertex_program: 0x1000,
+            pixel_program: 0x2000,
+            vertex_constant_buffers: Vec::new(),
+            pixel_constant_buffers: Vec::new(),
+            attributes,
+            streams,
+            texture_headers: 0,
+        };
+        let mut read = |address: u64, bytes: &mut [u8]| {
+            let at = address as usize;
+            match memory.get(at..at + bytes.len()) {
+                Some(source) => {
+                    bytes.copy_from_slice(source);
+                    true
+                }
+                None => false,
+            }
+        };
+        gpu.draw(&state, &mut read).unwrap();
+        let (width, height, pixels) = gpu.read_rgba(target.address).unwrap().unwrap();
+        assert_eq!((width, height), (8, 4));
+        for pixel in pixels.chunks(4) {
+            assert_eq!(pixel, [0, 0xff, 0, 0xff]);
+        }
+    }
+}

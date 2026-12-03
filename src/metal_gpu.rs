@@ -106,10 +106,11 @@ fragment float4 copy_fragment(Vertex in [[stage_in]], texture2d<float> source [[
 "#;
 
 pub struct MetalGpu {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
+    pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     copy: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     targets: HashMap<u64, Target>,
+    pub(crate) draw_caches: crate::metal_draw::DrawCaches,
 }
 
 // SAFETY: Metal devices, command queues, pipeline states and textures can
@@ -151,6 +152,7 @@ impl MetalGpu {
             queue,
             copy,
             targets: HashMap::new(),
+            draw_caches: Default::default(),
         })
     }
 
@@ -175,6 +177,51 @@ impl MetalGpu {
         self.device
             .newTextureWithDescriptor(&descriptor)
             .ok_or_else(|| error(format!("no {width} by {height} texture")))
+    }
+
+    /// The texture of the color target at `address`, if one is there.
+    pub(crate) fn target_at(&self, address: u64) -> Option<Texture> {
+        self.targets
+            .get(&address)
+            .map(|target| target.texture.clone())
+    }
+
+    /// A texture of `width` by `height` in `format` with the rows of
+    /// `bytes`, `row_bytes` apart (rows of blocks for compressed formats),
+    /// for shaders to read.
+    pub(crate) fn upload(
+        &self,
+        format: MTLPixelFormat,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        row_bytes: usize,
+    ) -> Result<Texture, RenderError> {
+        let texture = self.new_texture(format, width, height, MTLStorageMode::Shared)?;
+        let region = objc2_metal::MTLRegion {
+            origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            size: objc2_metal::MTLSize {
+                width: width as usize,
+                height: height as usize,
+                depth: 1,
+            },
+        };
+        // SAFETY: `bytes` holds the rows of the whole region, `row_bytes`
+        // apart.
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                std::ptr::NonNull::from(bytes).cast(),
+                row_bytes,
+            );
+        }
+        Ok(texture)
+    }
+
+    /// The texture of the color target `desc`, for a draw.
+    pub(crate) fn target_texture(&mut self, desc: TargetDesc) -> Result<Texture, RenderError> {
+        self.target(desc)
     }
 
     /// The texture of the color target `desc`: the texture at its address,
