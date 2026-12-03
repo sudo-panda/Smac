@@ -301,6 +301,11 @@ pub struct Channel {
     in_macro: bool,
 }
 
+/// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
+/// SET_MME_SHADOW_SCRATCH(0).
+const SET_FALCON04: u32 = 0x2310 / 4;
+const MME_SCRATCH_0: u32 = 0x3400 / 4;
+
 /// The MME upload methods of AMPERE_B and AMPERE_COMPUTE_B, from
 /// LOAD_MME_INSTRUCTION_RAM_POINTER to LOAD_MME_START_ADDRESS_RAM (clc797.h
 /// and clc7c0.h), in words.
@@ -692,6 +697,16 @@ impl Channel {
             }
             (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_EXECUTE) => {
                 self.report_semaphore_execute(subchannel, value, mappings, memory)
+            }
+            // SET_FALCON04 asks the firmware of the GPU to write the
+            // privileged register of its value with the value and the mask
+            // of MME scratch registers 1 and 2, and the firmware sets
+            // scratch register 0 to 1 when it is done; macros wait for that
+            // (Mesa nvk_cmd_draw.c, mme_set_priv_reg). The null GPU has no
+            // privileged registers: it only sets scratch register 0.
+            (AMPERE_B, SET_FALCON04) => {
+                self.engine.insert((subchannel, MME_SCRATCH_0), 1);
+                Ok(())
             }
             (AMPERE_B | AMPERE_COMPUTE_B, I2M_LAUNCH_DMA) => {
                 self.i2m_launch(subchannel, value, mappings, memory)
@@ -2274,6 +2289,21 @@ mod tests {
             [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
         );
         assert_eq!(u32_at(&memory, 0x1008), 6);
+    }
+
+    /// SET_FALCON04 sets MME scratch register 0 to 1 at once, as the
+    /// firmware does when it wrote the privileged register.
+    #[test]
+    fn set_falcon04_completes_at_once() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, SET_FALCON04, 1),
+            0x1234,
+        ]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.engine_value(0, MME_SCRATCH_0), 1);
     }
 
     /// A pushbuffer uploads a macro and calls it: the macro emits its
