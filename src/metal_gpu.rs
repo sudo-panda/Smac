@@ -61,6 +61,9 @@ struct Batch {
     pass: Option<Pass>,
     keep: Vec<Buffer>,
     draws: u32,
+    /// Copies of guest memory that the draws of the batch read, by GPU
+    /// address, size and kind (see `guest_copy`).
+    memory: HashMap<(u64, u64, u8), Buffer>,
 }
 
 /// The renderer of the run, if `SMAC_METAL_GPU=1` turns it on and a Metal
@@ -610,6 +613,7 @@ impl MetalGpu {
     /// Sends the batch to the GPU.
     pub fn flush(&mut self) {
         self.end_pass();
+        self.batch.memory.clear();
         if let Some(buffer) = self.batch.buffer.take() {
             buffer.commit();
             self.in_flight
@@ -621,6 +625,27 @@ impl MetalGpu {
                 buffer.status(),
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
             )
+        });
+    }
+
+    /// The copy of guest memory at `address` of `size` bytes and `kind`
+    /// that a draw of the batch made, if one did.
+    pub(crate) fn guest_copy(&self, address: u64, size: u64, kind: u8) -> Option<Buffer> {
+        self.batch.memory.get(&(address, size, kind)).cloned()
+    }
+
+    /// Keeps `buffer`, a copy of guest memory, for the other draws of the
+    /// batch: the frame reads the same memory again (vertex streams,
+    /// global memory). The copy engine's writes forget it (`forget_memory`).
+    pub(crate) fn keep_guest_copy(&mut self, address: u64, size: u64, kind: u8, buffer: Buffer) {
+        self.batch.memory.insert((address, size, kind), buffer);
+    }
+
+    /// Forgets the copies of guest memory of the batch that overlap
+    /// `written`.
+    pub(crate) fn forget_memory(&mut self, written: &std::ops::Range<u64>) {
+        self.batch.memory.retain(|&(address, size, _), _| {
+            address + size <= written.start || written.end <= address
         });
     }
 

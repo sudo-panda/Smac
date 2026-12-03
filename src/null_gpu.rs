@@ -1949,6 +1949,12 @@ impl Channel {
                 .address
                 .wrapping_add(line as u64 * u64::from(transfer.pitch));
             write_gpu(mappings, memory, address, bytes)?;
+            // The Metal GPU's textures and copies of these bytes are old.
+            if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+                gpu.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .forget_textures(address..address + bytes.len() as u64);
+            }
         }
         self.i2m_semaphore(subchannel, transfer.launch, mappings, memory)
     }

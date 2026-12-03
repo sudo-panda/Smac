@@ -36,6 +36,11 @@ use crate::shader::{self, Input, Stage, TextureKind, Translation};
 use crate::texture_header::{Layout, TextureHeader};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+/// The kinds of the copies of guest memory of a batch (`guest_copy`): the
+/// bytes as they are, and index buffers with 8-bit indices made 16-bit.
+const PLAIN_COPY: u8 = 0;
+const INDEX_COPY: u8 = 1;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Reads guest GPU memory: copies the bytes at a GPU address, and gives
@@ -615,8 +620,7 @@ impl MetalGpu {
         let first_stream = vertex.translation.buffer_slots as usize;
         for stream in self.used_streams(state, &vertex.translation) {
             let desc = state.streams[stream];
-            let bytes = read_bytes(read, desc.address, (desc.size as usize).max(16));
-            let data = self.buffer(&bytes)?;
+            let data = self.guest_buffer(desc.address, desc.size.max(16), read)?;
             // SAFETY: as for the constant buffers.
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, first_stream + stream);
@@ -647,24 +651,29 @@ impl MetalGpu {
             }
             Some(index) => {
                 let size = 1usize << index.size_log2;
-                let mut bytes = read_bytes(
-                    read,
-                    index.address + u64::from(index.first) * size as u64,
-                    state.count as usize * size,
-                );
+                let start = index.address + u64::from(index.first) * size as u64;
+                let length = state.count as u64 * size as u64;
                 let index_type = if size == 4 {
                     MTLIndexType::UInt32
                 } else {
-                    if size == 1 {
-                        bytes = bytes
-                            .iter()
-                            .flat_map(|&i| u16::from(i).to_le_bytes())
-                            .collect();
-                    }
                     MTLIndexType::UInt16
                 };
-                bytes.extend_from_slice(&[0; 4]);
-                let data = self.buffer(&bytes)?;
+                let data = match self.guest_copy(start, length, INDEX_COPY) {
+                    Some(data) => data,
+                    None => {
+                        let mut bytes = read_bytes(read, start, length as usize);
+                        if size == 1 {
+                            bytes = bytes
+                                .iter()
+                                .flat_map(|&i| u16::from(i).to_le_bytes())
+                                .collect();
+                        }
+                        bytes.extend_from_slice(&[0; 4]);
+                        let data = self.buffer(&bytes)?;
+                        self.keep_guest_copy(start, length, INDEX_COPY, data.clone());
+                        data
+                    }
+                };
                 // SAFETY: the index buffer holds `count` indices.
                 unsafe {
                     encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
@@ -690,7 +699,7 @@ impl MetalGpu {
     /// and the Metal GPU address of a copy of the memory at a pointer of
     /// the constant buffers. Gives the table and the copies.
     fn global_memory(
-        &self,
+        &mut self,
         translation: &Translation,
         constant_buffers: &[Option<(u64, u32)>],
         read: &mut ReadGpu<'_>,
@@ -718,13 +727,29 @@ impl MetalGpu {
         let mut table: Vec<u64> = vec![ranges.len() as u64, 0, 0, 0];
         let mut data = Vec::new();
         for (address, size) in ranges {
-            let bytes = read_bytes(read, address, size as usize);
-            let buffer = self.buffer(&bytes)?;
+            let buffer = self.guest_buffer(address, size, read)?;
             table.extend([address, size, buffer.gpuAddress(), 0]);
             data.push(buffer);
         }
         let bytes: Vec<u8> = table.iter().flat_map(|word| word.to_le_bytes()).collect();
         Ok((self.buffer(&bytes)?, data))
+    }
+
+    /// A shared buffer with the `size` bytes of guest memory at `address`,
+    /// read once for the draws of a batch.
+    fn guest_buffer(
+        &mut self,
+        address: u64,
+        size: u64,
+        read: &mut ReadGpu<'_>,
+    ) -> Result<Buffer, RenderError> {
+        if let Some(buffer) = self.guest_copy(address, size, PLAIN_COPY) {
+            return Ok(buffer);
+        }
+        let bytes = read_bytes(read, address, size as usize);
+        let buffer = self.buffer(&bytes)?;
+        self.keep_guest_copy(address, size, PLAIN_COPY, buffer.clone());
+        Ok(buffer)
     }
 
     /// A shared buffer with `bytes`.
@@ -1216,9 +1241,10 @@ impl MetalGpu {
         Ok(texture)
     }
 
-    /// Forgets the uploaded textures that come from bytes of `written`,
-    /// which the GPU wrote since.
+    /// Forgets the uploaded textures and the copies of guest memory that
+    /// come from bytes of `written`, which the GPU wrote since.
     pub fn forget_textures(&mut self, written: Range<u64>) {
+        self.forget_memory(&written);
         self.draw_caches
             .textures
             .retain(|_, (_, source)| source.end <= written.start || written.end <= source.start);
@@ -1550,7 +1576,7 @@ mod tests {
     /// KiB.
     #[test]
     fn global_memory_comes_from_the_pointers_in_constant_buffers() {
-        let gpu = match MetalGpu::new() {
+        let mut gpu = match MetalGpu::new() {
             Ok(gpu) => gpu,
             Err(error) if error.to_string().contains("no Metal device") => {
                 eprintln!("skipped: this machine has no Metal device");
@@ -1930,6 +1956,32 @@ mod tests {
         let bytes = std::fs::read(folder.join("Pixel-12340.bin")).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(bytes, [1, 2, 3]);
+    }
+
+    /// The draws of a batch read the same guest memory once; a write to
+    /// those bytes, or the end of the batch, makes the next draw read it
+    /// again.
+    #[test]
+    fn a_batch_reads_guest_memory_once() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let mut reads = 0;
+        let mut read = |_: u64, bytes: &mut [u8]| {
+            reads += 1;
+            bytes.fill(7);
+            true
+        };
+        for _ in 0..2 {
+            gpu.guest_buffer(0x1000, 16, &mut read).unwrap();
+        }
+        gpu.forget_textures(0x1008..0x1010);
+        gpu.guest_buffer(0x1000, 16, &mut read).unwrap();
+        gpu.forget_textures(0x2000..0x2010);
+        gpu.guest_buffer(0x1000, 16, &mut read).unwrap();
+        gpu.flush();
+        gpu.guest_buffer(0x1000, 16, &mut read).unwrap();
+        assert_eq!(reads, 3);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
