@@ -387,6 +387,32 @@ impl GraphicsSupervisor {
         )
     }
 
+    /// Command 901 (VideoInitialize in Lichii, a guess): the SDK sends it
+    /// first when it starts the video decoder
+    /// (nn::codec::video::detail::ipc::Initialize, NX2_NOTES.md row 105).
+    /// Lichii and Eglantine (CreateVideoDecoderContext) give success
+    /// without output (nx2_gsv.h, Stub).
+    fn command_901(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 901", Vec::new())
+    }
+
+    /// Commands 902, 905 and 906 (OpenVideoDecoderSession in Lichii): a
+    /// copy handle to a new TIPC session of the video decoder. Lichii and
+    /// Eglantine give the same session for the three (nx2_gsv.h,
+    /// OpenVideoSession; NX2_NOTES.md row 105).
+    fn open_video_session(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 902, 905 or 906",
+            "a video decoder session",
+            Box::new(VideoSession),
+        )
+    }
+
     /// Command 434 (AttachGpuAddressSpace in Lichii): takes the u32 ID of a
     /// GPU address space from GpuSession 33. Lichii says the session takes
     /// a reference on the address space; it records the ID and does not
@@ -744,6 +770,26 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::command_202,
         },
         Command {
+            id: 901,
+            name: "VideoInitialize (Lichii's guess)",
+            handler: GraphicsSupervisor::command_901,
+        },
+        Command {
+            id: 902,
+            name: "OpenVideoDecoderSession (Lichii's guess)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 905,
+            name: "OpenVideoDecoderSessionWithFlag (Lichii's name)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 906,
+            name: "OpenVideoDecoderSessionWithVersion (Lichii's name)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
             id: 204,
             name: "AttachSyncptMemory (Lichii's name)",
             handler: GraphicsSupervisor::command_204,
@@ -958,6 +1004,35 @@ impl Service for SyncptSession {
             handler: SyncptSession::command_21,
         },
     ];
+    const TIPC: bool = true;
+}
+
+/// A TIPC session of the video decoder, from GraphicsSupervisor 902, 905
+/// or 906, or from command 1 of another video session. Its commands have no
+/// public documentation; Lichii describes them (nx2_gsv.h,
+/// INx2VideoSession). Smac decodes no video.
+pub struct VideoSession;
+
+impl VideoSession {
+    /// Command 1 (CreateVideoDecoderService in Lichii): a copy handle to a
+    /// new video session.
+    fn command_1(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "VideoSession 1",
+            "a video decoder service session",
+            Box::new(VideoSession),
+        )
+    }
+}
+
+impl Service for VideoSession {
+    const NAME: &'static str = "VideoSession";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 1,
+        name: "CreateVideoDecoderService (Lichii's name)",
+        handler: VideoSession::command_1,
+    }];
     const TIPC: bool = true;
 }
 
@@ -2946,6 +3021,29 @@ mod tests {
             ..tipc(212)
         };
         assert!(Session::invoke(&mut gpu, &mut context, &short).is_err());
+    }
+
+    /// Command 901 succeeds, and 902, 905 and 906 give video sessions,
+    /// whose command 1 gives another video session.
+    #[test]
+    fn the_supervisor_gives_video_sessions() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(901)).unwrap();
+        assert_eq!(reply, Reply::default());
+        for command in [902, 905, 906] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.copy_handles.len(), 1);
+            let video = context.objects.pop().unwrap();
+            assert_eq!(video.service_name(), "VideoSession");
+        }
+        let reply = Session::invoke(&mut VideoSession, &mut context, &tipc(1)).unwrap();
+        assert_eq!(reply.copy_handles.len(), 1);
+        assert_eq!(
+            context.objects.pop().unwrap().service_name(),
+            "VideoSession"
+        );
+        assert_eq!(context.warnings.len(), 5);
     }
 
     /// The second session shares the events of the IDs.
