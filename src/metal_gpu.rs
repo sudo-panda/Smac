@@ -24,7 +24,7 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 
 use crate::renderer::{RenderError, read_texture};
@@ -172,7 +172,13 @@ impl MetalGpu {
                 /* mipmapped= */ false,
             )
         };
-        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+        // PixelFormatView: the draws read textures through views with the
+        // swizzle and the type of the texture header.
+        descriptor.setUsage(
+            MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::RenderTarget
+                | MTLTextureUsage::PixelFormatView,
+        );
         descriptor.setStorageMode(storage);
         self.device
             .newTextureWithDescriptor(&descriptor)
@@ -194,10 +200,35 @@ impl MetalGpu {
         format: MTLPixelFormat,
         width: u32,
         height: u32,
-        bytes: &[u8],
+        layers: &[Vec<u8>],
         row_bytes: usize,
     ) -> Result<Texture, RenderError> {
-        let texture = self.new_texture(format, width, height, MTLStorageMode::Shared)?;
+        let texture = if layers.len() == 1 {
+            self.new_texture(format, width, height, MTLStorageMode::Shared)?
+        } else {
+            // SAFETY: as in `new_texture`.
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format,
+                    width as usize,
+                    height as usize,
+                    /* mipmapped= */ false,
+                )
+            };
+            descriptor.setTextureType(MTLTextureType::Type2DArray);
+            // SAFETY: a layer count of the texture header (at most 2^14).
+            unsafe { descriptor.setArrayLength(layers.len()) };
+            descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            self.device
+                .newTextureWithDescriptor(&descriptor)
+                .ok_or_else(|| {
+                    error(format!(
+                        "no {width} by {height} texture of {} layers",
+                        layers.len()
+                    ))
+                })?
+        };
         let region = objc2_metal::MTLRegion {
             origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
             size: objc2_metal::MTLSize {
@@ -206,15 +237,19 @@ impl MetalGpu {
                 depth: 1,
             },
         };
-        // SAFETY: `bytes` holds the rows of the whole region, `row_bytes`
-        // apart.
-        unsafe {
-            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                std::ptr::NonNull::from(bytes).cast(),
-                row_bytes,
-            );
+        for (slice, bytes) in layers.iter().enumerate() {
+            // SAFETY: `bytes` holds the rows of the whole region,
+            // `row_bytes` apart, and `slice` is a slice of the texture.
+            unsafe {
+                texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region,
+                    0,
+                    slice,
+                    std::ptr::NonNull::from(bytes.as_slice()).cast(),
+                    row_bytes,
+                    bytes.len(),
+                );
+            }
         }
         Ok(texture)
     }

@@ -336,6 +336,9 @@ pub struct Channel {
     /// True after DRAW_INDEX_BUFFER: the draw at END is indexed (Eden
     /// DrawManager, draw_indexed).
     indexed: bool,
+    /// The instance of the draw at END: BEGIN INSTANCE_ID (27:26) FIRST
+    /// sets it to 0, SUBSEQUENT adds 1, and UNCHANGED keeps it (clc797.h).
+    instance: u32,
 }
 
 /// END, DRAW_INDEX_BUFFER (the index count) and the other methods of a
@@ -348,6 +351,7 @@ const INDEX_BUFFER_F: u32 = 0x17dc / 4;
 const VERTEX_ARRAY_START: u32 = 0xd74 / 4;
 const DRAW_VERTEX_ARRAY: u32 = 0xd78 / 4;
 const GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434 / 4;
+const GLOBAL_BASE_INSTANCE_INDEX: u32 = 0x1438 / 4;
 const CT_SELECT: u32 = 0x121c / 4;
 const VIEWPORT_SCALE_X: u32 = 0xa00 / 4;
 const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
@@ -895,6 +899,8 @@ impl Channel {
                 stride: format & 0xfff,
                 enabled: format >> 12 & 1 == 1,
                 instanced: value(VERTEX_STREAM_INSTANCE_A + j) & 1 == 1,
+                // SET_VERTEX_STREAM_A_FREQUENCY.
+                divisor: value(VERTEX_STREAM_A_FORMAT + 4 * j + 3),
             };
         }
         Ok(DrawState {
@@ -902,6 +908,7 @@ impl Channel {
             first,
             count,
             base_vertex: value(GLOBAL_BASE_VERTEX_INDEX) as i32,
+            base_instance: self.instance + value(GLOBAL_BASE_INSTANCE_INDEX),
             index_buffer,
             targets,
             viewport: [0, 1, 2, 3, 4, 5].map(|i| float(VIEWPORT_SCALE_X + i)),
@@ -1042,6 +1049,11 @@ impl Channel {
                 )
             }
             (AMPERE_B, BEGIN) => {
+                match value >> 26 & 3 {
+                    0 => self.instance = 0,
+                    1 => self.instance += 1,
+                    _ => {}
+                }
                 self.capture_draw(subchannel, mappings, memory);
                 Ok(())
             }
@@ -3150,11 +3162,42 @@ mod tests {
             (0x1_0000_1000, 0x1_0000_2000)
         );
         assert_eq!(state.attributes[0], 0x01 << 21 | 7 << 27);
+        assert_eq!(state.base_instance, 0);
         let stream = state.streams[0];
         assert_eq!(
             (stream.address, stream.stride, stream.enabled),
             (0x1_0000_3000, 32, true)
         );
+    }
+
+    /// BEGIN INSTANCE_ID counts the instance of a draw: FIRST (0) sets it
+    /// to 0, SUBSEQUENT (1) adds 1, UNCHANGED (2) keeps it; the global base
+    /// instance adds to it. SET_VERTEX_STREAM_A_FREQUENCY is the divisor.
+    #[test]
+    fn begin_counts_the_instances() {
+        let begin = |instance_id: u32| [header(1, 0, BEGIN, 1), 4 | instance_id << 26];
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, GLOBAL_BASE_INSTANCE_INDEX, 1),
+            10,
+            header(1, 0, VERTEX_STREAM_A_FORMAT + 4 + 3, 1),
+            3,
+        ];
+        for instance_id in [0, 1, 1, 2] {
+            words.extend(begin(instance_id));
+        }
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.instance, 2);
+        words.extend(begin(0));
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.instance, 0);
+        assert_eq!(channel.engine_value(0, GLOBAL_BASE_INSTANCE_INDEX), 10);
+        assert_eq!(channel.engine_value(0, VERTEX_STREAM_A_FORMAT + 4 + 3), 3);
     }
 
     /// A clear draws into the color target of MRT_SELECT: its address,

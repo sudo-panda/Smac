@@ -35,6 +35,45 @@ pub fn block_linear_size(row_bytes: usize, height: usize, block_height_log2: u32
     row_bytes.next_multiple_of(GOB_WIDTH) * height.next_multiple_of(block_height)
 }
 
+/// The block height (log2 of the number of GOBs) of a mip level of `rows`
+/// rows of a texture whose level 0 has blocks of 2^`block_height_log2`
+/// GOBs: the block height is halved while half a block holds all the rows
+/// (Mesa nil/tiling.rs, `Tiling::choose`, does the same for each level).
+pub fn level_block_height_log2(rows: usize, block_height_log2: u32) -> u32 {
+    let mut log2 = block_height_log2;
+    while log2 > 0 && rows <= GOB_HEIGHT << (log2 - 1) {
+        log2 -= 1;
+    }
+    log2
+}
+
+/// The bytes from one layer of a block-linear array texture to the next:
+/// the sizes of its `levels` mip levels, aligned to a block of level 0. The
+/// texture is `width` by `height` pixels in blocks of `block_width` by
+/// `block_height` pixels of `block_bytes` bytes, in blocks of
+/// 2^`block_height_log2` GOBs.
+pub fn layer_stride(
+    width: usize,
+    height: usize,
+    (block_bytes, block_width, block_height): (usize, usize, usize),
+    levels: u32,
+    block_height_log2: u32,
+) -> usize {
+    let mut size = 0;
+    for level in 0..levels {
+        let wide = (width >> level).max(1).div_ceil(block_width);
+        let rows = (height >> level).max(1).div_ceil(block_height);
+        let gobs_log2 = if level == 0 {
+            block_height_log2
+        } else {
+            level_block_height_log2(rows, block_height_log2)
+        };
+        size += block_linear_size(wide * block_bytes, rows, gobs_log2);
+    }
+    let rows = height.div_ceil(block_height);
+    size.next_multiple_of(GOB_SIZE << level_block_height_log2(rows, block_height_log2))
+}
+
 /// The linear rows of `height` rows of `row_bytes` bytes of the
 /// block-linear surface `tiled`, in blocks of 2^`block_height_log2` GOBs.
 /// Bytes past the end of `tiled` read as 0.
@@ -89,6 +128,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn array_layers_hold_their_mip_levels() {
+        // 64 by 64 RGBA8 in blocks of 8 GOBs: level 0 is 256 bytes by 64
+        // rows; level 1 is 128 bytes by 32 rows in blocks of 4 GOBs.
+        assert_eq!(layer_stride(64, 64, (4, 1, 1), 1, 3), 256 * 64);
+        assert_eq!(layer_stride(64, 64, (4, 1, 1), 2, 3), 256 * 64 + 128 * 32);
+        // 16 rows in blocks of 16 GOBs: level 0 takes a whole block of 128
+        // rows of 64 bytes.
+        assert_eq!(layer_stride(16, 16, (4, 1, 1), 1, 4), 64 * 128);
+        assert_eq!(level_block_height_log2(16, 4), 1);
     }
 
     #[test]

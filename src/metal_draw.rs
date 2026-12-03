@@ -17,14 +17,15 @@ use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDataType, MTLDevice,
     MTLFunction, MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction,
     MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLStoreAction, MTLTexture, MTLVertexDescriptor,
-    MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureSwizzle,
+    MTLTextureSwizzleChannels, MTLTextureType, MTLVertexDescriptor, MTLVertexFormat,
+    MTLVertexStepFunction, MTLViewport,
 };
 
 use crate::metal_gpu::{MetalGpu, TargetDesc};
@@ -52,6 +53,9 @@ pub struct Stream {
     pub stride: u32,
     pub enabled: bool,
     pub instanced: bool,
+    /// The number of instances that use each element of an instanced
+    /// stream.
+    pub divisor: u32,
 }
 
 /// The index buffer of an indexed draw: SET_INDEX_BUFFER_A/B (address),
@@ -72,6 +76,8 @@ pub struct DrawState {
     pub first: u32,
     pub count: u32,
     pub base_vertex: i32,
+    /// The instance of the draw (one instance a draw).
+    pub base_instance: u32,
     pub index_buffer: Option<IndexBuffer>,
     /// The color target of each attachment (SET_CT_SELECT order).
     pub targets: Vec<TargetDesc>,
@@ -436,11 +442,12 @@ impl MetalGpu {
                 // SAFETY: the pipeline's vertex descriptor reads the bound
                 // streams; Metal checks the counts.
                 unsafe {
-                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                         primitive,
                         state.first as usize,
                         state.count as usize,
                         1,
+                        state.base_instance as usize,
                     );
                 }
             }
@@ -474,7 +481,7 @@ impl MetalGpu {
                         0,
                         1,
                         state.base_vertex as isize,
-                        0,
+                        state.base_instance as usize,
                     );
                 }
                 keep.push(data);
@@ -667,7 +674,7 @@ impl MetalGpu {
                 let attribute = state.attributes[*n as usize];
                 attribute.hash(&mut hasher);
                 if let Some(stream) = state.streams.get((attribute & 0x1f) as usize) {
-                    (stream.stride, stream.instanced).hash(&mut hasher);
+                    (stream.stride, stream.instanced, stream.divisor).hash(&mut hasher);
                 }
             }
         }
@@ -722,12 +729,12 @@ impl MetalGpu {
                     .layouts()
                     .objectAtIndexedSubscript(first_stream + stream)
             };
-            let step = if desc.instanced {
-                MTLVertexStepFunction::PerInstance
+            let (step, rate) = if desc.instanced {
+                (MTLVertexStepFunction::PerInstance, desc.divisor.max(1))
             } else {
-                MTLVertexStepFunction::PerVertex
+                (MTLVertexStepFunction::PerVertex, 1)
             };
-            set_layout(&out, (desc.stride as usize).max(4), step, 1);
+            set_layout(&out, (desc.stride as usize).max(4), step, rate as usize);
         }
         if self
             .zero_attribute_needed(state, &vertex.translation)
@@ -757,9 +764,11 @@ impl MetalGpu {
     ) -> Result<Vec<(u32, Texture)>, RenderError> {
         let mut bound = Vec::new();
         for binding in &translation.textures {
-            if binding.kind != TextureKind::D2 {
-                return Err(error(format!("the texture kind {:?}", binding.kind)));
-            }
+            let array = match binding.kind {
+                TextureKind::D2 => false,
+                TextureKind::D2Array => true,
+                kind => return Err(error(format!("the texture kind {kind:?}"))),
+            };
             let (address, _) = constant_buffers
                 .get(binding.cbuf as usize)
                 .copied()
@@ -781,28 +790,42 @@ impl MetalGpu {
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
-            let texture = self.texture(&words, read)?;
+            let texture = self.texture(&words, array, read)?;
             bound.push((binding.slot, texture));
         }
         Ok(bound)
     }
 
-    /// The texture of the texture header `words`: a color target at its
+    /// The texture of the texture header `words`, as a 2D array if `array`
+    /// (the type that the function declares): a color target at its
     /// address, or a texture uploaded once from guest memory.
     fn texture(
         &mut self,
         words: &[u32; 8],
+        array: bool,
         read: &mut ReadGpu<'_>,
     ) -> Result<Texture, RenderError> {
         let header = TextureHeader::decode(words).map_err(error)?;
-        if let Some(texture) = self.target_at(header.address) {
-            return Ok(texture);
-        }
+        let texture = match self.target_at(header.address) {
+            Some(texture) => texture,
+            None => self.uploaded_texture(&header, words, read)?,
+        };
+        texture_view(&texture, &header, array)
+    }
+
+    /// The texture of `header` (from the header `words`), uploaded from
+    /// guest memory the first time.
+    fn uploaded_texture(
+        &mut self,
+        header: &TextureHeader,
+        words: &[u32; 8],
+        read: &mut ReadGpu<'_>,
+    ) -> Result<Texture, RenderError> {
         if let Some(texture) = self.draw_caches.textures.get(&(header.address, *words)) {
             return Ok(texture.clone());
         }
         let (format, block_bytes, block_width, block_height) =
-            texture_format(&header).ok_or_else(|| {
+            texture_format(header).ok_or_else(|| {
                 error(format!(
                     "the texture format {:#x} {:?}",
                     header.components, header.data_types
@@ -811,20 +834,47 @@ impl MetalGpu {
         let blocks_wide = (header.width as usize).div_ceil(block_width);
         let blocks_high = (header.height as usize).div_ceil(block_height);
         let row_bytes = blocks_wide * block_bytes;
-        let linear = match header.layout {
+        let layers = match header.texture_type {
+            TEXTURE_TYPE_TWO_D_ARRAY => header.depth as usize,
+            _ => 1,
+        };
+        let linear: Vec<Vec<u8>> = match header.layout {
             Layout::BlockLinear { block_height_log2 } => {
                 let size =
                     crate::tiling::block_linear_size(row_bytes, blocks_high, block_height_log2);
-                let tiled = read_bytes(read, header.address, size);
-                crate::tiling::deswizzle(&tiled, row_bytes, blocks_high, block_height_log2, true)
+                let stride = crate::tiling::layer_stride(
+                    header.width as usize,
+                    header.height as usize,
+                    (block_bytes, block_width, block_height),
+                    header.max_mip_level + 1,
+                    block_height_log2,
+                );
+                (0..layers)
+                    .map(|layer| {
+                        let tiled =
+                            read_bytes(read, header.address + (layer * stride) as u64, size);
+                        crate::tiling::deswizzle(
+                            &tiled,
+                            row_bytes,
+                            blocks_high,
+                            block_height_log2,
+                            true,
+                        )
+                    })
+                    .collect()
             }
             Layout::Pitch { pitch } => {
+                if layers != 1 {
+                    return Err(error(format!("a pitch texture of {layers} layers")));
+                }
                 let pitch = pitch as usize;
                 let tiled = read_bytes(read, header.address, pitch * blocks_high);
-                tiled
-                    .chunks(pitch)
-                    .flat_map(|row| row[..row_bytes.min(row.len())].to_vec())
-                    .collect()
+                vec![
+                    tiled
+                        .chunks(pitch)
+                        .flat_map(|row| row[..row_bytes.min(row.len())].to_vec())
+                        .collect(),
+                ]
             }
         };
         let texture = self.upload(format, header.width, header.height, &linear, row_bytes)?;
@@ -857,6 +907,67 @@ impl MetalGpu {
     }
 }
 
+/// TEXTURE_TYPE_TWO_D_ARRAY of the texture header (clb097tex.h).
+const TEXTURE_TYPE_TWO_D_ARRAY: u32 = 5;
+
+/// The Metal swizzle of an X, Y, Z or W SOURCE of a texture header
+/// (clb097tex.h: IN_ZERO 0, IN_R to IN_A 2 to 5, IN_ONE_INT 6 and
+/// IN_ONE_FLOAT 7).
+fn swizzle(source: u32) -> Result<MTLTextureSwizzle, RenderError> {
+    Ok(match source {
+        0 => MTLTextureSwizzle::Zero,
+        2 => MTLTextureSwizzle::Red,
+        3 => MTLTextureSwizzle::Green,
+        4 => MTLTextureSwizzle::Blue,
+        5 => MTLTextureSwizzle::Alpha,
+        6 | 7 => MTLTextureSwizzle::One,
+        source => return Err(error(format!("the texture swizzle source {source}"))),
+    })
+}
+
+/// `texture` as the function reads it: with the swizzle of `header`, and
+/// as a 2D array if `array` (a 2D texture is an array of one layer, and an
+/// array read as 2D gives its first layer).
+fn texture_view(
+    texture: &Texture,
+    header: &TextureHeader,
+    array: bool,
+) -> Result<Texture, RenderError> {
+    let channels = MTLTextureSwizzleChannels {
+        red: swizzle(header.swizzle[0])?,
+        green: swizzle(header.swizzle[1])?,
+        blue: swizzle(header.swizzle[2])?,
+        alpha: swizzle(header.swizzle[3])?,
+    };
+    let identity = MTLTextureSwizzleChannels {
+        red: MTLTextureSwizzle::Red,
+        green: MTLTextureSwizzle::Green,
+        blue: MTLTextureSwizzle::Blue,
+        alpha: MTLTextureSwizzle::Alpha,
+    };
+    let is_array = texture.textureType() == MTLTextureType::Type2DArray;
+    if is_array == array && channels == identity {
+        return Ok(texture.clone());
+    }
+    let (kind, slices) = if array {
+        (MTLTextureType::Type2DArray, texture.arrayLength())
+    } else {
+        (MTLTextureType::Type2D, 1)
+    };
+    // SAFETY: the levels and slices are those of `texture`, whose usage
+    // has PixelFormatView.
+    unsafe {
+        texture.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+            texture.pixelFormat(),
+            kind,
+            NSRange::new(0, texture.mipmapLevelCount()),
+            NSRange::new(0, slices),
+            channels,
+        )
+    }
+    .ok_or_else(|| error("no texture view"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +985,26 @@ mod tests {
         assert_eq!(primitive_type(4), Some(MTLPrimitiveType::Triangle));
         assert_eq!(primitive_type(5), Some(MTLPrimitiveType::TriangleStrip));
         assert_eq!(primitive_type(7), None);
+    }
+
+    /// The swizzle sources of a texture header: 0 zero, 2 to 5 the
+    /// components, 6 and 7 one.
+    #[test]
+    fn header_swizzles_map_to_metal() {
+        let sources = [0, 2, 3, 4, 5, 6, 7].map(|source| swizzle(source).unwrap());
+        assert_eq!(
+            sources,
+            [
+                MTLTextureSwizzle::Zero,
+                MTLTextureSwizzle::Red,
+                MTLTextureSwizzle::Green,
+                MTLTextureSwizzle::Blue,
+                MTLTextureSwizzle::Alpha,
+                MTLTextureSwizzle::One,
+                MTLTextureSwizzle::One,
+            ]
+        );
+        assert!(swizzle(1).is_err());
     }
 
     /// The bytes of a Metal buffer.
@@ -970,6 +1101,7 @@ mod tests {
             stride: 32,
             enabled: true,
             instanced: false,
+            divisor: 0,
         };
         let target = TargetDesc {
             address: 0x10_0000,
@@ -982,6 +1114,7 @@ mod tests {
             first: 0,
             count: 3,
             base_vertex: 0,
+            base_instance: 0,
             index_buffer: None,
             targets: vec![target],
             viewport: [4.0, 2.0, 0.5, 4.0, 2.0, 0.5],
