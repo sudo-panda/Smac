@@ -18,7 +18,9 @@ use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
-use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
+use crate::service::{
+    Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented, undocumented_from,
+};
 use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
@@ -97,6 +99,11 @@ impl Vsync {
         if !events.contains(&event) {
             events.push(event);
         }
+    }
+
+    /// Removes `event` from the list.
+    pub fn remove(&self, event: EventId) {
+        self.lock().retain(|&listed| listed != event);
     }
 
     /// The task that signals the events, for each vertical sync.
@@ -1649,7 +1656,47 @@ pub struct Vi2Session {
     vsync: Vsync,
     /// The native event of each slot, which the first use creates.
     native_events: [Option<EventId>; NATIVE_EVENTS],
+    /// The counter ticks of the last present of each timestamp recorder,
+    /// by the recorder number of the present minus 1.
+    recorded_ticks: [Option<u64>; 15],
 }
+
+/// The bytes of the u32 `values`, in order.
+fn words(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// The buffer slots that Lichii gives back after a present or a cancel:
+/// slots 0 to 14 (nx2_gsv.h, PresentClientBuffer and CancelClientBuffer).
+const AVAILABLE_SLOTS: u64 = 0x7fff;
+
+/// The refresh rate of the display in Hz (Lichii nx2_gsv.h,
+/// QueryDisplayRefreshRate).
+const REFRESH_RATE: u32 = 60;
+
+/// The SDR output of Lichii without a monitor with HDR: the peak luminance
+/// of 300 nits, "the Switch 2 HDR calibration's starting value", and the
+/// paper white of (300 * 2 + 2) / 3 = 200 nits (common/display_hdr.cpp,
+/// ResolveHdrOutput).
+const SDR_OUTPUT_FORMAT: u32 = 1;
+const PEAK_LUMINANCE: u32 = 300;
+const PAPER_WHITE: u32 = 200;
+
+/// The buffer resolution mode of the default display when the console is
+/// docked (Lichii nx2_gsv.h, GetBufferMaxResolution: 4 docked, 2 handheld).
+/// Smac's console is docked, as Eden's is by default.
+const DOCKED_MAX_RESOLUTION_MODE: u64 = 4;
+
+/// The u64 name of the default display: "default" (Lichii nx2_gsv.h,
+/// GetBufferMaxResolution).
+const DEFAULT_DISPLAY: u64 = 0x0074_6c75_6166_6564;
+
+/// The result of GetBufferMaxResolution for another display: module VI
+/// (114), description 7 (Lichii nx2_gsv.h).
+const RESULT_VI_7: u32 = 7 << 9 | 114;
 
 /// The number of native event slots of a vi2 session (Lichii nx2_gsv.h,
 /// m_native_events).
@@ -1779,6 +1826,212 @@ impl Vi2Session {
         undocumented(context, "Vi2Session 261", Vec::new())
     }
 
+    /// Commands 263, 265, 267, 269 and 271 (Bind...Event in Lichii: display
+    /// refresh rate, HDR status, HDR paper white, buffer max resolution and
+    /// mode capability): take a u64 display name and a u32 slot. Lichii
+    /// takes the slot off the vertical sync and fires it once, so the game
+    /// reads the current state (nx2_gsv.h, BindChange). The display of Smac
+    /// does not change, so the slot fires only that once.
+    fn bind_change(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let event = self.slot_event(request)?;
+        self.vsync.remove(event);
+        context.signal_event(event);
+        undocumented(
+            context,
+            &format!("Vi2Session {}", request.command),
+            Vec::new(),
+        )
+    }
+
+    /// Commands 262 to 272, even (Unbind...Event in Lichii): take a u64
+    /// display name and a u32 slot, and take the slot off its source
+    /// (nx2_gsv.h, UnbindNativeEvent).
+    fn unbind(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let event = self.slot_event(request)?;
+        self.vsync.remove(event);
+        undocumented(
+            context,
+            &format!("Vi2Session {}", request.command),
+            Vec::new(),
+        )
+    }
+
+    /// The event of the slot at offset 8 of the input of the bind commands.
+    fn slot_event(&self, request: &Request) -> Result<EventId, Error> {
+        let slot = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session {} with {} bytes of input, not 12",
+                    request.command,
+                    request.data.len()
+                ))
+            })?;
+        self.native_event(request.command, slot)
+    }
+
+    /// Command 103 (QueryDisplayRefreshRate in Lichii): a u32 refresh rate
+    /// and a u32 of 0 (nx2_gsv.h).
+    fn query_refresh_rate(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(context, "Vi2Session 103", words(&[REFRESH_RATE, 0]))
+    }
+
+    /// Command 104 (QueryDisplayHdrStatus in Lichii): a u64 output format
+    /// (1 SDR) and the u16 peak luminance in a u32 (nx2_gsv.h). Eglantine
+    /// gives a peak luminance of 400.
+    fn query_hdr_status(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented_from(
+            context,
+            "Vi2Session 104",
+            words(&[SDR_OUTPUT_FORMAT, 0, PEAK_LUMINANCE]),
+            "Lichii",
+        )
+    }
+
+    /// Command 105 (QueryDisplayHdrPaperWhite in Lichii): the u32 paper
+    /// white in nits (nx2_gsv.h). Eglantine gives 203.
+    fn query_hdr_paper_white(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented_from(
+            context,
+            "Vi2Session 105",
+            PAPER_WHITE.to_le_bytes().to_vec(),
+            "Lichii",
+        )
+    }
+
+    /// Command 106 (GetBufferMaxResolution in Lichii): takes a u64 display
+    /// name and gives the u64 resolution mode of the default display, or
+    /// the result VI 7 for another name (nx2_gsv.h).
+    fn get_buffer_max_resolution(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let name = u64_input(request, "Vi2Session 106")?;
+        if name != DEFAULT_DISPLAY {
+            context.warn(format!(
+                "Vi2Session 106 of the display {name:#x}: Smac gives the result {RESULT_VI_7:#x}, as \
+                 Lichii does"
+            ));
+            return Ok(Reply::with_result(RESULT_VI_7));
+        }
+        undocumented(
+            context,
+            "Vi2Session 106",
+            DOCKED_MAX_RESOLUTION_MODE.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 53 (GetRecordedTimestamps in Lichii): takes a u32 recorder,
+    /// a u64 mask of checkpoints and a u64 count, and writes the counter
+    /// ticks of the last present of the recorder once for each checkpoint,
+    /// at most the count, to the receive buffer; it gives the u32 size that
+    /// it wrote and two u32 of 0, or 0, 0 and 1 for a recorder without a
+    /// present (nx2_gsv.h).
+    fn get_recorded_timestamps(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(recorder), Some(checkpoints), Some(count)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "Vi2Session 53 with {} bytes of input, less than 20",
+                request.data.len()
+            )));
+        };
+        let ticks = self
+            .recorded_ticks
+            .get(recorder as usize)
+            .copied()
+            .flatten();
+        let Some(ticks) = ticks else {
+            let data = [0_u32, 0, 1].iter().flat_map(|word| word.to_le_bytes());
+            return undocumented_from(context, "Vi2Session 53", data.collect(), "Lichii");
+        };
+        let copies = u64::from((checkpoints & 0x1f).count_ones()).min(count) as usize;
+        let mut bytes: Vec<u8> = std::iter::repeat_n(ticks.to_le_bytes(), copies)
+            .flatten()
+            .collect();
+        let buffer = request.receives.first().copied();
+        let size = bytes
+            .len()
+            .min(buffer.map_or(0, |buffer| buffer.size as usize));
+        bytes.truncate(size);
+        if let Some(buffer) = buffer.filter(|_| size > 0) {
+            context.write(buffer.address, &bytes)?;
+        }
+        undocumented_from(
+            context,
+            "Vi2Session 53",
+            words(&[size as u32, 0, 0]),
+            "Lichii",
+        )
+    }
+
+    /// Command 228 (CancelClientBuffer in Lichii): the u64 available slots
+    /// and four u32 of 0 (nx2_gsv.h).
+    fn cancel_client_buffer(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let mut data = AVAILABLE_SLOTS.to_le_bytes().to_vec();
+        data.extend([0; 16]);
+        undocumented(context, "Vi2Session 228", data)
+    }
+
+    /// Command 229 (PresentClientBuffer in Lichii): presents an image. Lichii
+    /// reads the image at offset 12 of the input, the present interval at
+    /// offset 40, the timestamp recorder number in the low 4 bits of
+    /// offset 64, and the fence (the sync point ID inverted at offset 80,
+    /// the value at offset 88); it waits for the fence, draws the image,
+    /// waits for the vertical sync, notes the counter ticks for the
+    /// recorder, and gives the u64 available slots, a release fence (or 0)
+    /// and zeros (nx2_gsv.h, PresentClientBuffer). The null GPU draws
+    /// nothing: Smac notes the ticks and gives the slots with no release
+    /// fence at once.
+    fn present_client_buffer(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let recorder = request
+            .bytes::<4>(64)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 229 with {} bytes of input, less than 0x5c",
+                    request.data.len()
+                ))
+            })?
+            & 0xf;
+        if recorder != 0 {
+            let frequency = crate::console::Console::Switch2.counter_frequency() as u128;
+            let ticks = context.uptime().as_nanos() * frequency / 1_000_000_000;
+            self.recorded_ticks[recorder as usize - 1] = Some(ticks as u64);
+        }
+        let mut data = AVAILABLE_SLOTS.to_le_bytes().to_vec();
+        data.extend([0; 16]);
+        undocumented_from(context, "Vi2Session 229", data, "Lichii")
+    }
+
     /// Commands 1 and 3 (GetDisplayCount in Lichii, a guess): a u32 of 1,
     /// as Lichii gives (nx2_gsv.h, ReturnOne).
     fn return_one(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -1786,9 +2039,10 @@ impl Vi2Session {
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
 
-    /// Commands 51, 101, 111, 201, 251 and 301: Lichii gives its zeroed
-    /// reply, for "firmware commands
-    /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
+    /// Commands 13, 51, 101, 102, 107, 108, 111 to 113, 201, 202, 230 to
+    /// 232, 251, 252, 301, 302, 351 to 356, 358 and 359: Lichii gives its
+    /// zeroed reply, for "firmware commands without a known meaning"
+    /// (nx2_gsv.h, INx2Vi2Session).
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
         undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
@@ -1913,6 +2167,196 @@ impl Service for Vi2Session {
             id: 261,
             name: "BindDisplayVsyncEvent (Lichii's name)",
             handler: Vi2Session::bind_vsync,
+        },
+        Command {
+            id: 53,
+            name: "GetRecordedTimestamps (Lichii's name)",
+            handler: Vi2Session::get_recorded_timestamps,
+        },
+        Command {
+            id: 103,
+            name: "QueryDisplayRefreshRate (Lichii's name)",
+            handler: Vi2Session::query_refresh_rate,
+        },
+        Command {
+            id: 104,
+            name: "QueryDisplayHdrStatus (Lichii's name)",
+            handler: Vi2Session::query_hdr_status,
+        },
+        Command {
+            id: 105,
+            name: "QueryDisplayHdrPaperWhite (Lichii's name)",
+            handler: Vi2Session::query_hdr_paper_white,
+        },
+        Command {
+            id: 106,
+            name: "GetBufferMaxResolution (Lichii's name)",
+            handler: Vi2Session::get_buffer_max_resolution,
+        },
+        Command {
+            id: 228,
+            name: "CancelClientBuffer (Lichii's name)",
+            handler: Vi2Session::cancel_client_buffer,
+        },
+        Command {
+            id: 229,
+            name: "PresentClientBuffer (Lichii's name)",
+            handler: Vi2Session::present_client_buffer,
+        },
+        Command {
+            id: 263,
+            name: "BindDisplayRefreshRateEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 265,
+            name: "BindDisplayHdrStatusEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 267,
+            name: "BindDisplayHdrPaperWhiteEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 269,
+            name: "BindDisplayBufferMaxResolutionEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 271,
+            name: "BindDisplayModeCapabilityEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 262,
+            name: "UnbindDisplayVsyncEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 264,
+            name: "UnbindDisplayRefreshRateEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 266,
+            name: "UnbindDisplayHdrStatusEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 268,
+            name: "UnbindDisplayHdrPaperWhiteEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 270,
+            name: "UnbindDisplayBufferMaxResolutionEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 272,
+            name: "UnbindDisplayModeCapabilityEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 13,
+            name: "Unknown13",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 102,
+            name: "Unknown102",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 107,
+            name: "Unknown107",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 108,
+            name: "Unknown108",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 112,
+            name: "Unknown112",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 113,
+            name: "Unknown113",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 202,
+            name: "Unknown202",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 230,
+            name: "Unknown230",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 231,
+            name: "Unknown231",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 232,
+            name: "Unknown232",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 252,
+            name: "Unknown252",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 302,
+            name: "Unknown302",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 351,
+            name: "Unknown351",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 352,
+            name: "Unknown352",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 353,
+            name: "Unknown353",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 354,
+            name: "Unknown354",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 355,
+            name: "Unknown355",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 356,
+            name: "Unknown356",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 358,
+            name: "Unknown358",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 359,
+            name: "Unknown359",
+            handler: Vi2Session::zeroed,
         },
         Command {
             id: 301,
@@ -2246,6 +2690,120 @@ mod tests {
         let mut data = 0x0074_6c75_6166_6564_u64.to_le_bytes().to_vec();
         data.extend(slot.to_le_bytes());
         Request { data, ..tipc(261) }
+    }
+
+    /// A vi2 session whose native event of `slot` exists.
+    fn vi2_with_slot(slot: u32, context: &mut TestContext) -> (Vi2Session, Vsync) {
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        let acquire = Request {
+            data: slot.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        Session::invoke(&mut vi2, context, &acquire).unwrap();
+        (vi2, vsync)
+    }
+
+    fn with_display_slot(command: u32, slot: u32) -> Request {
+        Request {
+            data: bind(slot).data,
+            ..tipc(command)
+        }
+    }
+
+    /// A bind of a display change takes the slot off the vertical sync and
+    /// fires it once; an unbind takes it off and does not fire it.
+    #[test]
+    fn display_changes_fire_once_and_unbinds_take_the_slot_off() {
+        for (command, fires) in [(263, true), (271, true), (262, false), (272, false)] {
+            let mut context = TestContext::default();
+            let (mut vi2, vsync) = vi2_with_slot(3, &mut context);
+            let request = with_display_slot(command, 3);
+            let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+            assert!(vsync.lock().is_empty(), "{command}");
+            assert_eq!(context.events, [fires], "{command}");
+            // Command 31 and the bind or unbind.
+            assert_eq!(context.warnings.len(), 2);
+        }
+    }
+
+    /// The display queries give the values of Lichii; another display
+    /// than "default" gives the result VI 7.
+    #[test]
+    fn the_display_queries_give_the_values_of_lichii() {
+        let mut context = TestContext::default();
+        let mut vi2 = Vi2Session::default();
+        let mut query = |command: u32, data: Vec<u8>| {
+            let request = Request {
+                data,
+                ..tipc(command)
+            };
+            Session::invoke(&mut vi2, &mut context, &request).unwrap()
+        };
+        assert_eq!(query(103, Vec::new()).data, words(&[60, 0]));
+        assert_eq!(query(104, Vec::new()).data, words(&[1, 0, 300]));
+        assert_eq!(query(105, Vec::new()).data, words(&[200]));
+        let default = DEFAULT_DISPLAY.to_le_bytes().to_vec();
+        assert_eq!(query(106, default).data, 4_u64.to_le_bytes());
+        let other = query(106, 0x99_u64.to_le_bytes().to_vec());
+        assert_eq!(other, Reply::with_result(RESULT_VI_7));
+        let mut slots = 0x7fff_u64.to_le_bytes().to_vec();
+        slots.extend([0; 16]);
+        assert_eq!(query(228, Vec::new()).data, slots);
+        assert_eq!(query(13, Vec::new()).data, [0; STUB_REPLY_ZEROED_SIZE]);
+        assert_eq!(context.warnings.len(), 7);
+        for (warning, source) in context.warnings.iter().zip([
+            "Lichii and Eglantine do",
+            "Lichii does",
+            "Lichii does",
+            "Lichii and Eglantine do",
+            "Lichii does",
+        ]) {
+            assert!(warning.ends_with(source), "{warning}");
+        }
+    }
+
+    /// A present notes the counter ticks for its timestamp recorder, and
+    /// gives the available slots. GetRecordedTimestamps (53) then writes
+    /// the ticks once for each checkpoint, at most the count; a recorder
+    /// without a present gives 0, 0 and 1.
+    #[test]
+    fn presents_record_their_timestamps() {
+        let mut context = TestContext {
+            regions: vec![(0x1000, vec![0xaa; 0x20])],
+            uptime: Duration::from_secs(2),
+            ..TestContext::default()
+        };
+        let mut vi2 = Vi2Session::default();
+        let timestamps = |recorder: u32| {
+            let mut data = recorder.to_le_bytes().to_vec();
+            data.extend(0b111_u64.to_le_bytes());
+            data.extend(2_u64.to_le_bytes());
+            Request {
+                data,
+                receives: vec![crate::ipc::Buffer {
+                    address: 0x1000,
+                    size: 0x20,
+                }],
+                ..tipc(53)
+            }
+        };
+        let reply = Session::invoke(&mut vi2, &mut context, &timestamps(1)).unwrap();
+        assert_eq!(reply.data, words(&[0, 0, 1]));
+        let mut present = vec![0; 0x60];
+        present[64] = 2;
+        let request = Request {
+            data: present,
+            ..tipc(229)
+        };
+        let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+        assert_eq!(reply.data[..8], 0x7fff_u64.to_le_bytes());
+        let reply = Session::invoke(&mut vi2, &mut context, &timestamps(1)).unwrap();
+        assert_eq!(reply.data, words(&[16, 0, 0]));
+        let ticks = 62_500_000_u64.to_le_bytes();
+        assert_eq!(context.regions[0].1[..16], [ticks, ticks].concat());
+        assert_eq!(context.regions[0].1[16..], [0xaa; 16]);
     }
 
     /// A slot with an event binds to the vertical sync.

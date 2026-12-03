@@ -315,8 +315,8 @@ pub(crate) mod testing {
     use super::*;
 
     /// A context with guest memory in regions and events, which keeps the
-    /// output objects and the debug texts. It has no services, no clock and
-    /// no shared memory.
+    /// output objects and the debug texts. Its clock stands at `uptime`. It
+    /// has no services and no shared memory.
     #[derive(Default)]
     pub struct TestContext {
         /// The guest memory: each region is its address and its bytes.
@@ -333,6 +333,8 @@ pub(crate) mod testing {
         pub kept_transfer_memories: Vec<u32>,
         /// The deferrals of the requests that waited, in order.
         pub deferrals: Vec<super::Deferral>,
+        /// The time since the process started.
+        pub uptime: Duration,
     }
 
     /// The handle that `TestContext` gives for event `id`.
@@ -404,7 +406,7 @@ pub(crate) mod testing {
         }
 
         fn uptime(&self) -> Duration {
-            unreachable!("the test context has no clock")
+            self.uptime
         }
 
         fn create_event(&mut self) -> crate::event::EventId {
