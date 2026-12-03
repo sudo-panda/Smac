@@ -355,6 +355,15 @@ const BIND_GROUP_STRIDE: u32 = 0x20 / 4;
 pub const BIND_GROUPS: usize = 5;
 pub const CONSTANT_BUFFER_SLOTS: usize = 18;
 
+/// BEGIN and SET_PIPELINE_SHADER(0) of AMPERE_B (clc797.h), in words, and
+/// the distance between the methods of two pipeline stages. In each stage:
+/// SET_PIPELINE_SHADER (ENABLE 0:0, TYPE 7:4), then
+/// SET_PIPELINE_PROGRAM_ADDRESS_A (UPPER 7:0) at 0x14 and _B at 0x18.
+const BEGIN: u32 = 0x1618 / 4;
+const PIPELINE_SHADER: u32 = 0x2000 / 4;
+const PIPELINE_STRIDE: u32 = 0x40 / 4;
+const PIPELINES: u32 = 6;
+
 /// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
 /// SET_MME_SHADOW_SCRATCH(0).
 const SET_FALCON04: u32 = 0x2310 / 4;
@@ -763,6 +772,28 @@ impl Channel {
         Ok(Segment::Goes)
     }
 
+    /// For `SMAC_GPU_CAPTURE` (gpu_capture.rs): counts a draw and saves the
+    /// programs of its enabled pipeline stages.
+    fn capture_draw(&self, subchannel: usize, mappings: &GpuMappings, memory: &mut dyn GpuMemory) {
+        let Some(capture) = crate::gpu_capture::capture() else {
+            return;
+        };
+        capture.draw();
+        for stage in 0..PIPELINES {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            let shader = self.engine_value(subchannel, base);
+            if shader & 1 == 0 {
+                continue;
+            }
+            let address = u64::from(self.engine_value(subchannel, base + 0x14 / 4) & 0xff) << 32
+                | u64::from(self.engine_value(subchannel, base + 0x18 / 4));
+            capture.program(shader >> 4 & 0xf, address, |at, bytes| {
+                is_mapped(mappings, at, bytes.len() as u64)
+                    && read_gpu_into(mappings, memory, at, bytes).is_ok()
+            });
+        }
+    }
+
     /// Writes `value` to the method `method` (in words) of `subchannel`.
     fn call(
         &mut self,
@@ -818,6 +849,10 @@ impl Channel {
                     ((method - BIND_GROUP_CONSTANT_BUFFER) / BIND_GROUP_STRIDE) as usize,
                     value,
                 )
+            }
+            (AMPERE_B, BEGIN) => {
+                self.capture_draw(subchannel, mappings, memory);
+                Ok(())
             }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
