@@ -708,6 +708,37 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
     }
 
+    /// Command 911 (CreateDecoderImage in Lichii, InitializeDecoderImagePool
+    /// in Eglantine): takes the preference of
+    /// a decoder image (16 u32s, as command 991), a u32 count at 0x40 and
+    /// the u32 ID of a native memory at 0x44, and gives the u32 ID of the
+    /// first of `count` decoder images, whose IDs follow it (nx2_gsv.h).
+    /// The null GPU draws nothing, so Smac keeps only the IDs, as for
+    /// command 429.
+    fn command_911(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 911";
+        let count = tipc_word(CALL, request, 16)?.max(1);
+        let memory = tipc_word(CALL, request, 17)?;
+        let mut native = self.graphics.native.lock();
+        if !native.memories.contains_key(&memory) {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown native memory {memory}"
+            )));
+        }
+        let id = native.next_image.max(1);
+        native.next_image = id.checked_add(count).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{CALL} with {count} images, more than the IDs after {id}"
+            ))
+        })?;
+        drop(native);
+        undocumented(context, CALL, id.to_le_bytes().to_vec())
+    }
+
     /// Command 315 (CreateNativeWindowAliasImagePool in Lichii): takes the
     /// u32 ID of a native image pool (command 429) and a u32 count, and
     /// marks the pool as a pool of window images; Lichii uses the mark to
@@ -895,6 +926,11 @@ impl Service for GraphicsSupervisor {
             id: 202,
             name: "OpenSyncptSession (Lichii's name)",
             handler: GraphicsSupervisor::command_202,
+        },
+        Command {
+            id: 911,
+            name: "CreateDecoderImage (Lichii's name)",
+            handler: GraphicsSupervisor::command_911,
         },
         Command {
             id: 991,
@@ -4288,6 +4324,45 @@ mod tests {
             ..request(&preference)
         };
         assert!(Session::invoke(&mut supervisor, &mut context, &size).is_err());
+    }
+
+    /// A supervisor with native memory 1.
+    fn supervisor_with_memory(context: &mut TestContext) -> GraphicsSupervisor {
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut data = vec![1, 0, 0, 0];
+        data.extend(0x10_0000_u64.to_le_bytes());
+        let request = Request { data, ..tipc(111) };
+        Session::invoke(&mut supervisor, context, &request).unwrap();
+        supervisor
+    }
+
+    /// A decoder image request of `count` images in native memory
+    /// `memory`.
+    fn decoder_images(command: u32, count: u32, memory: u32) -> Request {
+        let mut words = [0_u32; 18];
+        words[1] = 1;
+        words[2] = 1919 | 1079 << 16;
+        words[16] = count;
+        words[17] = memory;
+        Request {
+            data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+            ..tipc(command)
+        }
+    }
+
+    /// Decoder images get the IDs of their pool: pools of 3 and 1 images
+    /// get the IDs 1 and 4. Unknown native memory gives an error.
+    #[test]
+    fn decoder_images_get_ids() {
+        let mut context = TestContext::default();
+        let mut supervisor = supervisor_with_memory(&mut context);
+        for (count, id) in [(3, 1_u32), (1, 4)] {
+            let request = decoder_images(911, count, 1);
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        let unknown = decoder_images(911, 1, 2);
+        assert!(Session::invoke(&mut supervisor, &mut context, &unknown).is_err());
     }
 
     /// Native memory gets the IDs 1, 2 and so on.
