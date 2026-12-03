@@ -628,7 +628,8 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
 /// the environment: `SMAC_TRACE_SVC=1` writes a line for each SVC, and
-/// `SMAC_TRACE_IPC=1` a line for each IPC request.
+/// `SMAC_TRACE_IPC=1` a line for each IPC request. On the standard error,
+/// each line starts with the seconds since the kernel started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
     pub svc: bool,
@@ -988,7 +989,10 @@ impl<M: UserMemory> Kernel<M> {
             exited: false,
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
-            trace_sink: Box::new(|line| eprintln!("{line}")),
+            trace_sink: {
+                let start = Instant::now();
+                Box::new(move |line| eprintln!("{}", timed_line(start.elapsed(), line)))
+            },
             debug_sink: None,
             modules: Modules::default(),
             warnings: VecDeque::new(),
@@ -2694,6 +2698,12 @@ fn modified_by_waiting_count(value: u32, count: i32, waiters: usize) -> u32 {
     }
 }
 
+/// A trace line on the standard error: the seconds since the kernel
+/// started, to the millisecond, then the line.
+fn timed_line(elapsed: Duration, line: &str) -> String {
+    format!("[{:9.3}] {line}", elapsed.as_secs_f64())
+}
+
 /// Four random u64 values from the host's /dev/urandom.
 fn host_random() -> Result<[u64; 4], Error> {
     let mut bytes = [0; 32];
@@ -2844,6 +2854,14 @@ mod tests {
     use super::*;
     use crate::console::Console;
     use crate::loader::NRO_SETTINGS;
+
+    #[test]
+    fn a_trace_line_starts_with_the_seconds_since_the_start() {
+        assert_eq!(
+            timed_line(Duration::from_millis(12_345), "svc 0x29"),
+            "[   12.345] svc 0x29"
+        );
+    }
 
     /// With waiters, a count that is not positive takes 2 off the value; a
     /// count that wakes all of them takes 1 off; a count that leaves some
