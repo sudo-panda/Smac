@@ -796,6 +796,15 @@ impl Interface for ApplicationFunctions {
 const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
 
 impl ApplicationFunctions {
+    /// NotifyRunning (40): a bool, true when the application became
+    /// running; Eden gives true (am/service/application_functions.cpp).
+    fn notify_running(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: vec![1],
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
     /// PopLaunchParameter (1): takes a u32 LaunchParameterKind and gives an
     /// IStorage with the next launch parameter of the kind. Eden gives the
     /// user channel data of the application that launched this one, and
@@ -918,6 +927,11 @@ impl Service for ApplicationFunctions {
             id: 1,
             name: "PopLaunchParameter",
             handler: ApplicationFunctions::pop_launch_parameter,
+        },
+        Command {
+            id: 40,
+            name: "NotifyRunning",
+            handler: ApplicationFunctions::notify_running,
         },
         Command {
             id: 21,
@@ -1345,6 +1359,16 @@ mod tests {
             Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
         assert_eq!(reply.data, b"en-US\0\0\0");
+    }
+
+    /// NotifyRunning gives true, as Eden gives it.
+    #[test]
+    fn notify_running_gives_true() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(40)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [1]);
     }
 
     /// Without a NACP, the display version is "1.0.0", as in Eden.
