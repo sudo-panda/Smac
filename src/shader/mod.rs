@@ -36,6 +36,14 @@
 //! The renderer compiles the source without fast math
 //! (`MTLMathMode.safe`): the emulation of rounding toward zero and NaN
 //! comparisons depends on exact IEEE arithmetic.
+//!
+//! Limits of this version: vertex attributes and textures are float
+//! (integer formats need other Metal types); constant buffer reads are not
+//! bounds-checked (the hardware reads zero past the end, Metal reads are
+//! undefined there, so the renderer binds the full buffer); an indirect
+//! branch (BRX) makes every instruction a `case`, and a target outside the
+//! code ends the thread; a sample with implicit derivatives in divergent
+//! control flow follows Metal's rules, not the hardware's.
 
 pub mod code;
 pub mod decode;

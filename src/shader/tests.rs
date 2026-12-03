@@ -242,6 +242,126 @@ fn vertex_memory() -> Vec<u8> {
     )
 }
 
+/// A pixel shader with one instruction of most supported operations, in
+/// two blocks, for the Metal compiler test. Field positions as in the
+/// builders above (NAK `OpFSetP`, `OpFSet`, `OpFMnMx`, `OpShf`, `OpPrmt`,
+/// `OpLop3`, `OpIMad64`, `OpI2F`, `OpF2I`, `OpFRnd`, `OpIAbs`, `OpIMnMx`,
+/// `OpSel`, `OpLea`, `OpR2UR`, `OpCS2R`, `OpLdc`, `OpTxq`, `OpKill`).
+fn pixel_many_operations() -> Vec<u8> {
+    let header = HeaderBuilder::new(5)
+        .field(192, 8, 0b01_01_01_01) // generic input 0: constant
+        .field(576, 4, 0xf) // color target 0
+        .bit(609); // depth
+    let r = |i: u8| u64::from(i);
+    let ops = [
+        ipa(1, 0x80),
+        ipa(2, 0x84),
+        // FSETP.LT.AND P1, PT, R1, R2, PT.
+        alu(0x00b, 1, 0, 1)
+            .set(32, 40, r(2))
+            .set(76, 80, 1)
+            .set(81, 84, 1)
+            .set(84, 87, 7)
+            .set(87, 90, 7),
+        // FSET.BF.NEU.AND R3, R1, R2, PT.
+        alu(0x00a, 1, 3, 1)
+            .set(32, 40, r(2))
+            .set(76, 80, 0xd)
+            .set(87, 90, 7),
+        // FMNMX R4, R1, R2, PT (minimum).
+        alu(0x009, 1, 4, 1).set(32, 40, r(2)).set(87, 90, 7),
+        // FSEL R5, R1, -R2, P1.
+        alu(0x008, 1, 5, 1)
+            .set(32, 40, r(2))
+            .bit(63, true)
+            .set(87, 90, 1),
+        // SHF.R.U32 R6, R1, 0x3, R2.
+        alu(0x019, 4, 6, 1)
+            .set(32, 64, 3)
+            .set(64, 72, r(2))
+            .set(73, 75, 3)
+            .bit(76, true),
+        // PRMT R7, R1, 0x3210, R2.
+        alu(0x016, 4, 7, 1).set(32, 64, 0x3210).set(64, 72, r(2)),
+        // LOP3.LUT P2, R8, R1, 0x8, RZ, 0xc0, !PT.
+        alu(0x012, 4, 8, 1)
+            .set(32, 64, 8)
+            .set(64, 72, r(RZ))
+            .set(72, 80, 0xc0)
+            .set(81, 84, 2)
+            .set(87, 91, 0xf),
+        // IMAD.WIDE.U32 R10, R1, R2, R12.
+        alu(0x025, 1, 10, 1)
+            .set(32, 40, r(2))
+            .set(64, 72, r(12))
+            .set(81, 84, 7),
+        // I2F.S32 R13, R1; F2I.S32.FLOOR R14, R1; FRND.CEIL R15, R1.
+        alu(0x106, 1, 13, 0)
+            .set(32, 40, r(1))
+            .bit(74, true)
+            .set(75, 77, 2)
+            .set(84, 86, 2),
+        alu(0x105, 1, 14, 0)
+            .set(32, 40, r(1))
+            .bit(72, true)
+            .set(75, 77, 2)
+            .set(78, 80, 1)
+            .set(84, 86, 2),
+        alu(0x107, 1, 15, 0)
+            .set(32, 40, r(1))
+            .set(75, 77, 2)
+            .set(78, 80, 2)
+            .set(84, 86, 2),
+        // IABS R16, R1; IMNMX R17, R1, R2, PT (signed minimum).
+        alu(0x013, 1, 16, 0).set(32, 40, r(1)),
+        alu(0x017, 1, 17, 1)
+            .set(32, 40, r(2))
+            .set(87, 90, 7)
+            .bit(73, true),
+        // SEL R18, R1, R2, !P2; LEA R19, R1, R2, 0x2.
+        alu(0x007, 1, 18, 1)
+            .set(32, 40, r(2))
+            .set(87, 90, 2)
+            .bit(90, true),
+        alu(0x011, 1, 19, 1)
+            .set(32, 40, r(2))
+            .set(64, 72, r(RZ))
+            .set(75, 80, 2)
+            .set(81, 84, 7),
+        // R2UR UR6, R1; FADD R20, R1, UR6 (form 6); CS2R R22, SRZ.
+        Builder::new(0x3c2)
+            .set(16, 22, 6)
+            .set(24, 32, r(1))
+            .set(81, 84, 7),
+        alu(0x021, 6, 20, 1).set(32, 38, 6).bit(91, true),
+        Builder::new(0x805)
+            .set(16, 24, r(22))
+            .set(72, 80, 0xff)
+            .bit(80, true),
+        // LDC.64 R24, c[0x1][R1+0x10]; MUFU.SIN R26, R1.
+        Builder::new(0xb82)
+            .set(16, 24, r(24))
+            .set(24, 32, r(1))
+            .set(38, 54, 0x10)
+            .set(54, 59, 1)
+            .set(73, 76, 5),
+        alu(0x108, 1, 26, 0).set(32, 40, r(1)).set(74, 80, 1),
+        // TXQ R27, R28, R1, c[0x2][0x60], mask 0x3.
+        Builder::new(0xb6f)
+            .set(16, 24, r(27))
+            .set(24, 32, r(RZ))
+            .set(40, 54, 0x60 / 4)
+            .set(54, 59, 2)
+            .set(64, 72, r(RZ))
+            .set(72, 76, 3),
+        // @P1 KILL; @P2 EXIT (the first block ends at each).
+        Builder::new(0x95b).set(12, 15, 1).set(87, 90, 7),
+        exit().set(12, 15, 2),
+        tex_2d([0, RZ], [1, 2], 0x60, 0x1),
+    ];
+    program(header, &ops)
+}
+
 fn translated(stage: Stage, program: &[u8]) -> Translation {
     translate(stage, program).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -349,6 +469,44 @@ fn memory_bindings() {
 }
 
 #[test]
+fn many_operations() {
+    let t = translated(Stage::Pixel, &pixel_many_operations());
+    assert_eq!(t.outputs, [Output::Color(0), Output::Depth]);
+    assert_eq!(t.constant_buffers, [1]);
+    for text in [
+        "float4 v0 [[user(locn0), flat]];",
+        "r1 = smac_u(in.v0[0]);",
+        "bool c = (smac_f(r1) < smac_f(r2));",
+        "r3 = ((((smac_f(r1) != smac_f(r2))) && true) ? 0x3f800000u : 0u);",
+        "r4 = smac_u(true ? fmin(smac_f(r1), smac_f(r2)) : fmax(smac_f(r1), smac_f(r2)));",
+        "r5 = smac_u(p1 ? smac_f(r1) : (-smac_f(r2)));",
+        "smac_shf(r1, 0x3u, r2, /* right= */ true, /* is_signed= */ false",
+        "r7 = smac_prmt(r1, 0x3210u, r2);",
+        "uint v = (a & b);",
+        "p2 = v != 0u;",
+        "ulong v = (ulong(r1) * ulong(r2)) + ((ulong(r13) << 32) | ulong(r12));",
+        "r13 = smac_u(float(int(r1)));",
+        "r14 = smac_f2s(floor(smac_f(r1)));",
+        "r15 = smac_u(ceil(smac_f(r1)));",
+        "r17 = uint(true ? min(int(r1), int(r2)) : max(int(r1), int(r2)));",
+        "r18 = (!p2 ? r1 : r2);",
+        "r19 = ((r1 << 2) + r2);",
+        "u6 = r1;",
+        "r20 = smac_u((smac_f(r1) + smac_f(u6)));",
+        "r22 = 0u;",
+        "r23 = 0u;",
+        "uint address = (r1 + 0x10u);",
+        "uint w1 = cb1[(address >> 2) + 1u];",
+        "r26 = smac_u(sinpi(2.0f * smac_f(r1)));",
+        "uint q0 = t0.get_width(0u);",
+        "discard_fragment();",
+        "out.depth = smac_f(r5);",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+}
+
+#[test]
 fn unsupported_instruction_names_opcode_and_offset() {
     let header = HeaderBuilder::new(1).field(428, 4, 0xf);
     // 0x80 MOV, 0x90 an opcode that the decoder does not know.
@@ -441,6 +599,7 @@ fn generated_msl_compiles_with_the_metal_compiler() {
         (Stage::Pixel, pixel_texture()),
         (Stage::Vertex, vertex_loop()),
         (Stage::Vertex, vertex_memory()),
+        (Stage::Pixel, pixel_many_operations()),
     ] {
         let t = translated(stage, &program);
         if let Err(error) = compile_msl(&t.msl) {
