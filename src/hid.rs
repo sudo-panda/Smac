@@ -1223,6 +1223,26 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// SetGyroscopeZeroDriftMode: takes a six-axis sensor handle, a drift
+    /// mode (0 loose, 1 standard, 2 tight: Eden hid_types.h,
+    /// GyroscopeZeroDriftMode) and the applet resource user ID. Smac gives
+    /// host motion without drift correction, so the mode has no effect.
+    fn set_zero_drift_mode(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const COMMAND: &str = "SetGyroscopeZeroDriftMode";
+        six_axis_handle(COMMAND, request)?;
+        let mode = request.bytes::<4>(4).map(u32::from_le_bytes);
+        if !matches!(mode, Some(0..=2)) {
+            return Err(Error::Unsupported(format!(
+                "hid {COMMAND} with the drift mode {mode:?}"
+            )));
+        }
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// GetVibrationDeviceInfo: takes a vibration device handle, and gives
     /// the type and the position of the device (libnx
     /// hidGetVibrationDeviceInfo, HidVibrationDeviceInfo): a linear
@@ -1376,6 +1396,11 @@ impl Service for Hid {
             id: 67,
             name: "StopSixAxisSensor",
             handler: Hid::stop_six_axis,
+        },
+        Command {
+            id: 79,
+            name: "SetGyroscopeZeroDriftMode",
+            handler: Hid::set_zero_drift_mode,
         },
         Command {
             id: 31,
@@ -2112,6 +2137,27 @@ mod tests {
             hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
                 .is_err()
         );
+    }
+
+    /// SetGyroscopeZeroDriftMode (79) takes the modes 0 to 2 for a
+    /// six-axis sensor handle, and has no effect.
+    #[test]
+    fn set_gyroscope_zero_drift_mode_takes_the_three_modes() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let handle: u32 = 3;
+        for mode in [0u32, 1, 2, 3] {
+            let mut data = handle.to_le_bytes().to_vec();
+            data.extend(mode.to_le_bytes());
+            data.extend([0; 8]);
+            let reply = hid.invoke(&mut Client(Vec::new()), &request(79, &data, None));
+            if mode < 3 {
+                assert_eq!(reply.unwrap(), Reply::with_result(RESULT_SUCCESS));
+            } else {
+                assert!(reply.is_err());
+            }
+        }
     }
 
     /// SendVibrationValues changes no value if one of its handles is
