@@ -36,6 +36,11 @@ const EMFILE: u32 = 24;
 /// The number of file descriptors of a process (Eden bsd.h, MAX_FD).
 const MAX_FD: usize = 128;
 
+/// The EventFdFlags: EFD_SEMAPHORE and EFD_NONBLOCK (Lichii
+/// sockets/bsd.cpp, EventFdState).
+const EFD_SEMAPHORE: u32 = 1;
+const EFD_NONBLOCK: u32 = 4;
+
 /// The domains AF_INET (Eden sockets.h, Domain::INET) and AF_INET6, the
 /// value of FreeBSD (Lichii sockets.h, Domain::INET6).
 const DOMAINS: [u32; 2] = [2, 28];
@@ -52,17 +57,37 @@ const SOCK_NONBLOCK: u32 = 0x2000_0000;
 /// sockets.h, Protocol).
 const PROTOCOLS: [u32; 3] = [0, 6, 17];
 
-/// A socket of the guest. It has no host socket.
+/// What a file descriptor of the guest holds.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
-struct Socket {
-    kind: u32,
-    protocol: u32,
+enum Descriptor {
+    /// A socket, with no host socket.
+    Socket { kind: u32, protocol: u32 },
+    /// An eventfd: its counter and its EventFdFlags (1 semaphore, 4
+    /// nonblocking; Lichii sockets/bsd.cpp, EventFdState).
+    EventFd { counter: u64, flags: u32 },
 }
 
 /// The file descriptors of the process, which all sessions share: slot
 /// `n` is file descriptor `n`.
-type Sockets = Arc<Mutex<Vec<Option<Socket>>>>;
+type Sockets = Arc<Mutex<Vec<Option<Descriptor>>>>;
+
+/// Puts `descriptor` in the lowest free slot of `sockets`, as Eden does
+/// (FindFreeFileDescriptorHandle), and gives the reply: the file
+/// descriptor, or -1 and EMFILE.
+fn open(sockets: &Sockets, descriptor: Descriptor) -> Reply {
+    let mut sockets = sockets.lock().unwrap_or_else(PoisonError::into_inner);
+    let fd = match sockets.iter().position(Option::is_none) {
+        Some(fd) => fd,
+        None if sockets.len() < MAX_FD => {
+            sockets.push(None);
+            sockets.len() - 1
+        }
+        None => return result(-1, EMFILE),
+    };
+    sockets[fd] = Some(descriptor);
+    result(fd as i32, 0)
+}
 
 /// Adds the services of `NAMES`, which share their file descriptors.
 pub fn register(registry: &mut crate::service::Registry) {
@@ -135,17 +160,35 @@ impl<const N: usize> Client<N> {
         if base == SOCK_STREAM {
             return Ok(result(-1, ENOTCONN));
         }
-        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
-        let fd = match sockets.iter().position(Option::is_none) {
-            Some(fd) => fd,
-            None if sockets.len() < MAX_FD => {
-                sockets.push(None);
-                sockets.len() - 1
-            }
-            None => return Ok(result(-1, EMFILE)),
+        Ok(open(&self.sockets, Descriptor::Socket { kind, protocol }))
+    }
+
+    /// EventFd (31, [7.0.0+]): takes the u32 EventFdFlags and then, at its
+    /// 8-byte alignment, the u64 initial value, as Lichii reads them
+    /// (sockets/bsd.cpp, EventFd), and gives an s32 file descriptor and a
+    /// u32 errno. Switchbrew gives no layout, and the stub of Eden reads
+    /// the u64 first; Lichii says that the flags come first in the
+    /// request.
+    /// Flags that are not known have no effect, with a warning, as Lichii
+    /// ignores them (EventFdImpl).
+    fn event_fd(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let (Some(flags), Some(counter)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<8>(8).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "bsd EventFd with {} bytes of input",
+                request.data.len()
+            )));
         };
-        sockets[fd] = Some(Socket { kind, protocol });
-        Ok(result(fd as i32, 0))
+        let unknown = flags & !(EFD_SEMAPHORE | EFD_NONBLOCK);
+        if unknown != 0 {
+            context.warn(format!(
+                "bsd EventFd with the unknown flags {unknown:#x}; Smac ignores them, as Lichii \
+                 does"
+            ));
+        }
+        Ok(open(&self.sockets, Descriptor::EventFd { counter, flags }))
     }
 
     /// Close (26): takes an s32 file descriptor, and gives an s32 of 0 and
@@ -203,6 +246,11 @@ impl<const N: usize> Service for Client<N> {
             id: 26,
             name: "Close",
             handler: Self::close,
+        },
+        Command {
+            id: 31,
+            name: "EventFd",
+            handler: Self::event_fd,
         },
         Command {
             id: 36,
@@ -333,5 +381,28 @@ mod tests {
             .invoke(&mut context, &request(2, words(&[2, 2, 0])))
             .unwrap();
         assert_eq!(reply.data, words(&[0, 0]));
+    }
+
+    /// EventFd takes the flags, then the initial value at offset 8, and
+    /// gives the lowest free file descriptor; unknown flags give a warning.
+    #[test]
+    fn event_fd_opens_a_file_descriptor() {
+        let mut context = TestContext::default();
+        let mut user = client::<1>();
+        for (flags, fd) in [(EFD_SEMAPHORE | EFD_NONBLOCK, 0), (0x80, 1)] {
+            let mut data = words(&[flags, 0]);
+            data.extend(5u64.to_le_bytes());
+            let reply = user.invoke(&mut context, &request(31, data)).unwrap();
+            assert_eq!(reply.data, words(&[fd, 0]));
+        }
+        assert_eq!(context.warnings.len(), 1);
+        let sockets = user.sockets.lock().unwrap();
+        assert!(matches!(
+            sockets[0],
+            Some(Descriptor::EventFd {
+                counter: 5,
+                flags: 5
+            })
+        ));
     }
 }
