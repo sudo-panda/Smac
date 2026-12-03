@@ -53,6 +53,12 @@ constant bool smac_depth_minus_one_to_one [[function_constant(0)]];
 constant bool smac_depth_fix = is_function_constant_defined(smac_depth_minus_one_to_one)
     && smac_depth_minus_one_to_one;
 
+// Function constant 1: the vertex stage negates clip-space y, for a guest
+// viewport whose y scale is positive (y down), which a Metal viewport
+// cannot express.
+constant bool smac_flip_y [[function_constant(1)]];
+constant bool smac_y_fix = is_function_constant_defined(smac_flip_y) && smac_flip_y;
+
 static inline float smac_f(uint x) { return as_type<float>(x); }
 static inline uint smac_u(float x) { return as_type<uint>(x); }
 
@@ -1486,7 +1492,8 @@ fn finish(mut e: Emitter<'_>, body: String, dispatch: bool, code: &Code) -> Tran
             "\nstatic SmacVertexOut smac_vertex_end(SmacVertexOut out) {\n    \
              if (smac_depth_fix) {\n        \
              out.position.z = (out.position.z + out.position.w) * 0.5f;\n    \
-             }\n    out.smac_inv_w = 1.0f / out.position.w;\n    return out;\n}\n",
+             }\n    if (smac_y_fix) {\n        out.position.y = -out.position.y;\n    }\n    \
+             out.smac_inv_w = 1.0f / out.position.w;\n    return out;\n}\n",
         );
     } else {
         msl.push_str("\nstruct SmacFragmentIn {\n    float4 position [[position]];\n");

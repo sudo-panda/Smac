@@ -588,6 +588,25 @@ fn compile_msl(source: &str) -> Result<(), String> {
     }
 }
 
+/// The vertex stage negates clip-space y when function constant 1 says
+/// so, for a guest viewport with y down; the pixel stage does not.
+#[test]
+fn the_vertex_stage_can_flip_y() {
+    let vertex = translated(Stage::Vertex, &vertex_passthrough());
+    assert!(
+        vertex
+            .msl
+            .contains("constant bool smac_flip_y [[function_constant(1)]];")
+    );
+    assert!(
+        vertex
+            .msl
+            .contains("if (smac_y_fix) {\n        out.position.y = -out.position.y;\n    }")
+    );
+    let pixel = translated(Stage::Pixel, &pixel_texture());
+    assert!(!pixel.msl.contains("out.position.y = -out.position.y"));
+}
+
 #[test]
 fn generated_msl_compiles_with_the_metal_compiler() {
     if !metal_compiler() {
