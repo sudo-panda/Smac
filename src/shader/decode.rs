@@ -359,6 +359,10 @@ pub enum Op {
         src: Src,
         signed: bool,
         round: Round,
+        /// The size of the integer: 8, 16 or 32 bits. A narrow unsigned
+        /// result saturates to its range and fills the register with zeros
+        /// above it.
+        bits: u8,
     },
     /// I2F and I2FP, 32-bit integer to 32-bit float.
     I2f {
@@ -1141,7 +1145,18 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
             let src = alu.second(word, fp)?;
             word.ignore(24, 32);
             let signed = word.bit(72);
-            sizes_32(word)?;
+            // The destination size, log2 of its bytes, in 75..77; Lichii
+            // lower_to_maxwell.h ("F2I NTZ") lowers the 8-bit and 16-bit
+            // forms to Maxwell F2I.U8 and F2I.U16.
+            let bits = match word.field(75, 77) {
+                0 if !signed => 8,
+                1 if !signed => 16,
+                2 => 32,
+                other => {
+                    return Err(format!("F2I destination size {other} (signed: {signed})"));
+                }
+            };
+            expect(word, 84, 86, 2, "source size")?;
             // NTZ (bit 77; NAK writes 0): Lichii lowers F2I with and without
             // it to the same Maxwell F2I ("F2I NTZ"); both give 0 for NaN
             // here.
@@ -1153,6 +1168,7 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
                 src,
                 signed,
                 round,
+                bits,
             }
         }
         // FRND: NAK `OpFRnd`, lines 2375 to 2419.
@@ -1852,6 +1868,23 @@ mod tests {
         // UMOV (0x082) exists only in forms 4 and 6.
         let error = decode(Builder::new(0x482).bytes(), 0x80).unwrap_err();
         assert!(error.to_string().contains("0x482"), "{error}");
+    }
+
+    #[test]
+    fn f2i_narrow_unsigned_destination() {
+        // F2I.U16.NTZ R12, R9: destination size 1 in 75..77, NTZ 77, source
+        // size 2 in 84..86 (NAK `OpF2I`).
+        let word = alu(0x105, 1, 12, 0)
+            .set(32, 40, 9)
+            .set(75, 77, 1)
+            .bit(77, true)
+            .set(84, 86, 2);
+        let Op::F2i { bits, signed, .. } = op(word) else {
+            panic!("not F2I");
+        };
+        assert_eq!((bits, signed), (16, false));
+        // A narrow signed destination is not supported.
+        assert!(decode_word(word.bit(72, true)).is_err());
     }
 
     #[test]

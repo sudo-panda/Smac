@@ -512,10 +512,14 @@ impl<'a> Emitter<'a> {
                 src,
                 signed,
                 round,
+                bits,
             } => {
                 let x = self.float(src)?;
                 let f = if *signed { "smac_f2s" } else { "smac_f2u" };
-                let v = format!("{f}({}({x}))", round_fn(*round));
+                let mut v = format!("{f}({}({x}))", round_fn(*round));
+                if *bits < 32 {
+                    v = format!("min({v}, {})", hex((1u32 << bits) - 1));
+                }
                 self.assign(&mut out, *dst, v);
             }
             Op::I2f {
