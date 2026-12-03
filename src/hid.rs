@@ -1136,12 +1136,17 @@ impl Image {
     /// below 16.
     fn push(&mut self, lifo: Lifo, state: impl FnOnce(&mut Image, usize, u64)) {
         let tail = self.get64(lifo.offset + LIFO_TAIL);
-        let sampling = self.get64(lifo.entry(tail)) + 1;
+        let sampling = (self.get64(lifo.entry(tail)) >> 1) + 1;
         let index = (tail + 1) % ENTRIES;
         let entry = lifo.entry(index);
         self.words[entry / 8..(entry + lifo.entry_size) / 8].fill(0);
-        // The atomic storage: the sampling number, then the state.
-        self.put64(entry, sampling);
+        // The atomic storage: the sampling number times 2, then the state.
+        // The storage number is a sequence lock: the SDK reads it, and
+        // reads the entry again while its bit 0 is set (a write in
+        // progress); Eden and Lichii write the sampling number shifted left
+        // by 1 (hid_core/resources/ring_lifo.h, WriteNextEntry). libnx only
+        // compares it before and after its copy.
+        self.put64(entry, sampling << 1);
         state(self, entry + 8, sampling);
         self.put64(lifo.offset + LIFO_TAIL, index);
         let count = self.get64(lifo.offset + LIFO_ENTRY_COUNT);
@@ -1591,7 +1596,8 @@ mod tests {
         assert_eq!(npad.get64(full_key + 0x10), 20 % 17);
         assert_eq!(npad.get64(full_key + 0x18), 16);
         let newest = full_key + 0x20 + 0x30 * (20 % 17);
-        assert_eq!(npad.get64(newest), 20);
+        // The storage number is the sampling number times 2.
+        assert_eq!(npad.get64(newest), 40);
         assert_eq!(npad.get64(newest + 8), 20);
         assert_eq!(npad.get64(newest + 0x10), 1 << 10);
         // x in the low word, y in the high word.
@@ -1606,7 +1612,7 @@ mod tests {
             npad.words[newest / 8..newest / 8 + 6]
         );
         let handheld = 0x28 + 0x350 + 0x20 + 0x30 * 3;
-        assert_eq!(npad.get64(handheld), 20);
+        assert_eq!(npad.get64(handheld), 40);
         assert!(
             npad.words[handheld / 8 + 2..handheld / 8 + 6]
                 .iter()
@@ -1787,7 +1793,7 @@ mod tests {
         let entry = |lifo: usize| 0x1758 + 0x708 * lifo + 0x20 + 0x68 * 2;
         for (lifo, motion) in [(2, left), (3, right)] {
             let at = entry(lifo);
-            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            assert_eq!(npad.get64(at), 4, "LIFO {lifo}");
             // The delta time in nanoseconds and the sampling number.
             assert_eq!(npad.get64(at + 8), 4_000_000);
             assert_eq!(npad.get64(at + 0x10), 2);
@@ -1799,7 +1805,7 @@ mod tests {
         }
         for lifo in [0, 1, 4, 5] {
             let at = entry(lifo);
-            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            assert_eq!(npad.get64(at), 4, "LIFO {lifo}");
             assert_eq!(npad.get64(at + 0x10), 2);
             let state = &npad.words[at / 8 + 1..(at + 0x68) / 8];
             assert_eq!(state.iter().filter(|&&word| word != 0).count(), 1);
