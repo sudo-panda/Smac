@@ -318,6 +318,15 @@ pub struct Channel {
     in_macro: bool,
 }
 
+/// SET_CONSTANT_BUFFER_SELECTOR_B (ADDRESS_UPPER 7:0) and _C, and
+/// LOAD_CONSTANT_BUFFER_OFFSET (15:0) and LOAD_CONSTANT_BUFFER(0) to (15)
+/// of AMPERE_B (clc797.h), in words.
+const CONSTANT_BUFFER_SELECTOR_B: u32 = 0x2384 / 4;
+const CONSTANT_BUFFER_SELECTOR_C: u32 = 0x2388 / 4;
+const LOAD_CONSTANT_BUFFER_OFFSET: u32 = 0x238c / 4;
+const LOAD_CONSTANT_BUFFER: u32 = 0x2390 / 4;
+const LOAD_CONSTANT_BUFFER_LAST: u32 = 0x23cc / 4;
+
 /// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
 /// SET_MME_SHADOW_SCRATCH(0).
 const SET_FALCON04: u32 = 0x2310 / 4;
@@ -767,6 +776,9 @@ impl Channel {
             // scratch register 0 to 1 when it is done; macros wait for that
             // (Mesa nvk_cmd_draw.c, mme_set_priv_reg). The null GPU has no
             // privileged registers: it only sets scratch register 0.
+            (AMPERE_B, LOAD_CONSTANT_BUFFER..=LOAD_CONSTANT_BUFFER_LAST) => {
+                self.load_constant_buffer(subchannel, value, mappings, memory)
+            }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
                 Ok(())
@@ -901,6 +913,32 @@ impl Channel {
             self.qmds
                 .signal(address, Pcas::InvalidateCopySchedule, mappings, memory)?;
         }
+        Ok(())
+    }
+
+    /// LOAD_CONSTANT_BUFFER: writes `value` at LOAD_CONSTANT_BUFFER_OFFSET
+    /// bytes into the constant buffer of SET_CONSTANT_BUFFER_SELECTOR, and
+    /// moves the offset on by 4 bytes, as Eden does
+    /// (Maxwell3D::ProcessCBMultiData).
+    fn load_constant_buffer(
+        &mut self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_B) & 0xff)
+            << 32
+            | u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_C));
+        let offset = self.engine_value(subchannel, LOAD_CONSTANT_BUFFER_OFFSET) & 0xffff;
+        write_gpu(
+            mappings,
+            memory,
+            address + u64::from(offset),
+            &value.to_le_bytes(),
+        )?;
+        self.engine
+            .insert((subchannel, LOAD_CONSTANT_BUFFER_OFFSET), offset + 4);
         Ok(())
     }
 
@@ -2488,6 +2526,28 @@ mod tests {
                 .contains("MME macro 0 has no start address"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn constant_buffer_loads_write_memory() {
+        // AMPERE_B on subchannel 0; the constant buffer at GPU 0x1_0000_1000
+        // from offset 8; two words, through LOAD_CONSTANT_BUFFER(0) and (1).
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_B, 3),
+            1,
+            0x1000,
+            8,
+            header(1, 0, LOAD_CONSTANT_BUFFER, 2),
+            0xaa,
+            0xbb,
+        ]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1008), 0xaa);
+        assert_eq!(u32_at(&memory, 0x100c), 0xbb);
     }
 
     /// SET_FALCON04 sets MME scratch register 0 to 1 at once, as the
