@@ -1300,6 +1300,37 @@ impl GpuSession {
         undocumented(context, "GpuSession 211", Vec::new())
     }
 
+    /// Command 212 (NormalModifyMemoryKind4K in Lichii): changes the kind
+    /// of GPU addresses, as a job of a slot. Lichii reads the u32 address
+    /// space, the u64 first and last GPU addresses at the offsets 4 and 12,
+    /// the u8 wanted kind at offset 20, the fallback kind at 24, a sync
+    /// flag at 28 and the u32 slot at offset 32; kinds do not matter to its
+    /// GPU, so it keeps the mapping, signals the event of the slot and
+    /// gives the wanted kind as the applied one (nx2_gsv.h, SubModifyKind).
+    /// Eglantine does the same, and so does Smac.
+    fn modify_memory_kind(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(kind), Some(slot)) = (
+            request.bytes::<4>(20).map(u32::from_le_bytes),
+            request.bytes::<4>(32).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 212 with {} bytes of input, less than 0x24",
+                request.data.len()
+            )));
+        };
+        let event = self.event_of_id(context, slot, 212)?;
+        context.signal_event(event);
+        undocumented(
+            context,
+            "GpuSession 212",
+            (kind & 0xff).to_le_bytes().to_vec(),
+        )
+    }
+
     /// Command 213 (NormalUnmapGpuMemory4K in Lichii): unmaps GPU addresses,
     /// as a job of a slot. Lichii reads the u64 first and last GPU addresses
     /// at the offsets 4 and 12 of the input and the u32 slot at offset 0x18;
@@ -1618,6 +1649,11 @@ impl Service for GpuSession {
             id: 211,
             name: "NormalMapGpuMemory4K (Lichii's name)",
             handler: GpuSession::map_gpu_memory,
+        },
+        Command {
+            id: 212,
+            name: "NormalModifyMemoryKind4K (Lichii's name)",
+            handler: GpuSession::modify_memory_kind,
         },
         Command {
             id: 213,
@@ -2889,6 +2925,27 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
         );
+    }
+
+    /// A kind change job signals the event of its slot and gives the
+    /// wanted kind as the applied one.
+    #[test]
+    fn a_kind_change_job_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let mut data = vec![0; 0x24];
+        data[20..24].copy_from_slice(&0x1fe_u32.to_le_bytes());
+        data[32..36].copy_from_slice(&5_u32.to_le_bytes());
+        let request = Request { data, ..tipc(212) };
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data, 0xfe_u32.to_le_bytes());
+        assert_eq!(context.events, [true]);
+        assert_eq!(context.warnings.len(), 1);
+        let short = Request {
+            data: vec![0; 0x20],
+            ..tipc(212)
+        };
+        assert!(Session::invoke(&mut gpu, &mut context, &short).is_err());
     }
 
     /// The second session shares the events of the IDs.
