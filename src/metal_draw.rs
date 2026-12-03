@@ -39,8 +39,13 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 /// The kinds of the copies of guest memory of a batch (`guest_copy`): the
 /// bytes as they are, and index buffers with 8-bit indices made 16-bit.
-const PLAIN_COPY: u8 = 0;
-const INDEX_COPY: u8 = 1;
+const PLAIN_COPY: u64 = 0;
+const INDEX_COPY: u64 = 1;
+/// Constant buffers, with the number of their last write in bits 8 and up.
+const CONSTANT_COPY: u64 = 2;
+
+/// The views that the cache keeps before it starts again.
+const MAX_VIEWS: usize = 4096;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Reads guest GPU memory: copies the bytes at a GPU address, and gives
@@ -156,6 +161,9 @@ pub struct DrawState {
     /// group 4) stages, by slot.
     pub vertex_constant_buffers: Vec<Option<(u64, u32)>>,
     pub pixel_constant_buffers: Vec<Option<(u64, u32)>>,
+    /// For the vertex and pixel constant buffers by slot, the number of
+    /// the last LOAD_CONSTANT_BUFFER write to them (0 for none).
+    pub constant_buffer_writes: [Vec<u64>; 2],
     /// SET_VERTEX_ATTRIBUTE_A(0) to (31).
     pub attributes: [u32; 32],
     pub streams: [Stream; 16],
@@ -281,6 +289,9 @@ pub(crate) struct DrawCaches {
     /// The libraries of vertex programs with integer attributes, by
     /// program and attribute types.
     variants: HashMap<(usize, String), Retained<ProtocolObject<dyn MTLLibrary>>>,
+    /// The views of textures by texture, header swizzle and type (the view
+    /// holds its texture, so the address stays its own).
+    views: HashMap<(usize, [u32; 4], usize), Texture>,
     /// The addresses of the targets that the textures of the draw being
     /// made read.
     sampled_targets: Vec<u64>,
@@ -646,9 +657,19 @@ impl MetalGpu {
             });
         }
         let keep = Vec::new();
-        for (stage, program, constant_buffers) in [
-            (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
-            (Stage::Pixel, &pixel, &state.pixel_constant_buffers),
+        for (stage, program, constant_buffers, writes) in [
+            (
+                Stage::Vertex,
+                &vertex,
+                &state.vertex_constant_buffers,
+                &state.constant_buffer_writes[0],
+            ),
+            (
+                Stage::Pixel,
+                &pixel,
+                &state.pixel_constant_buffers,
+                &state.constant_buffer_writes[1],
+            ),
         ] {
             for (index, &slot) in program.translation.constant_buffers.iter().enumerate() {
                 let (address, size) = constant_buffers
@@ -665,8 +686,19 @@ impl MetalGpu {
                     .copied()
                     .flatten()
                     .map_or(size, |extent| extent.min(size));
-                let bytes = read_bytes(read, address, (extent as usize).max(16));
-                let data = self.upload_bytes(&bytes)?;
+                // The same bytes since the last write read once a batch.
+                let write = writes.get(slot as usize).copied().unwrap_or(0);
+                let tag = CONSTANT_COPY | write << 8;
+                let length = u64::from(extent).max(16);
+                let data = match self.guest_copy(address, length, tag) {
+                    Some(data) => data,
+                    None => {
+                        let bytes = read_bytes(read, address, length as usize);
+                        let data = self.upload_bytes(&bytes)?;
+                        self.keep_guest_copy(address, length, tag, data.clone());
+                        data
+                    }
+                };
                 // SAFETY: the arena outlives the command buffer, and the
                 // index is a buffer slot of the function.
                 unsafe {
@@ -1264,7 +1296,17 @@ impl MetalGpu {
             }
             None => self.uploaded_texture(&header, words, read)?,
         };
-        texture_view(&texture, &header, kind)
+        // Views are made once for each texture, swizzle and type.
+        let key = (Retained::as_ptr(&texture) as usize, header.swizzle, kind.0);
+        if let Some(view) = self.draw_caches.views.get(&key) {
+            return Ok(view.clone());
+        }
+        let view = texture_view(&texture, &header, kind)?;
+        if self.draw_caches.views.len() >= MAX_VIEWS {
+            self.draw_caches.views.clear();
+        }
+        self.draw_caches.views.insert(key, view.clone());
+        Ok(view)
     }
 
     /// The texture of `header` (from the header `words`), uploaded from
@@ -1852,6 +1894,7 @@ mod tests {
             pixel_program: 0x2000,
             vertex_constant_buffers: Vec::new(),
             pixel_constant_buffers: Vec::new(),
+            constant_buffer_writes: [Vec::new(), Vec::new()],
             attributes,
             streams,
             texture_headers: 0,

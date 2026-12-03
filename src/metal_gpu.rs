@@ -63,7 +63,7 @@ struct Batch {
     draws: u32,
     /// Copies of guest memory that the draws of the batch read, by GPU
     /// address, size and kind (see `guest_copy`).
-    memory: HashMap<(u64, u64, u8), Slice>,
+    memory: HashMap<(u64, u64, u64), Slice>,
     /// The upload arena that the draws fill, and its bytes in use.
     arena: Option<(Buffer, usize)>,
 }
@@ -291,7 +291,7 @@ pub struct MetalGpu {
     samples: HashMap<u64, u64>,
     /// The visibility result slots of draws whose samples are not in
     /// `samples` yet: the buffer, the slot and the counter.
-    pending_samples: Vec<(Buffer, usize, u64)>,
+    pending_samples: Vec<(Buffer, usize, u64, CommandBuffer)>,
 }
 
 // SAFETY: Metal devices, command queues, pipeline states and textures can
@@ -523,7 +523,13 @@ impl MetalGpu {
             let (buffer, next) = pass.visibility.as_mut().expect("the pass counts");
             pass.encoder
                 .setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *next * 8);
-            self.pending_samples.push((buffer.clone(), *next, counter));
+            let commands = self
+                .batch
+                .buffer
+                .clone()
+                .expect("an open pass has commands");
+            self.pending_samples
+                .push((buffer.clone(), *next, counter, commands));
             *next += 1;
         } else if pass.visibility.is_some() {
             pass.encoder
@@ -595,23 +601,24 @@ impl MetalGpu {
 
     /// The samples that passed the tests in the draws of sample counter
     /// `counter` since its reset (the ZPASS_PIXEL_CNT reports of clc797.h).
-    /// It waits for the GPU.
+    /// The draws of commands that the GPU has not completed are not in it
+    /// yet.
     pub fn samples(&mut self, counter: u64) -> u64 {
-        self.flush();
-        if let Some((buffer, _)) = self.in_flight.last() {
-            buffer.waitUntilCompleted();
-        }
+        // The draws whose commands the GPU has not completed count in a
+        // later report: the report does not wait for the GPU, as the
+        // asynchronous queries of Eden do not.
         let mut total = self.samples.get(&counter).copied().unwrap_or(0);
-        self.pending_samples.retain(|(buffer, slot, owner)| {
-            if *owner != counter {
-                return true;
-            }
-            // SAFETY: the GPU has completed the pass of the shared buffer,
-            // which has VISIBILITY_SLOTS u64s.
-            let value = unsafe { *buffer.contents().cast::<u64>().as_ptr().add(*slot) };
-            total += value;
-            false
-        });
+        self.pending_samples
+            .retain(|(buffer, slot, owner, commands)| {
+                if *owner != counter || commands.status() != MTLCommandBufferStatus::Completed {
+                    return true;
+                }
+                // SAFETY: the GPU has completed the pass of the shared buffer,
+                // which has VISIBILITY_SLOTS u64s.
+                let value = unsafe { *buffer.contents().cast::<u64>().as_ptr().add(*slot) };
+                total += value;
+                false
+            });
         self.samples.insert(counter, total);
         total
     }
@@ -620,7 +627,7 @@ impl MetalGpu {
     /// ZPASS_PIXEL_CNT): the draws before it no longer count.
     pub fn reset_samples(&mut self, counter: u64) {
         self.pending_samples
-            .retain(|(_, _, owner)| *owner != counter);
+            .retain(|(_, _, owner, _)| *owner != counter);
         self.samples.insert(counter, 0);
     }
 
@@ -715,15 +722,20 @@ impl MetalGpu {
 
     /// The copy of guest memory at `address` of `size` bytes and `kind`
     /// that a draw of the batch made, if one did.
-    pub(crate) fn guest_copy(&self, address: u64, size: u64, kind: u8) -> Option<Slice> {
+    pub(crate) fn guest_copy(&self, address: u64, size: u64, kind: u64) -> Option<Slice> {
         self.batch.memory.get(&(address, size, kind)).cloned()
     }
 
     /// Keeps `buffer`, a copy of guest memory, for the other draws of the
     /// batch: the frame reads the same memory again (vertex streams,
     /// global memory). The copy engine's writes forget it (`forget_memory`).
-    pub(crate) fn keep_guest_copy(&mut self, address: u64, size: u64, kind: u8, buffer: Slice) {
+    pub(crate) fn keep_guest_copy(&mut self, address: u64, size: u64, kind: u64, buffer: Slice) {
         self.batch.memory.insert((address, size, kind), buffer);
+    }
+
+    /// Forgets all copies of guest memory of the batch.
+    pub fn forget_copies(&mut self) {
+        self.batch.memory.clear();
     }
 
     /// Forgets the copies of guest memory of the batch that overlap

@@ -337,6 +337,9 @@ pub struct Channel {
     /// True after DRAW_INDEX_BUFFER: the draw at END is indexed (Eden
     /// DrawManager, draw_indexed).
     indexed: bool,
+    /// The last LOAD_CONSTANT_BUFFER write to each constant buffer, by its
+    /// GPU address: a number that no other write has.
+    constant_buffer_writes: HashMap<u64, u64>,
     /// The ID of the ZPASS_PIXEL_CNT sample counter of the channel, made on
     /// first use.
     sample_counter: OnceLock<u64>,
@@ -597,6 +600,13 @@ impl Channels {
         memory: &mut dyn GpuMemory,
         syncpoints: &SyncPoints,
     ) -> Result<(), Error> {
+        // Between submissions the CPU can write the memory that the Metal
+        // GPU copied for the draws of its batch.
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            gpu.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_copies();
+        }
         let mut channels = self.lock();
         loop {
             let mut ran = false;
@@ -1157,6 +1167,17 @@ impl Channel {
             pixel_program,
             vertex_constant_buffers: self.constant_buffers[0].to_vec(),
             pixel_constant_buffers: self.constant_buffers[4].to_vec(),
+            constant_buffer_writes: [0, 4].map(|group| {
+                self.constant_buffers[group]
+                    .iter()
+                    .map(|bound| {
+                        bound
+                            .and_then(|(address, _)| self.constant_buffer_writes.get(&address))
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            }),
             attributes: std::array::from_fn(|i| value(VERTEX_ATTRIBUTE_A + i as u32)),
             streams,
             texture_headers: u64::from(value(TEX_HEADER_POOL_A) & 0xff) << 32
@@ -1527,6 +1548,9 @@ impl Channel {
         )?;
         self.engine
             .insert((subchannel, LOAD_CONSTANT_BUFFER_OFFSET), offset + 4);
+        static WRITES: AtomicU64 = AtomicU64::new(1);
+        self.constant_buffer_writes
+            .insert(address, WRITES.fetch_add(1, Ordering::Relaxed));
         Ok(())
     }
 
@@ -3618,6 +3642,55 @@ mod tests {
         assert!(enabled(&[(RENDER_ENABLE_A, 4)], 6).unwrap());
         assert!(!enabled(&[(GLOBAL_RENDER_ENABLE_A, 0), (RENDER_ENABLE_A, 1)], 0).unwrap());
         assert!(enabled(&[(RENDER_ENABLE_A, 2)], 0).is_err());
+    }
+
+    /// Each LOAD_CONSTANT_BUFFER write gives the constant buffer a new
+    /// number, which the draw state carries for its bound slots, so that a
+    /// renderer copies a buffer again only after a write; a slot without a
+    /// write has 0.
+    #[test]
+    fn constant_buffer_writes_are_numbered() {
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CT_SELECT, 1),
+            1,
+            header(1, 0, 0x800 / 4, 5),
+            1,
+            0x8000,
+            8,
+            4,
+            0xd5,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_A, 3),
+            0x100,
+            1,
+            0x1000,
+            // Slot 0 of the vertex group, slot 1 of the pixel group.
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER, 1),
+            1,
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER + 4 * BIND_GROUP_STRIDE, 1),
+            1 << 4 | 1,
+        ];
+        for (stage, kind, address) in [(1, 1, 0x1000), (5, 5, 0x2000)] {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            words.extend([header(1, 0, base, 1), 1 | kind << 4]);
+            words.extend([header(1, 0, base + 0x14 / 4, 2), 1, address]);
+        }
+        let writes = |words: &[u32]| {
+            let (mappings, mut memory, entry) = setup(words);
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.draw_state(0).unwrap().constant_buffer_writes
+        };
+        assert_eq!(writes(&words), [vec![0; 18], vec![0; 18]]);
+        words.extend([header(1, 0, LOAD_CONSTANT_BUFFER, 1), 7]);
+        let first = writes(&words);
+        assert_ne!(first[0][0], 0);
+        assert_eq!(first[1][1], first[0][0]);
+        assert_eq!(first[1][0], 0);
+        words.extend([header(1, 0, LOAD_CONSTANT_BUFFER, 1), 8]);
+        let second = writes(&words);
+        assert_ne!(second[0][0], first[0][0]);
     }
 
     /// Disabled color targets at the end of SET_CT_SELECT take no
