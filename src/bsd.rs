@@ -27,6 +27,9 @@ pub const NAMES: [&str; 2] = ["bsd:s", "bsd:u"];
 /// The Linux errno ENOTCONN (Eden sockets.h, Errno::NOTCONN).
 const ENOTCONN: u32 = 107;
 
+/// The Linux errno EBADF (Eden sockets.h, Errno::BADF).
+const EBADF: u32 = 9;
+
 /// The Linux errno EMFILE (Eden sockets.h, Errno::MFILE).
 const EMFILE: u32 = 24;
 
@@ -145,6 +148,30 @@ impl<const N: usize> Client<N> {
         Ok(result(fd as i32, 0))
     }
 
+    /// Close (26): takes an s32 file descriptor, and gives an s32 of 0 and
+    /// errno 0, or -1 and EBADF for a file descriptor that is not open
+    /// (Switchbrew Sockets_services; Eden bsd.cpp, CloseImpl).
+    fn close(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let Some(fd) = request.bytes::<4>(0).map(i32::from_le_bytes) else {
+            return Err(Error::Unsupported(format!(
+                "bsd Close with {} bytes of input",
+                request.data.len()
+            )));
+        };
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| sockets.get_mut(fd))
+            .filter(|slot| slot.is_some());
+        Ok(match slot {
+            Some(slot) => {
+                *slot = None;
+                result(0, 0)
+            }
+            None => result(-1, EBADF),
+        })
+    }
+
     /// Command 36 ([18.0.0+]): Switchbrew gives no name and no arguments.
     /// Lichii and Eglantine call it RegisterClientSwitch2: 16 bytes of input
     /// and the PID, and an s32 errno of 0, as RegisterClient gives
@@ -171,6 +198,11 @@ impl<const N: usize> Service for Client<N> {
             id: 2,
             name: "Socket",
             handler: Self::socket,
+        },
+        Command {
+            id: 26,
+            name: "Close",
+            handler: Self::close,
         },
         Command {
             id: 36,
@@ -275,5 +307,31 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("bsd Socket of the domain"));
         }
+    }
+
+    /// Close frees a file descriptor, which the next socket takes again; a
+    /// file descriptor that is not open gives -1 and EBADF.
+    #[test]
+    fn close_frees_a_file_descriptor() {
+        let mut context = TestContext::default();
+        let mut user = client::<1>();
+        for _ in 0..2 {
+            user.invoke(&mut context, &request(2, words(&[2, 2, 0])))
+                .unwrap();
+        }
+        let reply = user
+            .invoke(&mut context, &request(26, words(&[0])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[0, 0]));
+        for fd in [0, 2, u32::MAX] {
+            let reply = user
+                .invoke(&mut context, &request(26, words(&[fd])))
+                .unwrap();
+            assert_eq!(reply.data, words(&[u32::MAX, EBADF]));
+        }
+        let reply = user
+            .invoke(&mut context, &request(2, words(&[2, 2, 0])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[0, 0]));
     }
 }
