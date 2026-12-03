@@ -17,6 +17,11 @@
 //! Horizon also moves the first thread of priority 59 (63 on core 3) to
 //! the back of its queue every 10 ms (yuzu GlobalSchedulerContext::
 //! PreemptThreads and KScheduler::RotateScheduledQueue). Smac does not.
+//!
+//! A core with no runnable thread of its own takes the best runnable
+//! thread of a busy core whose affinity mask has the core, as Horizon
+//! migrates suggested threads to idle cores (Eden k_scheduler.cpp,
+//! UpdateHighestPriorityThreadsImpl).
 
 use std::collections::BTreeMap;
 
@@ -49,6 +54,8 @@ pub enum State {
 struct Thread {
     priority: u8,
     core: usize,
+    /// The cores that the thread may run on: bit `n` for core `n`.
+    affinity: u64,
     state: State,
     /// The order in which runnable threads of one priority run.
     queued: u64,
@@ -71,6 +78,7 @@ impl Scheduler {
         let thread = Thread {
             priority,
             core,
+            affinity: 1 << core,
             state: State::Created,
             queued: 0,
         };
@@ -117,6 +125,15 @@ impl Scheduler {
     }
 
     /// The core that runs thread `id`, if one does.
+    /// Sets the cores that the thread `id` may run on: bit `n` for core
+    /// `n` (svcSetThreadCoreMask).
+    pub fn set_affinity(&mut self, id: ThreadId, mask: u64) {
+        self.threads
+            .get_mut(&id)
+            .expect("a thread of the process")
+            .affinity = mask;
+    }
+
     pub fn running_core(&self, id: ThreadId) -> Option<usize> {
         self.running.iter().position(|&running| running == Some(id))
     }
@@ -164,7 +181,7 @@ impl Scheduler {
     /// gives it. The core must run no thread.
     pub fn take_next(&mut self, core: usize) -> Option<ThreadId> {
         assert!(self.running[core].is_none(), "core {core} runs a thread");
-        let id = self.best(core)?;
+        let id = self.best(core).or_else(|| self.migrate(core))?;
         self.threads.get_mut(&id).unwrap().state = State::Running;
         self.running[core] = Some(id);
         Some(id)
@@ -226,6 +243,24 @@ impl Scheduler {
             .map(|(&id, _)| id)
     }
 
+    /// Moves to `core` the best runnable thread of another core that runs
+    /// a thread, if its affinity has `core`, and gives it.
+    fn migrate(&mut self, core: usize) -> Option<ThreadId> {
+        let id = self
+            .threads
+            .iter()
+            .filter(|(_, thread)| {
+                thread.state == State::Runnable
+                    && thread.core != core
+                    && thread.affinity & 1 << core != 0
+                    && self.running[thread.core].is_some()
+            })
+            .min_by_key(|(_, thread)| (thread.priority, thread.queued))
+            .map(|(&id, _)| id)?;
+        self.threads.get_mut(&id).unwrap().core = core;
+        Some(id)
+    }
+
     fn take_queue_position(&mut self) -> u64 {
         self.next_queued += 1;
         self.next_queued
@@ -235,6 +270,23 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An idle core takes a runnable thread of a busy core whose affinity
+    /// has it; a thread without that core in its affinity stays.
+    #[test]
+    fn an_idle_core_takes_a_waiting_thread_of_its_affinity() {
+        let mut scheduler = Scheduler::default();
+        for id in 1..=3 {
+            scheduler.add(ThreadId(id), 44, 0);
+            scheduler.make_runnable(ThreadId(id));
+        }
+        assert_eq!(scheduler.take_next(0), Some(ThreadId(1)));
+        assert_eq!(scheduler.take_next(1), None);
+        scheduler.set_affinity(ThreadId(3), 0b11);
+        assert_eq!(scheduler.take_next(1), Some(ThreadId(3)));
+        assert_eq!(scheduler.core(ThreadId(3)), Some(1));
+        assert_eq!(scheduler.core(ThreadId(2)), Some(0));
+    }
 
     /// A scheduler with runnable threads, each given as (ID, priority,
     /// core).

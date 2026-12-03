@@ -2127,6 +2127,7 @@ impl<M: UserMemory> Kernel<M> {
             ideal => ideal as usize,
         };
         self.move_thread(id, new_core);
+        self.scheduler.set_affinity(id, mask);
         reply(vcpu, RESULT_SUCCESS)
     }
 
