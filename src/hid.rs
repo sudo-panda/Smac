@@ -57,7 +57,7 @@ use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_SUCCESS, Task, TaskContext};
 use crate::memory_map::Permission;
-use crate::service::{Command, Context, Registry, Service};
+use crate::service::{Command, Context, Registry, Service, undocumented};
 
 /// The size of the shared memory of hid (libnx hid.c, hidInitialize).
 pub const SHARED_MEMORY_SIZE: u64 = 0x4_0000;
@@ -1243,6 +1243,15 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// Command 214: Switchbrew gives no arguments. Lichii and Eglantine
+    /// call it SendVibrationValuesInMode, know its layout only from
+    /// captures, and give success without output in all cases
+    /// (hid_server.cpp: Lichii SendNx2VibrationValues, Eglantine
+    /// SendVibrationValuesInMode). Smac does the same and sends no rumble.
+    fn unknown_214(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "hid 214", Vec::new())
+    }
+
     /// GetVibrationDeviceInfo: takes a vibration device handle, and gives
     /// the type and the position of the device (libnx
     /// hidGetVibrationDeviceInfo, HidVibrationDeviceInfo): a linear
@@ -1401,6 +1410,11 @@ impl Service for Hid {
             id: 79,
             name: "SetGyroscopeZeroDriftMode",
             handler: Hid::set_zero_drift_mode,
+        },
+        Command {
+            id: 214,
+            name: "214",
+            handler: Hid::unknown_214,
         },
         Command {
             id: 31,
@@ -2158,6 +2172,21 @@ mod tests {
                 assert!(reply.is_err());
             }
         }
+    }
+
+    /// Command 214 gives success with no output and a warning, as Lichii
+    /// and Eglantine answer it.
+    #[test]
+    fn command_214_succeeds_with_a_warning() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let mut context = crate::service::testing::TestContext::default();
+        let reply = hid
+            .invoke(&mut context, &request(214, &[0; 16], None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.warnings.len(), 1);
     }
 
     /// SendVibrationValues changes no value if one of its handles is
