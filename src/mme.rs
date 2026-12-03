@@ -658,8 +658,10 @@ impl Machine<'_> {
     }
 
     /// The parts of the instruction that its predicate turns on: bit 0 for
-    /// ALU0, 1 for ALU1, 2 for output 0 and 3 for output 1 (Mesa
-    /// load_pred).
+    /// ALU0, 1 for ALU1, 2 for output 0 and 3 for output 1. As in Mesa
+    /// (mme_tu104_sim.c, load_pred), a part runs unless its letter is the
+    /// truth of the predicate register: 'U' always runs, 'T' runs when the
+    /// register is 0 and 'F' when it is not.
     fn enabled(&self, instruction: &Instruction, loads: &[u32; 2]) -> Result<u32, Error> {
         let mode = PREDICATE_MODES[instruction.predicate_mode as usize];
         if mode == b"UUUU" {
@@ -679,7 +681,7 @@ impl Machine<'_> {
         Ok(mode
             .iter()
             .enumerate()
-            .filter(|(_, part)| **part == b'U' || **part == truth)
+            .filter(|(_, part)| **part != truth)
             .fold(0, |mask, (bit, _)| mask | 1 << bit))
     }
 
@@ -1405,7 +1407,7 @@ pub(crate) mod tests {
                 .alu0(ADD, R0, LOAD0, ZERO)
                 .immediates(0x1500, 0)
                 .out0(output::IMMEDIATE0, output::NONE),
-            // ALU0 if R0 is not 0, ALU1 if it is 0.
+            // ALU0 ('T') if R0 is 0, ALU1 ('F') if it is not.
             nop()
                 .predicate(b"TFUU", R0)
                 .alu0(ADD, R1, IMMEDIATE, ZERO)
@@ -1414,15 +1416,15 @@ pub(crate) mod tests {
             nop()
                 .alu0(ADD, ZERO, R1, ZERO)
                 .out0(output::NONE, output::ALU0),
-            // Output 0 if R0 is not 0, output 1 if it is 0.
+            // Output 0 ('T') if R0 is 0, output 1 ('F') if it is not.
             nop()
                 .predicate(b"UUTF", R0)
                 .immediates(0xa, 0xb)
                 .out0(output::NONE, output::IMMEDIATE0)
                 .out1(output::NONE, output::IMMEDIATE1),
         ]);
-        assert_eq!(run(&code, &[7]).unwrap(), [(0x500, 1), (0x501, 0xa)]);
-        assert_eq!(run(&code, &[0]).unwrap(), [(0x500, 2), (0x501, 0xb)]);
+        assert_eq!(run(&code, &[0]).unwrap(), [(0x500, 1), (0x501, 0xa)]);
+        assert_eq!(run(&code, &[7]).unwrap(), [(0x500, 2), (0x501, 0xb)]);
 
         // An output of an ALU that the predicate turned off.
         let code = finish(vec![
@@ -1436,8 +1438,8 @@ pub(crate) mod tests {
                 .immediates(1, 0)
                 .out0(output::NONE, output::ALU0),
         ]);
-        assert_eq!(run(&code, &[1]).unwrap(), [(0x500, 1)]);
-        let error = message(run(&code, &[0]));
+        assert_eq!(run(&code, &[0]).unwrap(), [(0x500, 1)]);
+        let error = message(run(&code, &[1]));
         assert!(
             error.contains("ALU0, which the predicate turned off"),
             "{error}"
