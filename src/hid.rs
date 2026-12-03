@@ -439,6 +439,10 @@ struct Shared {
     mouse_active: bool,
     /// True after ActivateKeyboard: the update writes the keyboard.
     keyboard_active: bool,
+    /// The NpadJoyHoldType: 0 vertical, 1 horizontal (Eden
+    /// npad_types.h). It is vertical until the program sets it (Eden
+    /// npad_data.cpp).
+    hold_type: u64,
 }
 
 impl Default for Shared {
@@ -458,6 +462,7 @@ impl Default for Shared {
             second_sensor: [false; PLAYERS],
             vibration: [[Vibration::default(); VIBRATION_DEVICES]; PLAYERS],
             rumble_waker: None,
+            hold_type: 0,
             mouse: None,
             mouse_active: false,
             keyboard_active: false,
@@ -1223,6 +1228,30 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// SetNpadJoyHoldType (120): takes the applet resource user ID and the
+    /// u64 NpadJoyHoldType (libnx hid.c, _hidCmdInU64AruidNoOut). Smac
+    /// keeps it for GetNpadJoyHoldType; the controllers of Smac do not
+    /// depend on it.
+    fn set_hold_type(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let hold_type = request.bytes::<8>(8).map(u64::from_le_bytes);
+        let Some(hold_type @ 0..=1) = hold_type else {
+            return Err(Error::Unsupported(format!(
+                "hid SetNpadJoyHoldType with the hold type {hold_type:?}"
+            )));
+        };
+        self.input.lock().hold_type = hold_type;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetNpadJoyHoldType (121): takes the applet resource user ID, and
+    /// gives the u64 NpadJoyHoldType.
+    fn hold_type(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: self.input.lock().hold_type.to_le_bytes().to_vec(),
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
     /// SetGyroscopeZeroDriftMode: takes a six-axis sensor handle, a drift
     /// mode (0 loose, 1 standard, 2 tight: Eden hid_types.h,
     /// GyroscopeZeroDriftMode) and the applet resource user ID. Smac gives
@@ -1410,6 +1439,16 @@ impl Service for Hid {
             id: 79,
             name: "SetGyroscopeZeroDriftMode",
             handler: Hid::set_zero_drift_mode,
+        },
+        Command {
+            id: 120,
+            name: "SetNpadJoyHoldType",
+            handler: Hid::set_hold_type,
+        },
+        Command {
+            id: 121,
+            name: "GetNpadJoyHoldType",
+            handler: Hid::hold_type,
         },
         Command {
             id: 214,
@@ -2149,6 +2188,33 @@ mod tests {
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert!(
             hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
+                .is_err()
+        );
+    }
+
+    /// The hold type is vertical until the program sets it; Set takes
+    /// the applet resource user ID first, then the hold type.
+    #[test]
+    fn the_hold_type_is_kept() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let get = |hid: &mut Hid| {
+            hid.invoke(&mut Client(Vec::new()), &request(121, &[0; 8], None))
+                .unwrap()
+                .data
+        };
+        assert_eq!(get(&mut hid), 0u64.to_le_bytes());
+        let mut data = 0x55u64.to_le_bytes().to_vec();
+        data.extend(1u64.to_le_bytes());
+        let reply = hid
+            .invoke(&mut Client(Vec::new()), &request(120, &data, None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(get(&mut hid), 1u64.to_le_bytes());
+        data[8] = 2;
+        assert!(
+            hid.invoke(&mut Client(Vec::new()), &request(120, &data, None))
                 .is_err()
         );
     }
