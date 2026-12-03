@@ -916,8 +916,9 @@ impl<M: UserMemory> Kernel<M> {
     ///
     /// The registry has the services that do not depend on the program:
     /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, auddmg:u, audsmx:u, hwopus,
-    /// acc:u0, appletOE with the vertical sync task of its graphics and the
-    /// sync point server task, hid with
+    /// nifm:a, nifm:s and nifm:u (offline), acc:u0, appletOE with the
+    /// vertical sync task of its graphics and the sync point server task,
+    /// hid with
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
@@ -931,6 +932,9 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
+        registry.register::<crate::nifm::StaticService<0>>();
+        registry.register::<crate::nifm::StaticService<1>>();
+        registry.register::<crate::nifm::StaticService<2>>();
         let graphics = crate::gsv::Graphics::default();
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();
