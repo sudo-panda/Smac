@@ -157,7 +157,11 @@ impl AudioRendererManager {
         };
         let event = context.create_event();
         self.renderers.add(event, state.clone());
-        context.output_object(Box::new(AudioRenderer { state, event }));
+        context.output_object(Box::new(AudioRenderer {
+            state,
+            event,
+            voice_drop_parameter: DEFAULT_VOICE_DROP_PARAMETER,
+        }));
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
@@ -509,7 +513,14 @@ impl Service for AudioDevice {
 pub struct AudioRenderer {
     state: Arc<Mutex<RendererState>>,
     event: EventId,
+    /// The parameter of SetVoiceDropParameter, which the null renderer does
+    /// not use: it drops no voices.
+    voice_drop_parameter: f32,
 }
+
+/// The voice drop parameter of a new renderer (Eden audio_core/renderer/
+/// system.h, drop_voice_param).
+const DEFAULT_VOICE_DROP_PARAMETER: f32 = 1.0;
 
 impl AudioRenderer {
     fn reply_u32(value: u32) -> Result<Reply, Error> {
@@ -595,6 +606,30 @@ impl AudioRenderer {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// SetVoiceDropParameter (12, [15.0.0+]): takes an f32 (Eden
+    /// audio_renderer.cpp).
+    fn set_voice_drop_parameter(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let bits = request.bytes::<4>(0).ok_or_else(|| {
+            Error::Unsupported("IAudioRenderer SetVoiceDropParameter with no input".to_string())
+        })?;
+        self.voice_drop_parameter = f32::from_le_bytes(bits);
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetVoiceDropParameter (13, [15.0.0+]): the f32 of
+    /// SetVoiceDropParameter.
+    fn get_voice_drop_parameter(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        AudioRenderer::reply_u32(self.voice_drop_parameter.to_bits())
+    }
+
     /// QuerySystemEvent (7): a copy handle of the event that comes after
     /// each audio frame of a started renderer.
     fn query_system_event(
@@ -656,6 +691,16 @@ impl Service for AudioRenderer {
             id: 10,
             name: "RequestUpdateAuto",
             handler: AudioRenderer::request_update,
+        },
+        Command {
+            id: 12,
+            name: "SetVoiceDropParameter",
+            handler: AudioRenderer::set_voice_drop_parameter,
+        },
+        Command {
+            id: 13,
+            name: "GetVoiceDropParameter",
+            handler: AudioRenderer::get_voice_drop_parameter,
         },
     ];
 }
@@ -725,6 +770,29 @@ mod tests {
             .unwrap();
         assert_eq!(reply.data, vec![0; STUB_REPLY_ZEROED_SIZE]);
         assert_eq!(context.warnings.len(), 3);
+    }
+
+    /// SetVoiceDropParameter (12) keeps the f32 that GetVoiceDropParameter
+    /// (13) gives; a new renderer has 1.0 (Eden system.h).
+    #[test]
+    fn a_renderer_keeps_its_voice_drop_parameter() {
+        let mut context = TestContext::default();
+        let mut manager = AudioRendererManager {
+            renderers: Renderers::default(),
+        };
+        Session::invoke(&mut manager, &mut context, &request(0, parameter(b"REv@"))).unwrap();
+        let mut renderer = context.objects.remove(0);
+        let reply = renderer
+            .invoke(&mut context, &request(13, Vec::new()))
+            .unwrap();
+        assert_eq!(reply.data, 1.0_f32.to_bits().to_le_bytes());
+        renderer
+            .invoke(&mut context, &request(12, 0.5_f32.to_le_bytes().to_vec()))
+            .unwrap();
+        let reply = renderer
+            .invoke(&mut context, &request(13, Vec::new()))
+            .unwrap();
+        assert_eq!(reply.data, 0.5_f32.to_bits().to_le_bytes());
     }
 
     /// RequestUpdate (4) runs an update of the renderer state: an update
