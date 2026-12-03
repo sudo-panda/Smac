@@ -313,6 +313,9 @@ pub struct Channel {
     /// the values of CALL_MME_MACRO and CALL_MME_DATA. It runs when the
     /// method header of its parameters ends.
     macro_call: Option<(usize, u32, Vec<u32>)>,
+    /// The constant buffer that each slot of each shader stage group binds:
+    /// its GPU address and size (BIND_GROUP_CONSTANT_BUFFER, clc797.h).
+    pub constant_buffers: [[Option<(u64, u32)>; CONSTANT_BUFFER_SLOTS]; BIND_GROUPS],
     /// True while a macro runs: its methods come to `call`, and the MME did
     /// their MME DMA work.
     in_macro: bool,
@@ -326,6 +329,17 @@ const CONSTANT_BUFFER_SELECTOR_C: u32 = 0x2388 / 4;
 const LOAD_CONSTANT_BUFFER_OFFSET: u32 = 0x238c / 4;
 const LOAD_CONSTANT_BUFFER: u32 = 0x2390 / 4;
 const LOAD_CONSTANT_BUFFER_LAST: u32 = 0x23cc / 4;
+
+/// SET_CONSTANT_BUFFER_SELECTOR_A (SIZE 16:0) and BIND_GROUP_CONSTANT_BUFFER(0)
+/// (VALID 0:0, SHADER_SLOT 8:4) of AMPERE_B (clc797.h), in words, and the
+/// distance between two bind groups. Groups 0 to 4 are the shader stages,
+/// with 18 constant buffer slots each (SHADER_SLOT is 5 bits; NVIDIA GPUs
+/// have 18 slots).
+const CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380 / 4;
+const BIND_GROUP_CONSTANT_BUFFER: u32 = 0x2410 / 4;
+const BIND_GROUP_STRIDE: u32 = 0x20 / 4;
+pub const BIND_GROUPS: usize = 5;
+pub const CONSTANT_BUFFER_SLOTS: usize = 18;
 
 /// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
 /// SET_MME_SHADOW_SCRATCH(0).
@@ -779,6 +793,18 @@ impl Channel {
             (AMPERE_B, LOAD_CONSTANT_BUFFER..=LOAD_CONSTANT_BUFFER_LAST) => {
                 self.load_constant_buffer(subchannel, value, mappings, memory)
             }
+            (AMPERE_B, method)
+                if (BIND_GROUP_CONSTANT_BUFFER
+                    ..BIND_GROUP_CONSTANT_BUFFER + BIND_GROUP_STRIDE * BIND_GROUPS as u32)
+                    .contains(&method)
+                    && (method - BIND_GROUP_CONSTANT_BUFFER).is_multiple_of(BIND_GROUP_STRIDE) =>
+            {
+                self.bind_constant_buffer(
+                    subchannel,
+                    ((method - BIND_GROUP_CONSTANT_BUFFER) / BIND_GROUP_STRIDE) as usize,
+                    value,
+                )
+            }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
                 Ok(())
@@ -939,6 +965,30 @@ impl Channel {
         )?;
         self.engine
             .insert((subchannel, LOAD_CONSTANT_BUFFER_OFFSET), offset + 4);
+        Ok(())
+    }
+
+    /// BIND_GROUP_CONSTANT_BUFFER of bind group `group`: binds the constant
+    /// buffer of SET_CONSTANT_BUFFER_SELECTOR to SHADER_SLOT if VALID, or
+    /// unbinds the slot.
+    fn bind_constant_buffer(
+        &mut self,
+        subchannel: usize,
+        group: usize,
+        value: u32,
+    ) -> Result<(), Error> {
+        let slot = (value >> 4 & 0x1f) as usize;
+        if slot >= CONSTANT_BUFFER_SLOTS {
+            return Err(Error::Unsupported(format!(
+                "GPU BIND_GROUP_CONSTANT_BUFFER({group}) {value:#x}: slot {slot} of \
+                 {CONSTANT_BUFFER_SLOTS}"
+            )));
+        }
+        let address = u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_B) & 0xff)
+            << 32
+            | u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_C));
+        let size = self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_A) & 0x1_ffff;
+        self.constant_buffers[group][slot] = (value & 1 == 1).then_some((address, size));
         Ok(())
     }
 
@@ -2548,6 +2598,51 @@ mod tests {
             .unwrap();
         assert_eq!(u32_at(&memory, 0x1008), 0xaa);
         assert_eq!(u32_at(&memory, 0x100c), 0xbb);
+    }
+
+    /// BIND_GROUP_CONSTANT_BUFFER binds the constant buffer of the
+    /// selector to a slot of a stage group, and unbinds the slot without
+    /// VALID; a slot past 17 gives an error.
+    #[test]
+    fn constant_buffers_bind_to_stage_groups() {
+        let bind = |group: u32, value: u32| {
+            [
+                header(
+                    1,
+                    0,
+                    BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
+                    1,
+                ),
+                value,
+            ]
+        };
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_A, 3),
+            0x100,
+            1,
+            0x1000,
+        ];
+        words.extend(bind(4, 3 << 4 | 1));
+        words.extend(bind(1, 2 << 4 | 1));
+        words.extend(bind(1, 2 << 4));
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.constant_buffers[4][3], Some((0x1_0000_1000, 0x100)));
+        assert_eq!(channel.constant_buffers[1][2], None);
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER, 1),
+            18 << 4 | 1,
+        ]);
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
     }
 
     /// SET_FALCON04 sets MME scratch register 0 to 1 at once, as the
