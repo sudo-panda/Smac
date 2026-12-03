@@ -217,6 +217,8 @@ pub mod shared_font;
 
 pub mod tiling;
 
+pub mod copy_engine;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod context;
 

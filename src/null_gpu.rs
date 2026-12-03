@@ -114,6 +114,20 @@ const I2M_SEMAPHORE_C: u32 = 0x1e4 / 4;
 /// The semaphore methods of AMPERE_DMA_COPY_B, in words.
 const DMA_SEMAPHORE_A: u32 = 0x240 / 4;
 const DMA_SEMAPHORE_B: u32 = 0x244 / 4;
+
+/// The data transfer methods of AMPERE_DMA_COPY_B (clc7b5.h), in words:
+/// OFFSET_IN_UPPER (OFFSET_IN_LOWER, OFFSET_OUT_UPPER, OFFSET_OUT_LOWER,
+/// PITCH_IN, PITCH_OUT, LINE_LENGTH_IN and LINE_COUNT follow),
+/// SET_REMAP_CONST_A (CONST_B and SET_REMAP_COMPONENTS follow),
+/// SET_DST_BLOCK_SIZE and SET_SRC_BLOCK_SIZE (WIDTH, HEIGHT, DEPTH, LAYER
+/// and the packed ORIGIN follow each), and SRC_ORIGIN_X (SRC_ORIGIN_Y,
+/// DST_ORIGIN_X and DST_ORIGIN_Y follow), which Mesa nvk uses from Pascal
+/// on.
+const DMA_OFFSET_IN_UPPER: u32 = 0x400 / 4;
+const DMA_REMAP_CONST_A: u32 = 0x700 / 4;
+const DMA_DST_BLOCK_SIZE: u32 = 0x70c / 4;
+const DMA_SRC_BLOCK_SIZE: u32 = 0x728 / 4;
+const DMA_SRC_ORIGIN_X: u32 = 0x744 / 4;
 const DMA_SEMAPHORE_PAYLOAD: u32 = 0x248 / 4;
 const DMA_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x24c / 4;
 const DMA_LAUNCH: u32 = 0x300 / 4;
@@ -816,7 +830,22 @@ impl Channel {
                 self.i2m_data(subchannel, value, mappings, memory)
             }
             (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
+                self.dma_copy(subchannel, value, mappings, memory)?;
                 self.dma_semaphore(subchannel, value, mappings, memory)
+            }
+            // The packed SET_SRC_ORIGIN and SET_DST_ORIGIN (X 15:0, Y 31:16)
+            // set the origins of SRC_ORIGIN_X and DST_ORIGIN_X.
+            (AMPERE_DMA_COPY_B, method)
+                if method == DMA_SRC_BLOCK_SIZE + 5 || method == DMA_DST_BLOCK_SIZE + 5 =>
+            {
+                let x = if method == DMA_SRC_BLOCK_SIZE + 5 {
+                    DMA_SRC_ORIGIN_X
+                } else {
+                    DMA_SRC_ORIGIN_X + 2
+                };
+                self.engine.insert((subchannel, x), value & 0xffff);
+                self.engine.insert((subchannel, x + 1), value >> 16);
+                Ok(())
             }
             // SEND_PCAS_B: FROM 23:0 and DELTA 31:24. Lichii ignores it
             // (kepler_compute.cpp, KeplerCompute::ProcessNativeMethod), and
@@ -1403,12 +1432,93 @@ impl Channel {
         }
     }
 
+    /// The data transfer of LAUNCH_DMA of AMPERE_DMA_COPY_B (clc7b5.h):
+    /// DATA_TRANSFER_TYPE 1:0 (0 none), SRC_MEMORY_LAYOUT 7:7 and
+    /// DST_MEMORY_LAYOUT 8:8 (0 block linear, 1 pitch), MULTI_LINE_ENABLE
+    /// 9:9 and REMAP_ENABLE 10:10, with the methods of `DMA_OFFSET_IN_UPPER`
+    /// and after it (crate::copy_engine).
+    fn dma_copy(
+        &self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        use crate::copy_engine::{BlockLinear, Copy, Remap, Surface};
+        if launch & 3 == 0 {
+            return Ok(());
+        }
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let block_linear = |base: u32, origin: u32| BlockLinear {
+            width: value(base + 1),
+            height: value(base + 2),
+            depth: value(base + 3),
+            layer: value(base + 4),
+            // HEIGHT 7:4.
+            block_height_log2: value(base) >> 4 & 0xf,
+            origin_x: value(origin),
+            origin_y: value(origin + 1),
+        };
+        let offset_in = DMA_OFFSET_IN_UPPER;
+        let src = Surface {
+            address: u64::from(value(offset_in) & 0x1_ffff) << 32 | u64::from(value(offset_in + 1)),
+            pitch: value(offset_in + 4),
+            block_linear: (launch >> 7 & 1 == 0)
+                .then(|| block_linear(DMA_SRC_BLOCK_SIZE, DMA_SRC_ORIGIN_X)),
+        };
+        let dst = Surface {
+            address: u64::from(value(offset_in + 2) & 0x1_ffff) << 32
+                | u64::from(value(offset_in + 3)),
+            pitch: value(offset_in + 5),
+            block_linear: (launch >> 8 & 1 == 0)
+                .then(|| block_linear(DMA_DST_BLOCK_SIZE, DMA_SRC_ORIGIN_X + 2)),
+        };
+        let remap = (launch >> 10 & 1 == 1).then(|| {
+            // DST_X 2:0 to DST_W 14:12, COMPONENT_SIZE 17:16 and the
+            // component counts at 21:20 and 25:24, each the value plus 1.
+            let components = value(DMA_REMAP_CONST_A + 2);
+            Remap {
+                dst: [0, 4, 8, 12].map(|shift| components >> shift & 7),
+                component_size: (components >> 16 & 3) as usize + 1,
+                src_components: (components >> 20 & 3) as usize + 1,
+                dst_components: (components >> 24 & 3) as usize + 1,
+                const_a: value(DMA_REMAP_CONST_A),
+                const_b: value(DMA_REMAP_CONST_A + 1),
+            }
+        });
+        let copy = Copy {
+            src,
+            dst,
+            line_length: value(offset_in + 6),
+            lines: if launch >> 9 & 1 == 1 {
+                value(offset_in + 7)
+            } else {
+                1
+            },
+            remap,
+        };
+        struct Gpu<'a> {
+            mappings: &'a GpuMappings,
+            memory: &'a mut dyn GpuMemory,
+        }
+        impl crate::copy_engine::Memory for Gpu<'_> {
+            fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), String> {
+                read_gpu_into(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
+            }
+            fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+                write_gpu(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
+            }
+        }
+        crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
+            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))
+    }
+
     /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
     /// word, 2 four words, 3 conditional interrupt), SEMAPHORE_REDUCTION_
     /// ENABLE 19:19 and SEMAPHORE_PAYLOAD_SIZE 27:27 (0 one word, 1 two
     /// words), with the address from SET_SEMAPHORE_A (UPPER 16:0) and _B,
-    /// and the payload of SET_SEMAPHORE_PAYLOAD and _PAYLOAD_UPPER. The null
-    /// GPU does not copy.
+    /// and the payload of SET_SEMAPHORE_PAYLOAD and _PAYLOAD_UPPER, after the
+    /// data transfer (`dma_copy`).
     fn dma_semaphore(
         &self,
         subchannel: usize,
@@ -2321,6 +2431,48 @@ mod tests {
             "unsupported: GPU access to 0x200000000, which is not mapped, in a GPFIFO entry of 1 \
              words at 0x200000000"
         );
+    }
+
+    /// LAUNCH_DMA copies lines from pitch memory to pitch memory, with the
+    /// pitches of its methods, before it releases its semaphore.
+    #[test]
+    fn a_dma_launch_copies_pitch_lines() {
+        let mut words = vec![
+            header(1, 4, SET_OBJECT, 1),
+            AMPERE_DMA_COPY_B,
+            // From GPU 0x1_0000_1100 to 0x1_0000_1200, pitches 0x10 and
+            // 0x20, lines of 6 bytes, 2 lines.
+            header(1, 4, DMA_OFFSET_IN_UPPER, 8),
+            1,
+            0x1100,
+            1,
+            0x1200,
+            0x10,
+            0x20,
+            6,
+            2,
+            // A copy (type 2, non-pipelined), both layouts pitch,
+            // MULTI_LINE_ENABLE.
+            header(1, 4, DMA_LAUNCH, 1),
+            2 | 1 << 7 | 1 << 8 | 1 << 9,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        memory.0[0x1100..0x1106].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        memory.0[0x1110..0x1116].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1200..0x1208], [1, 2, 3, 4, 5, 6, 0, 0]);
+        assert_eq!(memory.0[0x1220..0x1226], [7, 8, 9, 10, 11, 12]);
+        // A launch with no data transfer copies nothing.
+        words.pop();
+        words.push(1 << 7 | 1 << 8 | 1 << 9);
+        let (mappings, mut memory, entry) = setup(&words);
+        memory.0[0x1100] = 1;
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1200], 0);
     }
 
     #[test]
