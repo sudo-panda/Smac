@@ -24,13 +24,13 @@ use objc2_metal::{
     MTLDataType, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction,
     MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPipelineColorAttachmentDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSamplerDescriptor,
     MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLStencilDescriptor,
     MTLStencilOperation, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
     MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
 };
 
-use crate::metal_gpu::{MetalGpu, TargetDesc};
+use crate::metal_gpu::{MetalGpu, Slice, TargetDesc};
 use crate::renderer::RenderError;
 use crate::shader::{self, Input, Stage, TextureKind, Translation};
 use crate::texture_header::{Layout, TextureHeader};
@@ -645,7 +645,7 @@ impl MetalGpu {
                 height: target.height as usize,
             });
         }
-        let mut keep = Vec::new();
+        let keep = Vec::new();
         for (stage, program, constant_buffers) in [
             (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
             (Stage::Pixel, &pixel, &state.pixel_constant_buffers),
@@ -656,21 +656,33 @@ impl MetalGpu {
                     .copied()
                     .flatten()
                     .unwrap_or((0, 0));
-                let bytes = read_bytes(read, address, (size as usize).max(16));
-                let data = self.buffer(&bytes)?;
-                // SAFETY: the buffer outlives the command buffer (`keep`),
-                // and its index is a buffer slot of the function.
+                // The bytes that the program reads, if it reads only at
+                // fixed offsets (crate::shader, `constant_buffer_extents`).
+                let extent = program
+                    .translation
+                    .constant_buffer_extents
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map_or(size, |extent| extent.min(size));
+                let bytes = read_bytes(read, address, (extent as usize).max(16));
+                let data = self.upload_bytes(&bytes)?;
+                // SAFETY: the arena outlives the command buffer, and the
+                // index is a buffer slot of the function.
                 unsafe {
                     match stage {
-                        Stage::Vertex => {
-                            encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, index)
-                        }
-                        Stage::Pixel => {
-                            encoder.setFragmentBuffer_offset_atIndex(Some(&data), 0, index)
-                        }
+                        Stage::Vertex => encoder.setVertexBuffer_offset_atIndex(
+                            Some(&data.buffer),
+                            data.offset,
+                            index,
+                        ),
+                        Stage::Pixel => encoder.setFragmentBuffer_offset_atIndex(
+                            Some(&data.buffer),
+                            data.offset,
+                            index,
+                        ),
                     }
                 }
-                keep.push(data);
             }
         }
         for (stage, program, constant_buffers) in [
@@ -681,21 +693,36 @@ impl MetalGpu {
                 continue;
             };
             let (table, data) = self.global_memory(&program.translation, constant_buffers, read)?;
-            // SAFETY: the table and its buffers outlive the command buffer
-            // (`keep`); the shader reads the buffers through the GPU
-            // addresses of the table, so they are made resident.
+            // SAFETY: the table and the copies are in arenas that outlive
+            // the command buffer; the shader reads the copies through the
+            // GPU addresses of the table, so their arenas are made
+            // resident.
             unsafe {
                 let stages = match stage {
                     Stage::Vertex => {
-                        encoder.setVertexBuffer_offset_atIndex(Some(&table), 0, slot as usize);
+                        encoder.setVertexBuffer_offset_atIndex(
+                            Some(&table.buffer),
+                            table.offset,
+                            slot as usize,
+                        );
                         objc2_metal::MTLRenderStages::Vertex
                     }
                     Stage::Pixel => {
-                        encoder.setFragmentBuffer_offset_atIndex(Some(&table), 0, slot as usize);
+                        encoder.setFragmentBuffer_offset_atIndex(
+                            Some(&table.buffer),
+                            table.offset,
+                            slot as usize,
+                        );
                         objc2_metal::MTLRenderStages::Fragment
                     }
                 };
-                for buffer in &data {
+                let mut resident: Vec<&Buffer> = Vec::new();
+                for slice in &data {
+                    if !resident.iter().any(|b| std::ptr::eq(&***b, &*slice.buffer)) {
+                        resident.push(&slice.buffer);
+                    }
+                }
+                for buffer in resident {
                     encoder.useResource_usage_stages(
                         ProtocolObject::from_ref(&**buffer),
                         objc2_metal::MTLResourceUsage::Read,
@@ -703,8 +730,6 @@ impl MetalGpu {
                     );
                 }
             }
-            keep.push(table);
-            keep.extend(data);
         }
         for (stage, bound) in [Stage::Vertex, Stage::Pixel].into_iter().zip(&textures) {
             for (slot, texture) in bound {
@@ -732,17 +757,23 @@ impl MetalGpu {
             let data = self.guest_buffer(desc.address, desc.size.max(16), read)?;
             // SAFETY: as for the constant buffers.
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, first_stream + stream);
+                encoder.setVertexBuffer_offset_atIndex(
+                    Some(&data.buffer),
+                    data.offset,
+                    first_stream + stream,
+                );
             }
-            keep.push(data);
         }
         if let Some(zeros) = self.zero_attribute_needed(state, &vertex.translation) {
-            let data = self.buffer(&[0; 16])?;
+            let data = self.upload_bytes(&[0; 16])?;
             // SAFETY: as for the constant buffers.
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&data), 0, first_stream + zeros);
+                encoder.setVertexBuffer_offset_atIndex(
+                    Some(&data.buffer),
+                    data.offset,
+                    first_stream + zeros,
+                );
             }
-            keep.push(data);
         }
         match state.index_buffer {
             None => {
@@ -778,7 +809,7 @@ impl MetalGpu {
                                 .collect();
                         }
                         bytes.extend_from_slice(&[0; 4]);
-                        let data = self.buffer(&bytes)?;
+                        let data = self.upload_bytes(&bytes)?;
                         self.keep_guest_copy(start, length, INDEX_COPY, data.clone());
                         data
                     }
@@ -789,14 +820,13 @@ impl MetalGpu {
                         primitive,
                         state.count as usize,
                         index_type,
-                        &data,
-                        0,
+                        &data.buffer,
+                        data.offset,
                         1,
                         state.base_vertex as isize,
                         state.base_instance as usize,
                     );
                 }
-                keep.push(data);
             }
         }
         self.end_draw(keep);
@@ -812,7 +842,7 @@ impl MetalGpu {
         translation: &Translation,
         constant_buffers: &[Option<(u64, u32)>],
         read: &mut ReadGpu<'_>,
-    ) -> Result<(Buffer, Vec<Buffer>), RenderError> {
+    ) -> Result<(Slice, Vec<Slice>), RenderError> {
         /// The bytes of a range whose size is 0 or more than `MAX_RANGE`.
         const WINDOW: u64 = 0x1_0000;
         const MAX_RANGE: u64 = 0x100_0000;
@@ -836,12 +866,12 @@ impl MetalGpu {
         let mut table: Vec<u64> = vec![ranges.len() as u64, 0, 0, 0];
         let mut data = Vec::new();
         for (address, size) in ranges {
-            let buffer = self.guest_buffer(address, size, read)?;
-            table.extend([address, size, buffer.gpuAddress(), 0]);
-            data.push(buffer);
+            let slice = self.guest_buffer(address, size, read)?;
+            table.extend([address, size, slice.gpu_address(), 0]);
+            data.push(slice);
         }
         let bytes: Vec<u8> = table.iter().flat_map(|word| word.to_le_bytes()).collect();
-        Ok((self.buffer(&bytes)?, data))
+        Ok((self.upload_bytes(&bytes)?, data))
     }
 
     /// A shared buffer with the `size` bytes of guest memory at `address`,
@@ -851,28 +881,14 @@ impl MetalGpu {
         address: u64,
         size: u64,
         read: &mut ReadGpu<'_>,
-    ) -> Result<Buffer, RenderError> {
-        if let Some(buffer) = self.guest_copy(address, size, PLAIN_COPY) {
-            return Ok(buffer);
+    ) -> Result<Slice, RenderError> {
+        if let Some(slice) = self.guest_copy(address, size, PLAIN_COPY) {
+            return Ok(slice);
         }
         let bytes = read_bytes(read, address, size as usize);
-        let buffer = self.buffer(&bytes)?;
-        self.keep_guest_copy(address, size, PLAIN_COPY, buffer.clone());
-        Ok(buffer)
-    }
-
-    /// A shared buffer with `bytes`.
-    fn buffer(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RenderError> {
-        let pointer = NonNull::from(bytes).cast();
-        // SAFETY: `bytes` is valid for its length; Metal copies it.
-        unsafe {
-            self.device.newBufferWithBytes_length_options(
-                pointer,
-                bytes.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
-        }
-        .ok_or_else(|| error(format!("no buffer of {} bytes", bytes.len())))
+        let slice = self.upload_bytes(&bytes)?;
+        self.keep_guest_copy(address, size, PLAIN_COPY, slice.clone());
+        Ok(slice)
     }
 
     /// The translated and compiled program of `stage` at `address`.
@@ -1679,14 +1695,15 @@ mod tests {
         assert!(swizzle(1).is_err());
     }
 
-    /// The bytes of a Metal buffer.
-    fn contents(buffer: &Buffer) -> Vec<u8> {
+    /// The bytes of an upload arena from the start of `slice`.
+    fn contents(slice: &Slice) -> Vec<u8> {
+        let buffer = &slice.buffer;
         // SAFETY: a shared buffer has `length` bytes at `contents`, and no
         // command buffer writes it.
-        unsafe {
+        let bytes = unsafe {
             std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-        }
-        .to_vec()
+        };
+        bytes[slice.offset..].to_vec()
     }
 
     /// The global memory table has the count of ranges, then the GPU
@@ -1723,7 +1740,7 @@ mod tests {
             let word = |i: usize| u64::from_le_bytes(table[8 * i..8 * i + 8].try_into().unwrap());
             assert_eq!(word(0), 1);
             assert_eq!((word(4), word(5)), (0x2000, read_size as u64));
-            assert_eq!(word(6), data[0].gpuAddress());
+            assert_eq!(word(6), data[0].gpu_address());
             let expected: Vec<u8> = (0x2000..0x2000 + read_size)
                 .map(|i| (i % 251) as u8)
                 .collect();

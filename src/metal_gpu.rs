@@ -63,8 +63,29 @@ struct Batch {
     draws: u32,
     /// Copies of guest memory that the draws of the batch read, by GPU
     /// address, size and kind (see `guest_copy`).
-    memory: HashMap<(u64, u64, u8), Buffer>,
+    memory: HashMap<(u64, u64, u8), Slice>,
+    /// The upload arena that the draws fill, and its bytes in use.
+    arena: Option<(Buffer, usize)>,
 }
+
+/// A part of an upload arena: its buffer and the offset of the part.
+#[derive(Clone)]
+pub(crate) struct Slice {
+    pub buffer: Buffer,
+    pub offset: usize,
+}
+
+impl Slice {
+    /// The Metal GPU address of the part.
+    pub fn gpu_address(&self) -> u64 {
+        self.buffer.gpuAddress() + self.offset as u64
+    }
+}
+
+/// The bytes of an upload arena, and the alignment of its parts (Metal
+/// wants constant buffer offsets of 256 bytes on macOS).
+const ARENA_BYTES: usize = 64 << 20;
+const ARENA_ALIGN: usize = 256;
 
 /// The renderer of the run, if `SMAC_METAL_GPU=1` turns it on and a Metal
 /// device exists.
@@ -263,6 +284,8 @@ pub struct MetalGpu {
     /// The batches on the GPU, with the buffers that they read, until they
     /// complete.
     in_flight: Vec<(CommandBuffer, Vec<Buffer>)>,
+    /// Upload arenas that no batch uses.
+    free_arenas: Vec<Buffer>,
     /// The passed samples of each sample counter since its reset, without
     /// those of `pending_samples`.
     samples: HashMap<u64, u64>,
@@ -315,6 +338,7 @@ impl MetalGpu {
             draw_caches: Default::default(),
             batch: Batch::default(),
             in_flight: Vec::new(),
+            free_arenas: Vec::new(),
             samples: HashMap::new(),
             pending_samples: Vec::new(),
         })
@@ -614,30 +638,91 @@ impl MetalGpu {
     pub fn flush(&mut self) {
         self.end_pass();
         self.batch.memory.clear();
+        if let Some((arena, _)) = self.batch.arena.take() {
+            self.batch.keep.push(arena);
+        }
         if let Some(buffer) = self.batch.buffer.take() {
             buffer.commit();
             self.in_flight
                 .push((buffer, std::mem::take(&mut self.batch.keep)));
+        } else {
+            let kept = std::mem::take(&mut self.batch.keep);
+            self.recycle(kept);
         }
         self.batch.draws = 0;
-        self.in_flight.retain(|(buffer, _)| {
-            !matches!(
-                buffer.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
-        });
+        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
+            .into_iter()
+            .partition(|(buffer, _)| {
+                matches!(
+                    buffer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
+            });
+        self.in_flight = running;
+        for (_, kept) in done {
+            self.recycle(kept);
+        }
+    }
+
+    /// Keeps the upload arenas of `kept`, which no command reads any more.
+    fn recycle(&mut self, kept: Vec<Buffer>) {
+        for buffer in kept {
+            if buffer.length() == ARENA_BYTES && self.free_arenas.len() < 4 {
+                self.free_arenas.push(buffer);
+            }
+        }
+    }
+
+    /// A part of the batch's upload arena with a copy of `bytes`.
+    pub(crate) fn upload_bytes(&mut self, bytes: &[u8]) -> Result<Slice, RenderError> {
+        let size = bytes.len().max(16);
+        let fits = |(buffer, used): &(Buffer, usize)| {
+            used.next_multiple_of(ARENA_ALIGN) + size <= buffer.length()
+        };
+        if !self.batch.arena.as_ref().is_some_and(fits) {
+            if let Some((full, _)) = self.batch.arena.take() {
+                self.batch.keep.push(full);
+            }
+            let arena = if size <= ARENA_BYTES
+                && let Some(free) = self.free_arenas.pop()
+            {
+                free
+            } else {
+                self.device
+                    .newBufferWithLength_options(
+                        size.max(ARENA_BYTES),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or_else(|| error(format!("no upload arena of {size} bytes")))?
+            };
+            self.batch.arena = Some((arena, 0));
+        }
+        let (buffer, used) = self.batch.arena.as_mut().expect("an arena");
+        let offset = used.next_multiple_of(ARENA_ALIGN);
+        // SAFETY: the shared arena has `size` bytes from `offset`, and no
+        // command of a batch that is not done reads this part yet.
+        unsafe {
+            let at = buffer.contents().as_ptr().cast::<u8>().add(offset);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            std::ptr::write_bytes(at.add(bytes.len()), 0, size - bytes.len());
+        }
+        *used = offset + size;
+        Ok(Slice {
+            buffer: buffer.clone(),
+            offset,
+        })
     }
 
     /// The copy of guest memory at `address` of `size` bytes and `kind`
     /// that a draw of the batch made, if one did.
-    pub(crate) fn guest_copy(&self, address: u64, size: u64, kind: u8) -> Option<Buffer> {
+    pub(crate) fn guest_copy(&self, address: u64, size: u64, kind: u8) -> Option<Slice> {
         self.batch.memory.get(&(address, size, kind)).cloned()
     }
 
     /// Keeps `buffer`, a copy of guest memory, for the other draws of the
     /// batch: the frame reads the same memory again (vertex streams,
     /// global memory). The copy engine's writes forget it (`forget_memory`).
-    pub(crate) fn keep_guest_copy(&mut self, address: u64, size: u64, kind: u8, buffer: Buffer) {
+    pub(crate) fn keep_guest_copy(&mut self, address: u64, size: u64, kind: u8, buffer: Slice) {
         self.batch.memory.insert((address, size, kind), buffer);
     }
 
@@ -890,6 +975,46 @@ mod tests {
             bytes.chunks(4).all(|pixel| pixel == [1, 2, 3, 200]),
             "{bytes:?}"
         );
+    }
+
+    /// The parts of the upload arena start at 256-byte boundaries, one
+    /// after the other in one buffer, and hold their bytes; a part larger
+    /// than an arena gets a buffer of its own.
+    #[test]
+    fn uploads_go_to_aligned_parts_of_an_arena() {
+        let mut gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let first = gpu.upload_bytes(&[1; 100]).unwrap();
+        let second = gpu.upload_bytes(&[2; 8]).unwrap();
+        assert_eq!((first.offset, second.offset), (0, 256));
+        assert_eq!(first.buffer.gpuAddress(), second.buffer.gpuAddress());
+        let bytes = |slice: &Slice, len: usize| {
+            // SAFETY: the shared arena has `len` bytes from the offset of
+            // the part, and no command reads or writes it.
+            unsafe {
+                std::slice::from_raw_parts(
+                    slice
+                        .buffer
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(slice.offset),
+                    len,
+                )
+            }
+            .to_vec()
+        };
+        assert_eq!(bytes(&first, 100), [1; 100]);
+        assert_eq!(bytes(&second, 8), [2; 8]);
+        let large = gpu.upload_bytes(&vec![3; ARENA_BYTES + 1]).unwrap();
+        assert_eq!(large.offset, 0);
+        assert!(large.buffer.length() > ARENA_BYTES);
     }
 
     #[test]
