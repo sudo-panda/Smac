@@ -3174,9 +3174,10 @@ mod needs_vm {
             "{}",
             lines[0]
         );
+        // The thread that made the SVC comes last: the main thread is 1.
         assert_eq!(
             lines[1],
-            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0"
+            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0 thread 1"
         );
         assert_eq!(lines[2], "ipc sm: close");
         assert!(lines[3].starts_with("svc 0x21 SendSyncRequest x0=0x2"));

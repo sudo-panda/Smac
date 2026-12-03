@@ -2604,7 +2604,8 @@ impl<M: UserMemory> Kernel<M> {
         }
         let call = SvcCall { number, args };
         if self.trace.svc {
-            (self.trace_sink)(&svc_trace_line(&call));
+            let thread = self.scheduler.running(core).map_or(0, |id| id.0);
+            (self.trace_sink)(&format!("{} thread {thread}", svc_trace_line(&call)));
         }
         self.record(call);
         let control = match number {
