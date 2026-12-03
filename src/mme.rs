@@ -975,7 +975,7 @@ impl Machine<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
@@ -1118,6 +1118,18 @@ mod tests {
         code.push(nop().ending());
         code.push(nop());
         code
+    }
+
+    /// The code words of a macro that emits its first parameter to the
+    /// method `method` (in words), for the tests of the engines that call
+    /// macros.
+    pub(crate) fn emit_parameter_macro(method: u32) -> Vec<u32> {
+        let code = finish(vec![
+            nop()
+                .immediates(0, 1 << 12 | method)
+                .out0(output::IMMEDIATE1, output::LOAD0),
+        ]);
+        code.iter().flat_map(encode).collect()
     }
 
     /// Uploads `code` at the instruction `at` as macro `index`, through the

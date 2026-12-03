@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
 use crate::hv::Error;
+use crate::mme::{self, DataRam, MacroHost, Mme};
 use crate::syncpoint::SyncPoints;
 
 /// The guest memory of the null GPU, at guest virtual addresses, and its
@@ -286,6 +287,55 @@ pub struct Channel {
     qmds: Qmds,
     /// The inline-to-memory transfer that waits for its data, if one does.
     i2m: Option<I2m>,
+    /// The macro code of the MME, which the channels of a GPU share
+    /// (Lichii NX2_NOTES.md row 53).
+    mme: Arc<Mutex<Mme>>,
+    /// The data RAM of the MME of this channel.
+    data_ram: DataRam,
+    /// The macro call whose parameters come: its subchannel, its macro and
+    /// the values of CALL_MME_MACRO and CALL_MME_DATA. It runs when the
+    /// method header of its parameters ends.
+    macro_call: Option<(usize, u32, Vec<u32>)>,
+    /// True while a macro runs: its methods come to `call`, and the MME did
+    /// their MME DMA work.
+    in_macro: bool,
+}
+
+/// The MME upload methods of AMPERE_B and AMPERE_COMPUTE_B, from
+/// LOAD_MME_INSTRUCTION_RAM_POINTER to LOAD_MME_START_ADDRESS_RAM (clc797.h
+/// and clc7c0.h), in words.
+const MME_UPLOAD: std::ops::RangeInclusive<u32> = 0x114 / 4..=0x120 / 4;
+
+/// The MME DMA methods, from SET_MME_MEM_ADDRESS_A to MME_DMA_SYNC
+/// (clc797.h), in words.
+const MME_DMA: std::ops::RangeInclusive<u32> = 0x550 / 4..=0x570 / 4;
+
+/// The host of a macro of a channel: it runs the emitted methods on the
+/// subchannel of the call.
+struct MacroRunner<'a> {
+    channel: &'a mut Channel,
+    subchannel: usize,
+    mappings: &'a GpuMappings,
+    memory: &'a mut dyn GpuMemory,
+}
+
+impl MacroHost for MacroRunner<'_> {
+    fn emit(&mut self, method: u32, value: u32) -> Result<(), Error> {
+        self.channel
+            .call(self.subchannel, method, value, self.mappings, self.memory)
+    }
+
+    fn state(&mut self, method: u32) -> Result<u32, Error> {
+        Ok(self.channel.engine_value(self.subchannel, method))
+    }
+
+    fn read(&mut self, address: u64, words: &mut [u32]) -> Result<(), Error> {
+        let bytes = read_gpu(self.mappings, self.memory, address, words.len() * 4)?;
+        for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        Ok(())
+    }
 }
 
 /// An inline-to-memory transfer: LAUNCH_DMA starts it, LOAD_INLINE_DATA
@@ -316,15 +366,17 @@ impl I2m {
 pub struct Channels {
     channels: Arc<Mutex<BTreeMap<u32, Channel>>>,
     qmds: Qmds,
+    mme: Arc<Mutex<Mme>>,
 }
 
 impl Channels {
     /// Runs `change` on the channel of the sync point `id`, a new channel
     /// if it has none.
     pub fn with<R>(&self, id: u32, change: impl FnOnce(&mut Channel) -> R) -> R {
-        let qmds = &self.qmds;
+        let (qmds, mme) = (&self.qmds, &self.mme);
         change(self.lock().entry(id).or_insert_with(|| Channel {
             qmds: qmds.clone(),
+            mme: mme.clone(),
             ..Channel::default()
         }))
     }
@@ -539,6 +591,9 @@ impl Channel {
                 self.pending = Some(pending);
             }
             self.call(pending.subchannel, method, word, mappings, memory)?;
+            if self.pending.is_none() {
+                self.run_macro(mappings, memory)?;
+            }
             return Ok(Segment::Goes);
         }
         // SEC_OP 31:29, METHOD_ADDRESS 11:0, SUBCHANNEL 15:13 and
@@ -582,6 +637,7 @@ impl Channel {
             // IMMD_DATA_METHOD: the data is in the header.
             4 => {
                 self.call(subchannel, method, count, mappings, memory)?;
+                self.run_macro(mappings, memory)?;
                 return Ok(Segment::Goes);
             }
             5 => Mode::IncreaseOnce,
@@ -625,6 +681,11 @@ impl Channel {
             };
         }
         self.engine.insert((subchannel, method), value);
+        if matches!(self.classes[subchannel], AMPERE_B | AMPERE_COMPUTE_B)
+            && let Some(handled) = self.mme_method(subchannel, method, value, mappings, memory)?
+        {
+            return Ok(handled);
+        }
         match (self.classes[subchannel], method) {
             (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_D) => {
                 self.report_semaphore(subchannel, value, mappings, memory)
@@ -761,6 +822,104 @@ impl Channel {
         if control >> 24 & 1 == 1 || qmd.get(REQUIRE_SCHEDULING_PCAS) == 0 {
             self.qmds
                 .signal(address, Pcas::InvalidateCopySchedule, mappings, memory)?;
+        }
+        Ok(())
+    }
+
+    /// The MME work of the engine method `method` with `value` of a 3D or
+    /// compute subchannel: macro uploads, macro calls and MME DMA methods
+    /// from a pushbuffer. Gives `Some(())` if the method was one of them.
+    fn mme_method(
+        &mut self,
+        subchannel: usize,
+        method: u32,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<Option<()>, Error> {
+        if self.in_macro {
+            // The MME rejects uploads and calls that macros emit, and does
+            // the DMA work of their methods itself.
+            return Ok(None);
+        }
+        if MME_UPLOAD.contains(&method) {
+            let mme = self.mme.clone();
+            let mut mme = mme.lock().unwrap_or_else(|poison| poison.into_inner());
+            return Ok(mme.upload(method, value)?.then_some(()));
+        }
+        if let Some((index, data)) = mme::macro_call(method) {
+            match (&mut self.macro_call, data) {
+                (Some((call_subchannel, call_index, parameters)), true)
+                    if *call_subchannel == subchannel && *call_index == index =>
+                {
+                    parameters.push(value);
+                }
+                (_, true) => {
+                    return Err(Error::Unsupported(format!(
+                        "GPU CALL_MME_DATA({index}) {value:#x} without its CALL_MME_MACRO"
+                    )));
+                }
+                (_, false) => {
+                    self.run_macro(mappings, memory)?;
+                    self.macro_call = Some((subchannel, index, vec![value]));
+                }
+            }
+            return Ok(Some(()));
+        }
+        if MME_DMA.contains(&method) {
+            let mut ram = std::mem::take(&mut self.data_ram);
+            let result = ram.method(
+                method,
+                value,
+                &mut MacroRunner {
+                    channel: self,
+                    subchannel,
+                    mappings,
+                    memory,
+                },
+            );
+            self.data_ram = ram;
+            result?;
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+
+    /// Runs the macro call whose parameters came, if one did. Its methods
+    /// run on the subchannel of the call. An acquire that does not hold in
+    /// a macro gives an error: the channel cannot wait in the middle of a
+    /// macro.
+    fn run_macro(
+        &mut self,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let Some((subchannel, index, parameters)) = self.macro_call.take() else {
+            return Ok(());
+        };
+        let mme = self.mme.clone();
+        let mme = mme.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut ram = std::mem::take(&mut self.data_ram);
+        self.in_macro = true;
+        let result = mme.run(
+            index,
+            &parameters,
+            &mut ram,
+            &mut MacroRunner {
+                channel: self,
+                subchannel,
+                mappings,
+                memory,
+            },
+        );
+        self.in_macro = false;
+        self.data_ram = ram;
+        result?;
+        if let Some(block) = self.blocked.take() {
+            return Err(Error::Unsupported(format!(
+                "{} in MME macro {index}: Smac cannot wait in a macro",
+                block.describe()
+            )));
         }
         Ok(())
     }
@@ -2115,6 +2274,43 @@ mod tests {
             [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
         );
         assert_eq!(u32_at(&memory, 0x1008), 6);
+    }
+
+    /// A pushbuffer uploads a macro and calls it: the macro emits its
+    /// parameter to the engine. A CALL_MME_DATA without its CALL_MME_MACRO
+    /// gives an error.
+    #[test]
+    fn a_called_macro_emits_methods() {
+        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+        let mut words = vec![
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::LOAD_MME_START_ADDRESS_RAM_POINTER, 2),
+            0,
+            0,
+            header(1, 2, mme::LOAD_MME_INSTRUCTION_RAM_POINTER, 1),
+            0,
+            header(3, 2, mme::LOAD_MME_INSTRUCTION_RAM, code.len() as u32),
+        ];
+        words.extend(&code);
+        words.extend([header(1, 2, mme::CALL_MME_MACRO, 1), 0x77]);
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.engine_value(2, I2M_LINE_LENGTH_IN), 0x77);
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::CALL_MME_MACRO + 1, 1),
+            0x77,
+        ]);
+        let error = Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("without its CALL_MME_MACRO"),
+            "{error}"
+        );
     }
 
     /// The GPU address of guest 0 in `setup`.
