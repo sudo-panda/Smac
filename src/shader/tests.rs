@@ -454,6 +454,8 @@ fn loop_uses_the_dispatcher() {
 fn memory_bindings() {
     let t = translated(Stage::Vertex, &vertex_memory());
     assert_eq!(t.constant_buffers, [0, 3]);
+    // The 64-bit load of cb0 at 0x40 may hold a global memory pointer.
+    assert_eq!(t.global_pointers, [(0, 0x40)]);
     assert_eq!(t.global_memory_buffer, Some(2));
     assert_eq!(t.buffer_slots, 3);
     for text in [

@@ -142,6 +142,13 @@ pub struct Translation {
     /// The buffer slot of the global memory table, if the program reads
     /// global memory.
     pub global_memory_buffer: Option<u32>,
+    /// The constant buffer index and byte offset of each 64-bit constant
+    /// buffer load at a fixed offset: the places of the pointers that the
+    /// global memory reads may use. As Eden finds the storage buffers of
+    /// global memory (shader_recompiler, global_memory_to_storage_buffer
+    /// pass), the renderer reads a GPU address there and a size 8 bytes
+    /// after it, and puts that memory in the global memory table.
+    pub global_pointers: Vec<(u32, u32)>,
     /// The number of buffer slots that the function uses, from 0.
     pub buffer_slots: u32,
     pub textures: Vec<TextureBinding>,

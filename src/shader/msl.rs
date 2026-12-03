@@ -207,6 +207,9 @@ struct Emitter<'a> {
     varyings_in: BTreeMap<u8, Varying>,
     inv_w: bool,
     global: bool,
+    /// The constant buffer words that 64-bit loads at a fixed offset read:
+    /// the places of the pointers that global memory reads may use.
+    pointers: BTreeSet<(u8, u16)>,
     /// The text of a `return` from `main`.
     ret: &'static str,
     body: String,
@@ -238,6 +241,7 @@ impl<'a> Emitter<'a> {
             varyings_in: BTreeMap::new(),
             inv_w: false,
             global: false,
+            pointers: BTreeSet::new(),
             ret: if stage == Stage::Pixel && !pixel_outputs {
                 "return;"
             } else {
@@ -713,6 +717,9 @@ impl<'a> Emitter<'a> {
                 ty,
             } => {
                 self.cbufs.insert(*index);
+                if base.is_zero() && ty.words() == 2 {
+                    self.pointers.insert((*index, *offset));
+                }
                 let address = if base.is_zero() {
                     hex(u32::from(*offset))
                 } else {
@@ -1622,6 +1629,11 @@ fn finish(mut e: Emitter<'_>, body: String, dispatch: bool, code: &Code) -> Tran
         outputs,
         constant_buffers,
         global_memory_buffer,
+        global_pointers: e
+            .pointers
+            .iter()
+            .map(|&(index, offset)| (u32::from(index), u32::from(offset)))
+            .collect(),
         buffer_slots,
         textures: texture_bindings,
     }
