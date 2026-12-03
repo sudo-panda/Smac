@@ -20,13 +20,14 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLColorWriteMask, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLDataType, MTLDevice, MTLFunction,
-    MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels,
-    MTLTextureType, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDataType, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLIndexType,
+    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLStencilDescriptor, MTLStencilOperation,
+    MTLStoreAction, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
+    MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
 };
 
 use crate::metal_gpu::{MetalGpu, TargetDesc};
@@ -85,6 +86,32 @@ pub struct Blend {
     pub write: u32,
 }
 
+/// The stencil test of one face: SET_STENCIL_OP_FAIL, _OP_ZFAIL, _OP_ZPASS,
+/// _FUNC, _FUNC_REF, _FUNC_MASK and SET_STENCIL_MASK (or their
+/// SET_BACK_STENCIL methods), with the OGL or D3D values of clc797.h.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StencilFace {
+    pub fail: u32,
+    pub depth_fail: u32,
+    pub pass: u32,
+    pub func: u32,
+    pub reference: u32,
+    pub func_mask: u32,
+    pub mask: u32,
+}
+
+/// The depth target of a draw and its tests: SET_DEPTH_TEST,
+/// SET_DEPTH_WRITE and SET_DEPTH_FUNC, and the front and back stencil
+/// tests if SET_STENCIL_TEST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthState {
+    pub target: TargetDesc,
+    pub test: bool,
+    pub write: bool,
+    pub func: u32,
+    pub stencil: Option<[StencilFace; 2]>,
+}
+
 /// The state of a draw.
 #[derive(Clone, Debug)]
 pub struct DrawState {
@@ -101,6 +128,8 @@ pub struct DrawState {
     pub targets: Vec<TargetDesc>,
     /// The blend state of each attachment.
     pub blends: Vec<Blend>,
+    /// The depth target and its tests, if SET_ZT_SELECT selects one.
+    pub depth: Option<DepthState>,
     /// SET_BLEND_CONST_RED, _GREEN, _BLUE and _ALPHA.
     pub blend_constant: [f32; 4],
     /// Viewport 0: SET_VIEWPORT_SCALE_X/Y/Z and _OFFSET_X/Y/Z.
@@ -132,6 +161,7 @@ pub(crate) struct Program {
 pub(crate) struct DrawCaches {
     programs: HashMap<(u64, u64), Result<std::rc::Rc<Program>, String>>,
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    depth_states: HashMap<DepthKey, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     textures: HashMap<(u64, [u32; 8]), Texture>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// The warnings of skipped draws, each once.
@@ -341,6 +371,26 @@ impl MetalGpu {
             attachment.setLoadAction(MTLLoadAction::Load);
             attachment.setStoreAction(MTLStoreAction::Store);
         }
+        let depth_state = match &state.depth {
+            Some(depth) => {
+                let texture = self.target_texture(depth.target)?;
+                let format = depth.target.pixel_format()?;
+                if crate::metal_gpu::has_depth(format) {
+                    let attachment = pass.depthAttachment();
+                    attachment.setTexture(Some(&texture));
+                    attachment.setLoadAction(MTLLoadAction::Load);
+                    attachment.setStoreAction(MTLStoreAction::Store);
+                }
+                if crate::metal_gpu::has_stencil(format) {
+                    let attachment = pass.stencilAttachment();
+                    attachment.setTexture(Some(&texture));
+                    attachment.setLoadAction(MTLLoadAction::Load);
+                    attachment.setStoreAction(MTLStoreAction::Store);
+                }
+                Some(self.depth_stencil_state(depth)?)
+            }
+            None => None,
+        };
         let buffer = self
             .queue
             .commandBuffer()
@@ -349,6 +399,15 @@ impl MetalGpu {
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| error("no render command encoder"))?;
         encoder.setRenderPipelineState(&pipeline);
+        if let Some(depth_state) = &depth_state {
+            encoder.setDepthStencilState(Some(depth_state));
+            if let Some([front, back]) = state.depth.and_then(|depth| depth.stencil) {
+                encoder.setStencilFrontReferenceValue_backReferenceValue(
+                    front.reference,
+                    back.reference,
+                );
+            }
+        }
         let [scale_x, scale_y, scale_z, offset_x, offset_y, offset_z] = state.viewport;
         let height = 2.0 * scale_y.abs();
         encoder.setViewport(MTLViewport {
@@ -356,7 +415,13 @@ impl MetalGpu {
             originY: f64::from(offset_y - scale_y.abs()),
             width: f64::from(2.0 * scale_x.abs()),
             height: f64::from(height),
-            znear: f64::from(offset_z - scale_z),
+            // The near plane is at offset - scale for -1..1 depth and at
+            // offset for 0..1 depth (clc797.h, SET_VIEWPORT_Z_CLIP).
+            znear: f64::from(if state.depth_minus_one_to_one {
+                offset_z - scale_z
+            } else {
+                offset_z
+            }),
             zfar: f64::from(offset_z + scale_z),
         });
         let [red, green, blue, alpha] = state.blend_constant;
@@ -694,6 +759,10 @@ impl MetalGpu {
             target.format.hash(&mut hasher);
         }
         state.blends.hash(&mut hasher);
+        state
+            .depth
+            .map(|depth| depth.target.format)
+            .hash(&mut hasher);
         for input in &vertex.translation.inputs {
             if let Input::Attribute(n) = input {
                 let attribute = state.attributes[*n as usize];
@@ -724,6 +793,15 @@ impl MetalGpu {
             attachment.setPixelFormat(format);
             if let Some(blend) = state.blends.get(index) {
                 set_blend(&attachment, blend)?;
+            }
+        }
+        if let Some(depth) = &state.depth {
+            let format = depth.target.pixel_format()?;
+            if crate::metal_gpu::has_depth(format) {
+                descriptor.setDepthAttachmentPixelFormat(format);
+            }
+            if crate::metal_gpu::has_stencil(format) {
+                descriptor.setStencilAttachmentPixelFormat(format);
             }
         }
         let layout = MTLVertexDescriptor::new();
@@ -912,6 +990,64 @@ impl MetalGpu {
         Ok(texture)
     }
 
+    /// The depth and stencil state of `depth`, made once.
+    fn depth_stencil_state(
+        &mut self,
+        depth: &DepthState,
+    ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, RenderError> {
+        let key = DepthKey {
+            test: depth.test,
+            write: depth.write,
+            func: depth.func,
+            stencil: depth.stencil.map(|faces| {
+                faces.map(|face| StencilFace {
+                    reference: 0,
+                    ..face
+                })
+            }),
+        };
+        if let Some(state) = self.draw_caches.depth_states.get(&key) {
+            return Ok(state.clone());
+        }
+        let descriptor = MTLDepthStencilDescriptor::new();
+        // Without the depth test the GPU neither tests nor writes depth.
+        if depth.test {
+            descriptor.setDepthCompareFunction(
+                compare_function(depth.func)
+                    .ok_or_else(|| error(format!("the depth function {:#x}", depth.func)))?,
+            );
+            descriptor.setDepthWriteEnabled(depth.write);
+        }
+        if let Some([front, back]) = depth.stencil {
+            for (face, set_back) in [(front, false), (back, true)] {
+                let stencil = MTLStencilDescriptor::new();
+                let operation = |op| {
+                    stencil_operation(op).ok_or_else(|| error(format!("the stencil op {op:#x}")))
+                };
+                stencil.setStencilFailureOperation(operation(face.fail)?);
+                stencil.setDepthFailureOperation(operation(face.depth_fail)?);
+                stencil.setDepthStencilPassOperation(operation(face.pass)?);
+                stencil.setStencilCompareFunction(
+                    compare_function(face.func)
+                        .ok_or_else(|| error(format!("the stencil function {:#x}", face.func)))?,
+                );
+                stencil.setReadMask(face.func_mask);
+                stencil.setWriteMask(face.mask);
+                if set_back {
+                    descriptor.setBackFaceStencil(Some(&stencil));
+                } else {
+                    descriptor.setFrontFaceStencil(Some(&stencil));
+                }
+            }
+        }
+        let state = self
+            .device
+            .newDepthStencilStateWithDescriptor(&descriptor)
+            .ok_or_else(|| error("no depth and stencil state"))?;
+        self.draw_caches.depth_states.insert(key, state.clone());
+        Ok(state)
+    }
+
     /// The default sampler: linear filtering, clamped to the edge.
     fn sampler(&mut self) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, RenderError> {
         if let Some(sampler) = &self.draw_caches.sampler {
@@ -1008,6 +1144,44 @@ fn set_blend(
     attachment.setSourceAlphaBlendFactor(factor(blend.alpha_source)?);
     attachment.setDestinationAlphaBlendFactor(factor(blend.alpha_dest)?);
     Ok(())
+}
+
+/// The parts of a `DepthState` that a Metal depth and stencil state holds:
+/// all but the target and the stencil reference values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DepthKey {
+    test: bool,
+    write: bool,
+    func: u32,
+    stencil: Option<[StencilFace; 2]>,
+}
+
+/// The Metal function of a depth or stencil function of clc797.h
+/// (SET_DEPTH_FUNC: OGL NEVER 0x200 to ALWAYS 0x207, or D3D NEVER 1 to
+/// ALWAYS 8, in the order of MTLCompareFunction).
+fn compare_function(func: u32) -> Option<MTLCompareFunction> {
+    let index = match func {
+        0x200..=0x207 => func - 0x200,
+        1..=8 => func - 1,
+        _ => return None,
+    };
+    Some(MTLCompareFunction(index as usize))
+}
+
+/// The Metal operation of a stencil op of clc797.h (SET_STENCIL_OP_FAIL:
+/// the OGL values and the D3D values KEEP 1 to DECR 8).
+fn stencil_operation(op: u32) -> Option<MTLStencilOperation> {
+    Some(match op {
+        0x1e00 | 1 => MTLStencilOperation::Keep,
+        0 | 2 => MTLStencilOperation::Zero,
+        0x1e01 | 3 => MTLStencilOperation::Replace,
+        0x1e02 | 4 => MTLStencilOperation::IncrementClamp,
+        0x1e03 | 5 => MTLStencilOperation::DecrementClamp,
+        0x150a | 6 => MTLStencilOperation::Invert,
+        0x8507 | 7 => MTLStencilOperation::IncrementWrap,
+        0x8508 | 8 => MTLStencilOperation::DecrementWrap,
+        _ => return None,
+    })
 }
 
 /// TEXTURE_TYPE_TWO_D_ARRAY of the texture header (clb097tex.h).
@@ -1168,6 +1342,16 @@ mod tests {
         width: 8,
         height: 4,
         format: 0xd5,
+        depth: false,
+    };
+
+    /// A Z32_FLOAT depth target of the size of `TARGET`.
+    const DEPTH: TargetDesc = TargetDesc {
+        address: 0x20_0000,
+        width: 8,
+        height: 4,
+        format: 0x0a,
+        depth: true,
     };
 
     /// A Metal GPU, or None on a machine without a Metal device.
@@ -1182,10 +1366,15 @@ mod tests {
         }
     }
 
-    /// Draws a triangle that covers `TARGET`, with a passthrough vertex
-    /// program and a pixel program of the color `rgba`, with `blend`, and
-    /// gives the pixels of the target.
-    fn draw_color(gpu: &mut MetalGpu, rgba: [f32; 4], blend: Blend) -> Vec<u8> {
+    /// Draws a triangle that covers `TARGET` at depth 0.5, with a
+    /// passthrough vertex program and a pixel program of the color `rgba`,
+    /// with `blend` and `depth`, and gives the pixels of the target.
+    fn draw_color(
+        gpu: &mut MetalGpu,
+        rgba: [f32; 4],
+        blend: Blend,
+        depth: Option<DepthState>,
+    ) -> Vec<u8> {
         // The vertex program at 0x1000, the pixel program at 0x2000, and
         // three vertices of a position and an attribute at 0x3000.
         let mut memory = vec![0_u8; 0x4000];
@@ -1235,6 +1424,7 @@ mod tests {
             streams,
             texture_headers: 0,
             blends: vec![blend],
+            depth,
             blend_constant: [0.0; 4],
         };
         let mut read = |address: u64, bytes: &mut [u8]| {
@@ -1280,7 +1470,7 @@ mod tests {
         let Some(mut gpu) = metal() else {
             return;
         };
-        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], OPAQUE);
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], OPAQUE, None);
         assert_eq!(one_color(&pixels), [0, 0xff, 0, 0xff]);
     }
 
@@ -1304,15 +1494,63 @@ mod tests {
             write: 0x1111,
         };
         gpu.clear(TARGET, red).unwrap();
-        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], add);
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], add, None);
         assert_eq!(one_color(&pixels), [0xff, 0xff, 0, 0xff]);
         gpu.clear(TARGET, red).unwrap();
         let masked = Blend {
             write: 0x1100,
             ..OPAQUE
         };
-        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], masked);
+        let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], masked, None);
         assert_eq!(one_color(&pixels), [0xff, 0, 0, 0xff]);
+    }
+
+    /// A draw at depth 0.5 with the depth test LESS does not pass a depth
+    /// of 0.25, and passes 0.75.
+    #[test]
+    fn draws_test_their_depth() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+        let less = DepthState {
+            target: DEPTH,
+            test: true,
+            write: false,
+            func: 0x201,
+            stencil: None,
+        };
+        for (clear, expected) in [(0.25, [0xff, 0, 0, 0xff]), (0.75, [0, 0xff, 0, 0xff])] {
+            gpu.clear(TARGET, red).unwrap();
+            gpu.clear_depth(DEPTH, Some(clear), None).unwrap();
+            let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], OPAQUE, Some(less));
+            assert_eq!(one_color(&pixels), expected, "depth {clear}");
+        }
+    }
+
+    /// The depth and stencil functions and stencil ops have their OGL and
+    /// D3D values, and the depth formats their Metal formats.
+    #[test]
+    fn depth_values_map_to_metal() {
+        assert_eq!(compare_function(0x201), Some(MTLCompareFunction::Less));
+        assert_eq!(compare_function(8), Some(MTLCompareFunction::Always));
+        assert_eq!(compare_function(0x208), None);
+        assert_eq!(
+            stencil_operation(0x1e01),
+            Some(MTLStencilOperation::Replace)
+        );
+        assert_eq!(
+            stencil_operation(8),
+            Some(MTLStencilOperation::DecrementWrap)
+        );
+        assert_eq!(stencil_operation(0x1e04), None);
+        let depth_format = crate::metal_gpu::depth_format;
+        assert_eq!(depth_format(0x0a), Some(MTLPixelFormat::Depth32Float));
+        assert_eq!(
+            depth_format(0x14),
+            Some(MTLPixelFormat::Depth32Float_Stencil8)
+        );
+        assert_eq!(depth_format(0x99), None);
     }
 
     /// The blend ops and coefficients have their OGL and D3D values.

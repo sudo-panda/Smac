@@ -68,14 +68,68 @@ pub fn color_format(format: u32) -> Option<MTLPixelFormat> {
     })
 }
 
-/// A color target of the 3D engine: its GPU address, its size in pixels and
-/// its format (SET_COLOR_TARGET_A to FORMAT, clc797.h).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The Metal pixel format of a depth target format of the 3D engine
+/// (clc797.h, SET_ZT_FORMAT_V). Apple GPUs have no 24-bit depth, so the
+/// 24-bit formats take 32-bit float depth, as Hydra and MoltenVK do.
+pub fn depth_format(format: u32) -> Option<MTLPixelFormat> {
+    Some(match format {
+        0x0a => MTLPixelFormat::Depth32Float,
+        0x13 => MTLPixelFormat::Depth16Unorm,
+        0x14 | 0x15 | 0x16 | 0x18 | 0x19 | 0x1d | 0x1e | 0x1f => {
+            MTLPixelFormat::Depth32Float_Stencil8
+        }
+        0x17 => MTLPixelFormat::Stencil8,
+        _ => return None,
+    })
+}
+
+/// Whether the Metal format `format` has a stencil part.
+pub fn has_stencil(format: MTLPixelFormat) -> bool {
+    matches!(
+        format,
+        MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Stencil8
+    )
+}
+
+/// Whether the Metal format `format` has a depth part.
+pub fn has_depth(format: MTLPixelFormat) -> bool {
+    matches!(
+        format,
+        MTLPixelFormat::Depth32Float
+            | MTLPixelFormat::Depth16Unorm
+            | MTLPixelFormat::Depth32Float_Stencil8
+    )
+}
+
+/// A color or depth target of the 3D engine: its GPU address, its size in
+/// pixels and its format (SET_COLOR_TARGET_A to FORMAT, or SET_ZT_A to
+/// SET_ZT_SIZE_B, clc797.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetDesc {
     pub address: u64,
     pub width: u32,
     pub height: u32,
+    /// A SET_COLOR_TARGET_FORMAT value, or a SET_ZT_FORMAT value if
+    /// `depth`.
     pub format: u32,
+    pub depth: bool,
+}
+
+impl TargetDesc {
+    /// The Metal pixel format of the target.
+    pub fn pixel_format(&self) -> Result<MTLPixelFormat, RenderError> {
+        let (format, what) = if self.depth {
+            (depth_format(self.format), "depth")
+        } else {
+            (color_format(self.format), "color")
+        };
+        format.ok_or_else(|| {
+            error(format!(
+                "the {what} target format {:#x} at {:#x}",
+                self.format, self.address
+            ))
+        })
+    }
 }
 
 struct Target {
@@ -268,12 +322,7 @@ impl MetalGpu {
         {
             return Ok(target.texture.clone());
         }
-        let format = color_format(desc.format).ok_or_else(|| {
-            error(format!(
-                "the color target format {:#x} at {:#x}",
-                desc.format, desc.address
-            ))
-        })?;
+        let format = desc.pixel_format()?;
         let texture = self.new_texture(format, desc.width, desc.height, MTLStorageMode::Private)?;
         self.targets.insert(
             desc.address,
@@ -315,12 +364,61 @@ impl MetalGpu {
         Ok(())
     }
 
+    /// Clears the depth target `desc` to `depth` and its stencil to
+    /// `stencil`, each if it is given (CLEAR_SURFACE Z_ENABLE and
+    /// STENCIL_ENABLE, with SET_Z_CLEAR_VALUE and SET_STENCIL_CLEAR_VALUE).
+    pub fn clear_depth(
+        &mut self,
+        desc: TargetDesc,
+        depth: Option<f32>,
+        stencil: Option<u32>,
+    ) -> Result<(), RenderError> {
+        let texture = self.target(desc)?;
+        let format = desc.pixel_format()?;
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        if has_depth(format) {
+            let attachment = pass.depthAttachment();
+            attachment.setTexture(Some(&texture));
+            attachment.setLoadAction(if depth.is_some() {
+                MTLLoadAction::Clear
+            } else {
+                MTLLoadAction::Load
+            });
+            attachment.setClearDepth(f64::from(depth.unwrap_or(0.0)));
+            attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        if has_stencil(format) {
+            let attachment = pass.stencilAttachment();
+            attachment.setTexture(Some(&texture));
+            attachment.setLoadAction(if stencil.is_some() {
+                MTLLoadAction::Clear
+            } else {
+                MTLLoadAction::Load
+            });
+            attachment.setClearStencil(stencil.unwrap_or(0));
+            attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        let buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| error("no command buffer"))?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        encoder.endEncoding();
+        buffer.commit();
+        Ok(())
+    }
+
     /// The pixels of the color target at `address` as RGBA8 rows, with its
     /// size, if a target is there. It waits for the commands before it.
     pub fn read_rgba(&mut self, address: u64) -> Result<Option<(u32, u32, Vec<u8>)>, RenderError> {
         let Some(target) = self.targets.get(&address) else {
             return Ok(None);
         };
+        if target.desc.depth {
+            return Err(error(format!("a read of the depth target at {address:#x}")));
+        }
         let (width, height) = (target.desc.width, target.desc.height);
         let source = target.texture.clone();
         let copy = self.new_texture(
@@ -376,6 +474,7 @@ mod tests {
             width: 8,
             height: 4,
             format: 0xd5,
+            depth: false,
         };
         let color = [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits);
         gpu.clear(desc, color).unwrap();

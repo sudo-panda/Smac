@@ -355,6 +355,27 @@ const GLOBAL_BASE_INSTANCE_INDEX: u32 = 0x1438 / 4;
 const CT_SELECT: u32 = 0x121c / 4;
 const VIEWPORT_SCALE_X: u32 = 0xa00 / 4;
 const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
+/// The depth and stencil methods of AMPERE_B (clc797.h), in words:
+/// SET_ZT_A (SET_ZT_B and SET_ZT_FORMAT follow), SET_ZT_SIZE_A (SET_ZT_SIZE_B
+/// follows), SET_ZT_SELECT, SET_DEPTH_TEST, SET_DEPTH_WRITE, SET_DEPTH_FUNC,
+/// SET_STENCIL_TEST, SET_STENCIL_OP_FAIL (OP_ZFAIL, OP_ZPASS, FUNC,
+/// FUNC_REF, FUNC_MASK and MASK follow), SET_TWO_SIDED_STENCIL_TEST,
+/// SET_BACK_STENCIL_OP_FAIL (OP_ZFAIL, OP_ZPASS and FUNC follow),
+/// SET_BACK_STENCIL_FUNC_REF (MASK and FUNC_MASK follow),
+/// SET_Z_CLEAR_VALUE and SET_STENCIL_CLEAR_VALUE.
+const ZT_A: u32 = 0xfe0 / 4;
+const ZT_SIZE_A: u32 = 0x1228 / 4;
+const ZT_SELECT: u32 = 0x1538 / 4;
+const DEPTH_TEST: u32 = 0x12cc / 4;
+const DEPTH_WRITE: u32 = 0x12e8 / 4;
+const DEPTH_FUNC: u32 = 0x130c / 4;
+const STENCIL_TEST: u32 = 0x1380 / 4;
+const STENCIL_OP_FAIL: u32 = 0x1384 / 4;
+const TWO_SIDED_STENCIL_TEST: u32 = 0x1594 / 4;
+const BACK_STENCIL_OP_FAIL: u32 = 0x1598 / 4;
+const BACK_STENCIL_FUNC_REF: u32 = 0xf54 / 4;
+const Z_CLEAR_VALUE: u32 = 0xd90 / 4;
+const STENCIL_CLEAR_VALUE: u32 = 0xda0 / 4;
 /// The blend methods of AMPERE_B (clc797.h), in words:
 /// SET_BLEND_STATE_PER_TARGET, SET_BLEND_CONST_RED (GREEN, BLUE and ALPHA
 /// follow), SET_BLEND_SEPARATE_FOR_ALPHA, the common equation
@@ -837,7 +858,61 @@ impl Channel {
             width: value(base + 2) & 0xfff_ffff,
             height: value(base + 3) & 0x1_ffff,
             format: value(base + 4) & 0xff,
+            depth: false,
         }
+    }
+
+    /// The depth target of `subchannel`, if SET_ZT_SELECT TARGET_COUNT is
+    /// 1: SET_ZT_A/B (address), SET_ZT_FORMAT and SET_ZT_SIZE_A/B
+    /// (clc797.h).
+    fn depth_target(&self, subchannel: usize) -> Option<crate::metal_gpu::TargetDesc> {
+        let value = |method: u32| self.engine_value(subchannel, method);
+        (value(ZT_SELECT) & 1 == 1).then(|| crate::metal_gpu::TargetDesc {
+            address: u64::from(value(ZT_A) & 0xff) << 32 | u64::from(value(ZT_A + 1)),
+            width: value(ZT_SIZE_A) & 0xfff_ffff,
+            height: value(ZT_SIZE_A + 1) & 0x3_ffff,
+            format: value(ZT_A + 2) & 0xff,
+            depth: true,
+        })
+    }
+
+    /// The depth and stencil state of a draw on `subchannel` (clc797.h:
+    /// SET_DEPTH_TEST, SET_DEPTH_WRITE, SET_DEPTH_FUNC, SET_STENCIL_TEST,
+    /// the front stencil methods from SET_STENCIL_OP_FAIL, and the back
+    /// ones if SET_TWO_SIDED_STENCIL_TEST).
+    fn depth_state(&self, subchannel: usize) -> Option<crate::metal_draw::DepthState> {
+        use crate::metal_draw::{DepthState, StencilFace};
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let target = self.depth_target(subchannel)?;
+        let front = StencilFace {
+            fail: value(STENCIL_OP_FAIL),
+            depth_fail: value(STENCIL_OP_FAIL + 1),
+            pass: value(STENCIL_OP_FAIL + 2),
+            func: value(STENCIL_OP_FAIL + 3),
+            reference: value(STENCIL_OP_FAIL + 4) & 0xff,
+            func_mask: value(STENCIL_OP_FAIL + 5) & 0xff,
+            mask: value(STENCIL_OP_FAIL + 6) & 0xff,
+        };
+        let back = if value(TWO_SIDED_STENCIL_TEST) & 1 == 1 {
+            StencilFace {
+                fail: value(BACK_STENCIL_OP_FAIL),
+                depth_fail: value(BACK_STENCIL_OP_FAIL + 1),
+                pass: value(BACK_STENCIL_OP_FAIL + 2),
+                func: value(BACK_STENCIL_OP_FAIL + 3),
+                reference: value(BACK_STENCIL_FUNC_REF) & 0xff,
+                mask: value(BACK_STENCIL_FUNC_REF + 1) & 0xff,
+                func_mask: value(BACK_STENCIL_FUNC_REF + 2) & 0xff,
+            }
+        } else {
+            front
+        };
+        Some(DepthState {
+            target,
+            test: value(DEPTH_TEST) & 1 == 1,
+            write: value(DEPTH_WRITE) & 1 == 1,
+            func: value(DEPTH_FUNC),
+            stencil: (value(STENCIL_TEST) & 1 == 1).then_some([front, back]),
+        })
     }
 
     /// END with the Metal GPU (metal_draw.rs): draws with the state of the
@@ -961,6 +1036,7 @@ impl Channel {
             })
             .collect();
         Ok(DrawState {
+            depth: self.depth_state(subchannel),
             topology: value(BEGIN) & 0xffff,
             blends,
             blend_constant: [0, 1, 2, 3].map(|i| float(BLEND_CONST_RED + i)),
@@ -990,18 +1066,27 @@ impl Channel {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(gpu) = crate::metal_gpu::metal_gpu() {
             let channels = value >> 2 & 0xf;
-            if value & 3 != 0 || !matches!(channels, 0 | 0xf) {
+            if !matches!(channels, 0 | 0xf) {
                 return Err(Error::Unsupported(format!(
                     "GPU CLEAR_SURFACE {value:#x}: the Metal GPU clears all four color channels \
-                     and no depth or stencil"
+                     or none"
                 )));
             }
+            let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
+            let failed = |error| Error::Unsupported(format!("GPU CLEAR_SURFACE: {error}"));
             if channels == 0xf {
                 let desc = self.color_target(subchannel, value >> 6 & 0xf);
-                gpu.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear(desc, color)
-                    .map_err(|error| Error::Unsupported(format!("GPU CLEAR_SURFACE: {error}")))?;
+                gpu.clear(desc, color).map_err(failed)?;
+            }
+            // Z_ENABLE 0:0 and STENCIL_ENABLE 1:1.
+            if value & 3 != 0
+                && let Some(desc) = self.depth_target(subchannel)
+            {
+                let depth = (value & 1 == 1)
+                    .then(|| f32::from_bits(self.engine_value(subchannel, Z_CLEAR_VALUE)));
+                let stencil = (value & 2 == 2)
+                    .then(|| self.engine_value(subchannel, STENCIL_CLEAR_VALUE) & 0xff);
+                gpu.clear_depth(desc, depth, stencil).map_err(failed)?;
             }
         }
         let _ = (subchannel, value, color);
@@ -3283,6 +3368,44 @@ mod tests {
         assert_eq!(channel.instance, 0);
         assert_eq!(channel.engine_value(0, GLOBAL_BASE_INSTANCE_INDEX), 10);
         assert_eq!(channel.engine_value(0, VERTEX_STREAM_A_FORMAT + 4 + 3), 3);
+    }
+
+    /// The depth target comes from SET_ZT_* when SET_ZT_SELECT selects
+    /// one, and the depth state from the depth methods.
+    #[test]
+    fn the_depth_target_comes_from_its_methods() {
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, ZT_A, 3),
+            1,
+            0x4000,
+            0x0a,
+            header(1, 0, ZT_SIZE_A, 2),
+            640,
+            480,
+            header(1, 0, DEPTH_TEST, 1),
+            1,
+            header(1, 0, DEPTH_FUNC, 1),
+            0x201,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert!(channel.depth_target(0).is_none());
+        words.extend([header(1, 0, ZT_SELECT, 1), 1]);
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let state = channel.depth_state(0).unwrap();
+        let target = state.target;
+        assert_eq!(
+            (target.address, target.width, target.height, target.format),
+            (0x1_0000_4000, 640, 480, 0x0a)
+        );
+        assert!(target.depth && state.test && !state.write);
+        assert_eq!(state.func, 0x201);
+        assert!(state.stencil.is_none());
     }
 
     /// A clear draws into the color target of MRT_SELECT: its address,
