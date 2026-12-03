@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -173,7 +174,9 @@ pub(crate) struct DrawCaches {
     /// The addresses of the targets that the textures of the draw being
     /// made read.
     sampled_targets: Vec<u64>,
-    textures: HashMap<(u64, [u32; 8]), Texture>,
+    /// The uploaded textures by header address and words, with the GPU
+    /// addresses of the bytes they come from.
+    textures: HashMap<(u64, [u32; 8]), (Texture, Range<u64>)>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// The warnings of skipped draws, each once.
     warned: std::collections::HashSet<String>,
@@ -1096,9 +1099,15 @@ impl MetalGpu {
         words: &[u32; 8],
         read: &mut ReadGpu<'_>,
     ) -> Result<Texture, RenderError> {
-        if let Some(texture) = self.draw_caches.textures.get(&(header.address, *words)) {
+        if let Some((texture, _)) = self.draw_caches.textures.get(&(header.address, *words)) {
             return Ok(texture.clone());
         }
+        let mut read_end = header.address;
+        let mut read = |at: u64, bytes: &mut [u8]| {
+            read_end = read_end.max(at + bytes.len() as u64);
+            read(at, bytes)
+        };
+        let read: &mut ReadGpu<'_> = &mut read;
         let (format, block_bytes, block_width, block_height) =
             texture_format(header).ok_or_else(|| {
                 error(format!(
@@ -1184,10 +1193,19 @@ impl MetalGpu {
             &linear,
             row_bytes,
         )?;
+        self.draw_caches.textures.insert(
+            (header.address, *words),
+            (texture.clone(), header.address..read_end),
+        );
+        Ok(texture)
+    }
+
+    /// Forgets the uploaded textures that come from bytes of `written`,
+    /// which the GPU wrote since.
+    pub fn forget_textures(&mut self, written: Range<u64>) {
         self.draw_caches
             .textures
-            .insert((header.address, *words), texture.clone());
-        Ok(texture)
+            .retain(|_, (_, source)| source.end <= written.start || written.end <= source.start);
     }
 
     /// The depth and stencil state of `depth`, made once.
@@ -1868,6 +1886,24 @@ mod tests {
             let red = view.swizzle().red;
             assert_eq!(red == MTLTextureSwizzle::Red, identity, "{desc:?}");
         }
+    }
+
+    /// A write forgets the uploaded textures whose bytes it overlaps, and
+    /// keeps the others.
+    #[test]
+    fn writes_forget_the_textures_of_their_bytes() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let texture = gpu.target(TARGET).unwrap();
+        for (address, source) in [(0x1000, 0x1000..0x2000), (0x3000, 0x3000..0x3800)] {
+            gpu.draw_caches
+                .textures
+                .insert((address, [0; 8]), (texture.clone(), source));
+        }
+        gpu.forget_textures(0x1800..0x3000);
+        let kept: Vec<u64> = gpu.draw_caches.textures.keys().map(|key| key.0).collect();
+        assert_eq!(kept, [0x3000]);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and

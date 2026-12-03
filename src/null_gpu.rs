@@ -2059,8 +2059,16 @@ impl Channel {
                 write_gpu(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
             }
         }
-        crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
-            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))
+        let written = crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
+            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))?;
+        // The textures that the Metal GPU made from the bytes it wrote are
+        // old now.
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            gpu.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_textures(written);
+        }
+        Ok(())
     }
 
     /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
