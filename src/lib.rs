@@ -97,6 +97,7 @@ pub mod bsd;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nifm;
 pub mod nsd;
+pub mod prepo;
 pub mod ssl;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

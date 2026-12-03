@@ -959,6 +959,11 @@ impl<M: UserMemory> Kernel<M> {
         crate::bsd::register(&mut registry);
         registry.register::<crate::nsd::Manager<0>>();
         registry.register::<crate::nsd::Manager<1>>();
+        registry.register::<crate::prepo::PlayReport<0>>();
+        registry.register::<crate::prepo::PlayReport<1>>();
+        registry.register::<crate::prepo::PlayReport<2>>();
+        registry.register::<crate::prepo::PlayReport<3>>();
+        registry.register::<crate::prepo::PlayReport<4>>();
         registry.register::<crate::ssl::SslService<0>>();
         registry.register::<crate::ssl::SslService<1>>();
         let graphics = crate::gsv::Graphics::default();
