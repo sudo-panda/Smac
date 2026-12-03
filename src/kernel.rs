@@ -908,8 +908,9 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, hwopus, acc:u0, appletOE with the vertical
-    /// sync task of its graphics and the sync point server task, hid with
+    /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, auddmg:u, audsmx:u, hwopus,
+    /// acc:u0, appletOE with the vertical sync task of its graphics and the
+    /// sync point server task, hid with
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();

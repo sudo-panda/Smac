@@ -23,18 +23,24 @@ use crate::service::{Command, Context, Registry, STUB_REPLY_ZEROED_SIZE, Service
 /// TargetSampleRate), and signal their system events after each one.
 pub const AUDIO_FRAME_PERIOD: Duration = Duration::from_millis(5);
 
-/// Registers aud:u, and gives the task that renders an audio frame of each
-/// started renderer and signals its system event.
+/// Registers aud:u, auddmg:u and audsmx:u, and gives the task of each audio
+/// frame: it renders an audio frame of each started renderer and signals
+/// its system event, and moves the frames of the sysmix streams
+/// (`crate::sysmix`).
 pub fn register(registry: &mut Registry) -> Task {
     let renderers = Renderers::default();
     let service = renderers.clone();
     registry.register_with(move || UserClientSession {
         renderers: service.clone(),
     });
+    let streams = crate::sysmix::Streams::default();
+    crate::sysmix::register(registry, &streams);
+    crate::audio_device_manager::register(registry, &streams);
     Box::new(move |context: &mut TaskContext<'_>| {
         for event in renderers.render_frame() {
             context.signal_event(event);
         }
+        streams.pump(context);
         Ok(())
     })
 }
@@ -241,7 +247,7 @@ const OUTPUT_DEVICE_NAMES: [&str; 3] = [
 const ACTIVE_DEVICE_NAME: &str = "AudioTvOutput";
 
 /// The channels of the output (Eden sink.h, the default system_channels).
-const ACTIVE_CHANNEL_COUNT: u32 = 2;
+pub(crate) const ACTIVE_CHANNEL_COUNT: u32 = 2;
 
 /// IAudioDevice (nn::audio::detail::IAudioDevice, Switchbrew
 /// Audio_services): the audio output devices, as Eden gives them
