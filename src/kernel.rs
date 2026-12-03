@@ -952,6 +952,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::nifm::StaticService<0>>();
         registry.register::<crate::nifm::StaticService<1>>();
         registry.register::<crate::nifm::StaticService<2>>();
+        registry.register::<crate::bsd::Client<0>>();
+        registry.register::<crate::bsd::Client<1>>();
         let graphics = crate::gsv::Graphics::default();
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();

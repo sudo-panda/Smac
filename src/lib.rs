@@ -93,6 +93,7 @@ pub mod ectx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod pctl;
 
+pub mod bsd;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nifm;
 
