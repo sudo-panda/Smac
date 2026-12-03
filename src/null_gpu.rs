@@ -1145,9 +1145,20 @@ impl Channel {
         let one_word = operation >> 28 & 1 == 1;
         let reduction = operation >> 3 & 1 == 1;
         let class = self.classes[subchannel];
+        // REPORT 27:23, where 0 is NONE: the report is the payload (Eden
+        // maxwell_3d.cpp, ProcessQueryGet, with QueryType::Payload).
+        let report = operation >> 23 & 0x1f;
         match operation & 3 {
-            0 if one_word && !reduction => {
-                release(mappings, memory, address, &payload.to_le_bytes())
+            // RELEASE and REPORT_ONLY write the same report: one word, or
+            // four words of the payload as a u64 and the GPU timestamp
+            // (Eden and Lichii, Maxwell3D::StampQueryResult).
+            0 | 2 if !reduction && report == 0 => {
+                let mut bytes = payload.to_le_bytes().to_vec();
+                if !one_word {
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
+                }
+                release(mappings, memory, address, &bytes)
             }
             1 if class == AMPERE_B => {
                 let value = read_semaphore(mappings, memory, address)?;
@@ -1167,7 +1178,8 @@ impl Channel {
             }
             _ => Err(Error::Unsupported(format!(
                 "GPU SET_REPORT_SEMAPHORE_D {operation:#x} of class {class:#x} at \
-                 {address:#x}: only releases of one word without reduction and acquires"
+                 {address:#x}: only releases and reports of the payload without reduction, and \
+                 acquires"
             ))),
         }
     }
@@ -1979,6 +1991,31 @@ mod tests {
             .run(&entry, &mappings, &mut memory)
             .unwrap();
         assert_eq!(u32_at(&memory, 0x1004), 0);
+    }
+
+    /// REPORT_ONLY of the payload in four words writes the payload as a
+    /// u64 and the GPU timestamp; a report of a counter gives an error.
+    #[test]
+    fn a_four_word_report_has_a_timestamp() {
+        let report = |operation: u32| {
+            let (mappings, mut memory, entry) = setup(&[
+                header(1, 0, SET_OBJECT, 1),
+                AMPERE_B,
+                header(1, 0, REPORT_SEMAPHORE_A, 4),
+                1,
+                0x1000,
+                7,
+                operation,
+            ]);
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .map(|()| memory)
+        };
+        let memory = report(0x0000_f012).unwrap();
+        assert_eq!(memory.0[0x1000..0x1008], 7u64.to_le_bytes());
+        assert_eq!(memory.0[0x1008..0x1010], 614_400_000u64.to_le_bytes());
+        // REPORT 1 (a counter) in bits 27:23.
+        assert!(report(0x0080_f012).is_err());
     }
 
     /// Immediate data, non-increasing, increase-once and old headers give
