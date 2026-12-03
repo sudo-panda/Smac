@@ -943,7 +943,7 @@ impl<M: UserMemory> Kernel<M> {
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
-        registry.register::<crate::time::StaticService>();
+        crate::time::register(&mut registry);
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
         let audio_task = crate::audio::register(&mut registry);

@@ -17,6 +17,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::hv::Error;
@@ -58,9 +59,46 @@ const NETWORK_CLOCK_OFFSET: usize = 0x80;
 const CONTINUOUS_ADJUSTMENT_OFFSET: usize = 0xd0;
 const CONTINUOUS_ADJUSTMENT_SIZE: usize = 0x38;
 
-/// The static service of the time services.
+/// The clocks of a process: the uptime and the UTC time of the host
+/// after 1970 when a program first asked for them, and the source ID of
+/// the steady clock.
+#[derive(Clone, Copy, Debug)]
+struct Clocks {
+    uptime: Duration,
+    now: Duration,
+    source_id: [u8; 16],
+}
+
+impl Clocks {
+    /// The SystemClockContext of the local and network clocks (libnx
+    /// time.h, TimeSystemClockContext): the offset from the steady clock
+    /// and the steady time point when the clock had it, both in seconds,
+    /// then the source ID.
+    fn context(&self) -> [u8; 0x20] {
+        let time_point = self.uptime.as_secs() as i64;
+        let offset = self.now.as_secs() as i64 - time_point;
+        let mut bytes = [0; 0x20];
+        bytes[0..8].copy_from_slice(&offset.to_le_bytes());
+        bytes[8..16].copy_from_slice(&time_point.to_le_bytes());
+        bytes[16..32].copy_from_slice(&self.source_id);
+        bytes
+    }
+}
+
+/// The static service of the time services. Its sessions share the
+/// clocks of the process.
 #[derive(Default)]
-pub struct StaticService;
+pub struct StaticService {
+    clocks: Arc<Mutex<Option<Clocks>>>,
+}
+
+/// Adds the static service; its sessions share one set of clocks.
+pub fn register(registry: &mut crate::service::Registry) {
+    let clocks = Arc::new(Mutex::new(None));
+    registry.register_with(move || StaticService {
+        clocks: clocks.clone(),
+    });
+}
 
 impl StaticService {
     fn system_clock(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
@@ -82,14 +120,84 @@ impl StaticService {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
-    /// GetSharedMemoryNativeHandle: a copy handle to the shared memory of
-    /// the clocks.
-    fn shared_memory(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
-        let uptime = context.uptime();
+    /// The clocks of the process, which the first call makes.
+    fn clocks(&self, context: &dyn Context) -> Result<Clocks, Error> {
+        let mut clocks = self.clocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(clocks) = *clocks {
+            return Ok(clocks);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unsupported("a host clock before 1970".into()))?;
-        let source_id = random_uuid()?;
+        let made = Clocks {
+            uptime: context.uptime(),
+            now,
+            source_id: random_uuid()?,
+        };
+        *clocks = Some(made);
+        Ok(made)
+    }
+
+    /// GetClockSnapshot (400): takes a u8 TimeType, and writes a
+    /// ClockSnapshot of 0xd0 bytes to an output buffer of type 0x1A (Eden
+    /// psc/time/static.cpp, GetClockSnapshotImpl, and common.h): the user
+    /// and network clock contexts, their times and calendar times in the
+    /// rule of the device, the steady time point, the location of the
+    /// device, the automatic correction (false) and the TimeType.
+    fn clock_snapshot(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const COMMAND: &str = "GetClockSnapshot";
+        let kind = *request
+            .data
+            .first()
+            .ok_or_else(|| input_error(COMMAND, request))?;
+        let buffer = request
+            .receive_list
+            .first()
+            .filter(|buffer| buffer.size >= CLOCK_SNAPSHOT_SIZE as u64)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "{COMMAND} without an output buffer of {CLOCK_SNAPSHOT_SIZE:#x} bytes"
+                ))
+            })?;
+        let clocks = self.clocks(context)?;
+        let clock_context = clocks.context();
+        let steady = context.uptime().as_secs() as i64;
+        let offset = i64::from_le_bytes(clock_context[0..8].try_into().unwrap());
+        let time = offset + steady;
+        let calendar = match calendar_bytes(device_rule().local_time(time)) {
+            Ok(calendar) => calendar,
+            Err(result) => return Ok(Reply::with_result(result)),
+        };
+        let mut snapshot = vec![0; CLOCK_SNAPSHOT_SIZE];
+        snapshot[0x00..0x20].copy_from_slice(&clock_context);
+        snapshot[0x20..0x40].copy_from_slice(&clock_context);
+        snapshot[0x40..0x48].copy_from_slice(&time.to_le_bytes());
+        snapshot[0x48..0x50].copy_from_slice(&time.to_le_bytes());
+        snapshot[0x50..0x58].copy_from_slice(&calendar[0..8]);
+        snapshot[0x58..0x60].copy_from_slice(&calendar[0..8]);
+        snapshot[0x60..0x78].copy_from_slice(&calendar[8..0x20]);
+        snapshot[0x78..0x90].copy_from_slice(&calendar[8..0x20]);
+        snapshot[0x90..0x98].copy_from_slice(&steady.to_le_bytes());
+        snapshot[0x98..0xa8].copy_from_slice(&clocks.source_id);
+        let location = DEVICE_LOCATION.as_bytes();
+        snapshot[0xa8..0xa8 + location.len()].copy_from_slice(location);
+        snapshot[0xcd] = kind;
+        context.write(buffer.address, &snapshot)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetSharedMemoryNativeHandle: a copy handle to the shared memory of
+    /// the clocks.
+    fn shared_memory(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let Clocks {
+            uptime,
+            now,
+            source_id,
+        } = self.clocks(context)?;
         let contents = || clock_memory(uptime, now, source_id);
         let handle =
             context.shared_memory("time", SHARED_MEMORY_SIZE, Permission::READ, &contents)?;
@@ -132,6 +240,11 @@ impl Service for StaticService {
             id: 20,
             name: "GetSharedMemoryNativeHandle",
             handler: StaticService::shared_memory,
+        },
+        Command {
+            id: 400,
+            name: "GetClockSnapshot",
+            handler: StaticService::clock_snapshot,
         },
     ];
 }
@@ -271,10 +384,7 @@ impl TimeZoneService {
         request: &Request,
     ) -> Result<Reply, Error> {
         let time = posix_time("ToCalendarTimeWithMyRule", request)?;
-        let rule = tzdata::zone(DEVICE_LOCATION)
-            .and_then(tz::parse)
-            .expect("the time zone database has the zone of the device");
-        Ok(calendar_reply(rule.local_time(time)))
+        Ok(calendar_reply(device_rule().local_time(time)))
     }
 }
 
@@ -330,15 +440,37 @@ fn rule_buffer_size(command: &str, size: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// The size of a ClockSnapshot (Eden psc/time/common.h).
+const CLOCK_SNAPSHOT_SIZE: usize = 0xd0;
+
+/// The time zone rule of the location of the device.
+fn device_rule() -> Rule {
+    tzdata::zone(DEVICE_LOCATION)
+        .and_then(tz::parse)
+        .expect("the time zone database has the zone of the device")
+}
+
 /// The reply of ToCalendarTime: a CalendarTime and a
 /// CalendarAdditionalInfo (libnx time.h), as Eden fills them
 /// (psc/time/time_zone.cpp, ToCalendarTimeImpl); or the Result of the
 /// error.
 fn calendar_reply(time: Result<LocalTime, TzError>) -> Reply {
+    match calendar_bytes(time) {
+        Ok(data) => Reply {
+            data,
+            ..Reply::default()
+        },
+        Err(result) => Reply::with_result(result),
+    }
+}
+
+/// The CalendarTime and CalendarAdditionalInfo of `time`, 0x20 bytes, or
+/// the Result of the error.
+fn calendar_bytes(time: Result<LocalTime, TzError>) -> Result<Vec<u8>, u32> {
     let time = match time {
         Ok(time) => time,
-        Err(TzError::OutOfRange) => return Reply::with_result(RESULT_TIME_ZONE_OUT_OF_RANGE),
-        Err(TzError::Overflow) => return Reply::with_result(RESULT_OVERFLOW),
+        Err(TzError::OutOfRange) => return Err(RESULT_TIME_ZONE_OUT_OF_RANGE),
+        Err(TzError::Overflow) => return Err(RESULT_OVERFLOW),
     };
     let mut data = vec![0; 0x20];
     // CalendarTime: the year as an s16, then u8 month (1 to 12), day,
@@ -365,10 +497,7 @@ fn calendar_reply(time: Result<LocalTime, TzError>) -> Reply {
     data[16..16 + name.len()].copy_from_slice(name);
     data[24..28].copy_from_slice(&u32::from(time.isdst).to_le_bytes());
     data[28..32].copy_from_slice(&time.utoff.to_le_bytes());
-    Reply {
-        data,
-        ..Reply::default()
-    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -491,10 +620,45 @@ mod tests {
         }]
     }
 
+    /// GetClockSnapshot writes the two clock contexts, the time and its
+    /// calendar time in UTC twice, the steady time point, the source ID,
+    /// the location and the TimeType.
+    #[test]
+    fn the_clock_snapshot_has_the_clocks_and_the_calendar() {
+        let mut client = Client::default();
+        let mut service = StaticService::default();
+        let get = Request {
+            receive_list: vec![Buffer {
+                address: 0x2000,
+                size: CLOCK_SNAPSHOT_SIZE as u64,
+            }],
+            ..request(400, &[1])
+        };
+        let reply = service.invoke(&mut client, &get).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let snapshot = &client.memory[&0x2000];
+        let i64_at = |at: usize| i64::from_le_bytes(snapshot[at..at + 8].try_into().unwrap());
+        assert_eq!(snapshot[0x00..0x20], snapshot[0x20..0x40]);
+        // The steady time point of the contexts, and of the snapshot.
+        assert_eq!(i64_at(0x08), 5);
+        assert_eq!(i64_at(0x90), 5);
+        let time = i64_at(0x00) + 5;
+        assert_eq!(i64_at(0x40), time);
+        assert_eq!(i64_at(0x48), time);
+        // The hour, minute and second of the calendar times.
+        let day = time.rem_euclid(86_400);
+        let clock = [day / 3600, day / 60 % 60, day % 60].map(|value| value as u8);
+        assert_eq!(snapshot[0x54..0x57], clock);
+        assert_eq!(snapshot[0x5c..0x5f], clock);
+        assert_eq!(snapshot[0x98..0xa8], snapshot[0x10..0x20]);
+        assert_eq!(&snapshot[0xa8..0xac], b"UTC\0");
+        assert_eq!(snapshot[0xcd], 1);
+    }
+
     #[test]
     fn the_static_service_gives_the_clocks_and_the_time_zone_service() {
         let mut client = Client::default();
-        let mut service = StaticService;
+        let mut service = StaticService::default();
         for command in 0..5 {
             let reply = service.invoke(&mut client, &request(command, &[])).unwrap();
             assert_eq!(reply.result, RESULT_SUCCESS);
