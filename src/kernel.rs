@@ -160,6 +160,35 @@ pub const SVC_ARBITRATE_UNLOCK: u16 = 0x1b;
 pub const SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC: u16 = 0x1c;
 pub const SVC_SIGNAL_PROCESS_WIDE_KEY: u16 = 0x1d;
 
+/// svcWaitForAddress (`svc 0x34` in libnx svc.s): X0 is the address, W1 the
+/// ArbitrationType, W2 the value and X3 the timeout in nanoseconds. W0
+/// returns a Result code.
+pub const SVC_WAIT_FOR_ADDRESS: u16 = 0x34;
+
+/// svcSignalToAddress (`svc 0x35` in libnx svc.s): X0 is the address, W1
+/// the SignalType, W2 the value and W3 the number of threads to wake, all
+/// of them if it is not positive. W0 returns a Result code.
+pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
+
+/// The SignalTypes Signal and SignalAndIncrementIfEqual of
+/// svcSignalToAddress (Switchbrew SVC; the types are 0 Signal, 1
+/// SignalAndIncrementIfEqual and 2 SignalAndModifyByWaitingCountIfEqual).
+const SIGNAL: u32 = 0;
+const SIGNAL_AND_INCREMENT_IF_EQUAL: u32 = 1;
+
+/// The ArbitrationType WaitIfEqual of svcWaitForAddress (libnx svc.h; the
+/// types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan, 2 WaitIfEqual
+/// and, [19.0.0+], 3 WaitIfEqual64).
+const ARBITRATION_WAIT_IF_EQUAL: u32 = 2;
+
+/// The names of the other ArbitrationTypes of svcWaitForAddress, which
+/// Smac does not implement, by type (libnx svc.h).
+const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 3] = [
+    (0, "WaitIfLessThan"),
+    (1, "DecrementAndWaitIfLessThan"),
+    (3, "WaitIfEqual64"),
+];
+
 /// The bit of a lock that threads wait for (HandleWaitMask in Eden
 /// src/core/hle/kernel/svc_types.h).
 const HANDLE_WAIT_MASK: u32 = 1 << 30;
@@ -185,6 +214,10 @@ fn check_lock_address(address: u64) -> Option<u32> {
 /// svcMapPhysicalMemory (`svc 0x2c` in libnx svc.s). X0 is the address and
 /// X1 the size. W0 returns a Result code.
 pub const SVC_MAP_PHYSICAL_MEMORY: u16 = 0x2c;
+
+/// svcUnmapPhysicalMemory (`svc 0x2d` in libnx svc.s): X0 is the address and
+/// X1 the size. W0 returns a Result code.
+pub const SVC_UNMAP_PHYSICAL_MEMORY: u16 = 0x2d;
 
 /// svcGetInfo (`svc 0x29` in libnx svc.s). W1 is the info type, W2 the
 /// handle and X3 the info sub-type. W0 returns a Result code, and X1 the
@@ -275,6 +308,10 @@ pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1f;
 /// handle, and the message is at the start of the thread-local region.
 /// W0 returns a Result code.
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+
+/// Kernel Result code InvalidEnumValue (module 1, description 120), from
+/// Ryujinx src/Ryujinx.Horizon.Common/KernelResult.cs.
+pub const RESULT_INVALID_ENUM_VALUE: u32 = 120 << 9 | 1;
 
 /// Kernel Result codes (module 1) from Ryujinx
 /// src/Ryujinx.Horizon.Common/KernelResult.cs: OutOfResource (103),
@@ -446,6 +483,11 @@ pub trait UserMemory {
     /// gives the Result code. The kernel checked the arguments.
     fn map_physical_memory(&self, va: u64, size: u64, available: u64) -> Result<u32, Error>;
 
+    /// The memory part of svcUnmapPhysicalMemory: unmaps the memory of
+    /// svcMapPhysicalMemory in the `size` bytes at `va`, and gives the
+    /// Result code. The kernel checked the arguments.
+    fn unmap_physical_memory(&self, va: u64, size: u64) -> Result<u32, Error>;
+
     /// The size of the memory that svcMapPhysicalMemory mapped.
     fn physical_memory_size(&self) -> u64;
 
@@ -559,6 +601,10 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
         (**self).map_physical_memory(va, size, available)
     }
 
+    fn unmap_physical_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        (**self).unmap_physical_memory(va, size)
+    }
+
     fn physical_memory_size(&self) -> u64 {
         (**self).physical_memory_size()
     }
@@ -641,10 +687,13 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_OUTPUT_DEBUG_STRING => "OutputDebugString",
         SVC_GET_INFO => "GetInfo",
         SVC_MAP_PHYSICAL_MEMORY => "MapPhysicalMemory",
+        SVC_UNMAP_PHYSICAL_MEMORY => "UnmapPhysicalMemory",
         SVC_BREAK => "Break",
         SVC_ARBITRATE_LOCK => "ArbitrateLock",
         SVC_ARBITRATE_UNLOCK => "ArbitrateUnlock",
         SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => "WaitProcessWideKeyAtomic",
+        SVC_WAIT_FOR_ADDRESS => "WaitForAddress",
+        SVC_SIGNAL_TO_ADDRESS => "SignalToAddress",
         SVC_SIGNAL_PROCESS_WIDE_KEY => "SignalProcessWideKey",
         SVC_RETURN_TO_LOADER => "ReturnToLoader (Smac)",
         _ => return None,
@@ -681,6 +730,8 @@ enum Arbitration {
     /// The thread waits for a signal of the condition variable `key`, then
     /// for the lock at `address`.
     ConditionVariable { key: u64, address: u64, tag: u32 },
+    /// The thread waits for a signal to `address` (svcWaitForAddress).
+    Address { address: u64 },
 }
 
 /// The kernel data of a thread.
@@ -834,9 +885,9 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, appletOE with the vertical sync task of
-    /// its graphics and the sync point server task, hid with its update task, nfp:user with the task of
-    /// its reader, and nvdrv.
+    /// time:u, pl:u, set:sys, lm, aoc:u, acc:u0, appletOE with the vertical
+    /// sync task of its graphics and the sync point server task, hid with
+    /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
@@ -852,6 +903,7 @@ impl<M: UserMemory> Kernel<M> {
         let vsync_task = graphics.vsync.task();
         let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
         let applet = crate::am::Applet::new(graphics);
+        crate::acc::register(&mut registry, applet.account());
         crate::am::register(&mut registry, &applet);
         registry.register::<crate::pl::PlatformServiceManager>();
         registry.register::<crate::set_sys::SystemSettingsServer>();
@@ -1195,6 +1247,106 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Next::Switch)
     }
 
+    /// svcWaitForAddress, with the checks of Eden in their order
+    /// (svc_address_arbiter.cpp, WaitForAddress; k_address_arbiter.cpp,
+    /// WaitIfEqual): InvalidCurrentMemory for a kernel address,
+    /// InvalidAddress for an address that is not 4-byte aligned and
+    /// InvalidEnumValue for an unknown ArbitrationType. For WaitIfEqual, the
+    /// u32 at the address must be the value (else InvalidState) and the
+    /// timeout must not be 0 (else TimedOut); then the thread waits for a
+    /// signal to the address. WaitIfLessThan and
+    /// DecrementAndWaitIfLessThan give an error that names them.
+    fn wait_for_address(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let kind = vcpu.reg(Reg::x(1))? as u32;
+        let value = vcpu.reg(Reg::x(2))? as u32;
+        let timeout = vcpu.reg(Reg::x(3))? as i64;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        if kind != ARBITRATION_WAIT_IF_EQUAL {
+            let name = UNIMPLEMENTED_ARBITRATION_TYPES
+                .iter()
+                .find(|&&(number, _)| number == kind);
+            let Some((_, name)) = name else {
+                return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE);
+            };
+            return Err(Error::Unimplemented(format!(
+                "svcWaitForAddress of the ArbitrationType {kind} ({name})"
+            )));
+        }
+        let Some(current) = self.read_u32(address) else {
+            return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+        };
+        if current != value {
+            return continue_with(vcpu, RESULT_INVALID_STATE);
+        }
+        if timeout == 0 {
+            return continue_with(vcpu, RESULT_TIMED_OUT);
+        }
+        let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
+        let id = self.switch_out(vcpu, core, State::Waiting)?;
+        self.begin_wait(id, None, deadline);
+        self.threads.get_mut(&id).unwrap().arbitration = Some(Arbitration::Address { address });
+        Ok(Next::Switch)
+    }
+
+    /// svcSignalToAddress, with the checks of svcWaitForAddress, then
+    /// InvalidEnumValue for an unknown SignalType (Eden
+    /// svc_address_arbiter.cpp). It wakes up to `count` threads that wait
+    /// for the address, in the order of their priorities, then of their
+    /// waits; all of them if `count` is not positive (Eden
+    /// k_address_arbiter.cpp, Signal). SignalAndIncrementIfEqual first
+    /// changes the u32 at the address from the value to the value plus 1,
+    /// in one atomic step: InvalidCurrentMemory if it cannot, and
+    /// InvalidState if the u32 is not the value, with no thread woken.
+    /// SignalAndModifyByWaitingCountIfEqual gives an error that names it.
+    fn signal_to_address(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Next, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let kind = vcpu.reg(Reg::x(1))? as u32;
+        let value = vcpu.reg(Reg::x(2))? as u32;
+        let count = vcpu.reg(Reg::x(3))? as u32 as i32;
+        if let Some(result) = check_lock_address(address) {
+            return continue_with(vcpu, result);
+        }
+        match kind {
+            SIGNAL => {}
+            SIGNAL_AND_INCREMENT_IF_EQUAL => {
+                let increment = &mut |old: u32| {
+                    if old == value {
+                        value.wrapping_add(1)
+                    } else {
+                        old
+                    }
+                };
+                match self.memory.update_u32(address, increment) {
+                    Ok(old) if old == value => {}
+                    Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
+                    Err(Error::InvalidUserWrite { .. }) => {
+                        return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            2 => {
+                return Err(Error::Unimplemented(
+                    "svcSignalToAddress of the SignalType 2".to_string(),
+                ));
+            }
+            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        }
+        let mut waiters = self.arbitration_waiters(|arbitration| {
+            matches!(arbitration, Arbitration::Address { address: waits } if waits == address)
+        });
+        if count > 0 {
+            waiters.truncate(count as usize);
+        }
+        for id in waiters {
+            self.end_arbitration(id, RESULT_SUCCESS);
+        }
+        continue_with(vcpu, RESULT_SUCCESS)
+    }
+
     /// svcSignalProcessWideKey: wakes up to `count` threads that wait for
     /// the condition variable `key`, in the order of their priorities, then
     /// of their waits. Each one takes its lock if the lock is free, or
@@ -1336,7 +1488,8 @@ impl<M: UserMemory> Kernel<M> {
         let address = vcpu.reg(Reg::x(1))?;
         let size = vcpu.reg(Reg::x(2))?.min(BREAK_DATA_LIMIT);
         let data = read_user_bytes(&self.memory, address, size).unwrap_or_default();
-        let places = self.stop_site(vcpu)?;
+        let svc = vcpu.sys_reg(SysReg::ELR_EL1)?.wrapping_sub(4);
+        let places = self.stop_site(vcpu, svc)?;
         Err(Error::Break {
             reason,
             data,
@@ -1344,8 +1497,9 @@ impl<M: UserMemory> Kernel<M> {
         })
     }
 
-    /// The places of the thread at an SVC, by `Modules::describe`: the svc
-    /// (ELR_EL1 - 4), the call that X30 returns to, then the call of each
+    /// The places of the thread that stopped at the instruction `at`, by
+    /// `Modules::describe`: `at`, the call that X30 returns to, then the
+    /// call of each
     /// frame record of the chain from X29 (a frame record is the old X29
     /// and X30: AAPCS64, Procedure Call Standard for the Arm 64-bit
     /// Architecture). A call is 4 bytes before its return address. X30 is
@@ -1353,8 +1507,7 @@ impl<M: UserMemory> Kernel<M> {
     /// there. The chain ends at `FRAME_LIMIT` return addresses, or at a
     /// frame pointer that is 0, not aligned to 8, not above the last one,
     /// or that EL0 cannot read.
-    fn stop_site(&self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
-        let pc = vcpu.sys_reg(SysReg::ELR_EL1)?;
+    fn stop_site(&self, vcpu: &Vcpu<'_>, at: u64) -> Result<Vec<String>, Error> {
         let link = vcpu.reg(Reg::x(30))?;
         let mut returns = vec![link];
         let mut frame = vcpu.reg(Reg::x(29))?;
@@ -1372,11 +1525,20 @@ impl<M: UserMemory> Kernel<M> {
         if returns.get(1) == Some(&link) {
             returns.remove(0);
         }
-        Ok(std::iter::once(pc)
-            .chain(returns)
+        let calls = returns
+            .into_iter()
             .filter(|&address| address != 0)
-            .map(|address| self.modules.describe(address.wrapping_sub(4)))
+            .map(|address| address.wrapping_sub(4));
+        Ok(std::iter::once(at)
+            .chain(calls)
+            .map(|address| self.modules.describe(address))
             .collect())
+    }
+
+    /// The places of the thread at a guest exception: the instruction at
+    /// ELR_EL1, which took it, and the calls of `stop_site`.
+    pub fn exception_site(&self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        self.stop_site(vcpu, vcpu.sys_reg(SysReg::ELR_EL1)?)
     }
 
     /// Gives the reports of the kernel the modules of the process.
@@ -1406,6 +1568,30 @@ impl<M: UserMemory> Kernel<M> {
             let pool = self.settings.console.application_pool_size();
             let available = pool.saturating_sub(self.used_memory());
             self.memory.map_physical_memory(address, size, available)?
+        };
+        if result == RESULT_SUCCESS {
+            // The page tables changed: return through the TLB flush stub.
+            vcpu.set_reg(Reg::PC, TLB_FLUSH_RETURN)?;
+        }
+        reply(vcpu, result)
+    }
+
+    /// svcUnmapPhysicalMemory, with the checks of svcMapPhysicalMemory in
+    /// their order (Eden svc_physical_memory.cpp, UnmapPhysicalMemory),
+    /// then those of the memory map.
+    fn unmap_physical_memory(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+        let address = vcpu.reg(Reg::x(0))?;
+        let size = vcpu.reg(Reg::x(1))?;
+        let result = if !address.is_multiple_of(mmu::GRANULE) {
+            RESULT_INVALID_ADDRESS
+        } else if !size.is_multiple_of(mmu::GRANULE) || size == 0 {
+            RESULT_INVALID_SIZE
+        } else if address.checked_add(size).is_none() {
+            RESULT_INVALID_MEMORY_REGION
+        } else if self.settings.system_resource_size == 0 {
+            RESULT_INVALID_STATE
+        } else {
+            self.memory.unmap_physical_memory(address, size)?
         };
         if result == RESULT_SUCCESS {
             // The page tables changed: return through the TLB flush stub.
@@ -2230,12 +2416,15 @@ impl<M: UserMemory> Kernel<M> {
             SVC_OUTPUT_DEBUG_STRING => self.output_debug_string(vcpu)?,
             SVC_GET_INFO => self.get_info(vcpu)?,
             SVC_MAP_PHYSICAL_MEMORY => self.map_physical_memory(vcpu)?,
+            SVC_UNMAP_PHYSICAL_MEMORY => self.unmap_physical_memory(vcpu)?,
             SVC_BREAK => self.break_(vcpu)?,
             SVC_ARBITRATE_LOCK => return self.arbitrate_lock(vcpu, core),
             SVC_ARBITRATE_UNLOCK => self.arbitrate_unlock(vcpu, core)?,
             SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => {
                 return self.wait_process_wide_key_atomic(vcpu, core);
             }
+            SVC_WAIT_FOR_ADDRESS => return self.wait_for_address(vcpu, core),
+            SVC_SIGNAL_TO_ADDRESS => return self.signal_to_address(vcpu),
             SVC_SIGNAL_PROCESS_WIDE_KEY => self.signal_process_wide_key(vcpu)?,
             SVC_CREATE_THREAD => self.create_thread(vcpu)?,
             SVC_START_THREAD => self.start_thread(vcpu, core)?,
@@ -2531,6 +2720,10 @@ impl<M: UserMemory> HostCallHandler for Kernel<M> {
         Err(Error::UnimplementedHostCall { immediate })
     }
 
+    fn exception_places(&mut self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        self.exception_site(vcpu)
+    }
+
     /// The SVCs of a process that runs on one vCPU, as the main thread on
     /// its core. An SVC that switches threads needs the cores of
     /// `smac::cores`.
@@ -2714,6 +2907,10 @@ mod tests {
         }
 
         fn map_physical_memory(&self, _: u64, _: u64, _: u64) -> Result<u32, Error> {
+            Err(Error::Unsupported("no memory map".into()))
+        }
+
+        fn unmap_physical_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
             Err(Error::Unsupported("no memory map".into()))
         }
 

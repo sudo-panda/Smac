@@ -930,6 +930,109 @@ guest_program!(
     "9:  .asciz \"sm:\"",
 );
 
+// svcWaitForAddress (0x34) with WaitIfEqual (2) on the first heap word,
+// which holds 1: X20 the Result for the value 2, X21 for a timeout of 0,
+// X22 for a timeout of 1 ms, X23 for an address that is not aligned and X24
+// for the ArbitrationType 5.
+guest_program!(
+    wait_for_address,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    mov  w9, #1",
+    "    str  w9, [x19]",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #2",
+    "    mov  x3, #-1",
+    "    svc  #0x34",
+    "    mov  x20, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x21, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16  // 1 ms",
+    "    svc  #0x34",
+    "    mov  x22, x0",
+    "    add  x0, x19, #2",
+    "    mov  w1, #2",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x23, x0",
+    "    mov  x0, x19",
+    "    mov  w1, #5",
+    "    mov  w2, #1",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x24, x0",
+    "    svc  #0x07",
+);
+
+// Thread B waits for the address of the heap word at 0x200, which holds 0
+// (WaitIfEqual), and stores the Result after the word. The main thread
+// sleeps 1 ms, then signals the address: X22 is the Result of
+// SignalAndIncrementIfEqual of the value 5, X23 of the SignalType 3, and
+// X24 of SignalAndIncrementIfEqual of 0. It waits for thread B, then X25
+// is the word and X26 the Result of thread B.
+guest_program!(
+    signal_to_address,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    add  x21, x19, #0x200",
+    "    str  wzr, [x21]",
+    "    mov  w9, #0x55",
+    "    str  w9, [x21, #4]",
+    "    adr  x1, 2f",
+    "    mov  x2, x21",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  x20, x1",
+    "    mov  w0, w20",
+    "    svc  #0x09",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16  // 1 ms",
+    "    svc  #0x0b",
+    "    mov  x0, x21",
+    "    mov  w1, #1",
+    "    mov  w2, #5",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x22, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #3",
+    "    mov  w2, #0",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x23, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #1",
+    "    mov  w2, #0",
+    "    mov  w3, #-1",
+    "    svc  #0x35",
+    "    mov  x24, x0",
+    "    str  w20, [x19, #0x100]",
+    "    add  x1, x19, #0x100",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    ldr  w25, [x21]",
+    "    ldr  w26, [x21, #4]",
+    "    svc  #0x07",
+    "2:  mov  x19, x0",
+    "    mov  w1, #2",
+    "    mov  w2, #0",
+    "    mov  x3, #-1",
+    "    svc  #0x34",
+    "    str  w0, [x19, #4]",
+    "    svc  #0x0a",
+);
+
 // RegisterClient with TIPC, then GetServiceHandle of each name after label
 // 8, 8 bytes each, up to an empty name. X22 counts the names, and X23 is
 // the OR of the Results.
@@ -971,6 +1074,7 @@ guest_program!(
     "    .p2align 3",
     "    .p2align 3",
     "8:  .ascii \"aoc:u\\0\\0\\0\"",
+    "    .ascii \"acc:u0\\0\\0\"",
     "    .ascii \"ectx:aw\\0\"",
     "    .ascii \"pctl\\0\\0\\0\\0\"",
     "    .ascii \"pctl:a\\0\\0\"",
@@ -990,6 +1094,17 @@ guest_program!(
     "    mov  x2, #0",
     "    svc  #0x26",
     "    mov  x19, x0",
+    "    svc  #0x07",
+);
+
+// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64.
+guest_program!(
+    wait_for_address_if_equal_64,
+    "    movz x0, #0x20, lsl #32  // the heap",
+    "    mov  w1, #3",
+    "    mov  x2, #0",
+    "    mov  x3, #0",
+    "    svc  #0x34",
     "    svc  #0x07",
 );
 
@@ -1025,6 +1140,22 @@ guest_program!(
     "1:  nop",
     "2:  nop",
     "3:  nop",
+);
+
+// A read of address 0 in a frame chain: X29 points to a frame record whose
+// return address is label 1, with no next record. X30 is label 2. Labels 1
+// and 2 follow the read, 4 bytes apart.
+guest_program!(
+    fault_in_a_frame_chain,
+    "    sub  sp, sp, #0x20",
+    "    adr  x10, 1f",
+    "    stp  xzr, x10, [sp]",
+    "    mov  x29, sp",
+    "    adr  x30, 2f",
+    "    mov  x9, #0",
+    "    ldr  x0, [x9]",
+    "1:  nop",
+    "2:  nop",
 );
 
 // svcBreak with X30 equal to the return address of the first frame
@@ -2677,6 +2808,42 @@ mod needs_vm {
         );
     }
 
+    /// svcWaitForAddress with WaitIfEqual checks the value, the timeout,
+    /// the address and the type.
+    #[test]
+    fn wait_for_address_checks_its_arguments() {
+        let run = run_nro(&nro(super::wait_for_address())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidState, TimedOut, TimedOut, InvalidAddress and
+        // InvalidEnumValue.
+        assert_eq!(
+            registers.x[20..25],
+            [0xfa01, 0xea01, 0xea01, 0xcc01, 0xf001]
+        );
+    }
+
+    /// The ArbitrationType WaitIfEqual64 ([19.0.0+]) is unimplemented, and
+    /// the error names it.
+    #[test]
+    fn wait_for_address_names_wait_if_equal_64() {
+        let run = run_nro(&nro(super::wait_for_address_if_equal_64())).unwrap();
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "unimplemented svcWaitForAddress of the ArbitrationType 3 (WaitIfEqual64)"
+        );
+    }
+
+    /// svcSignalToAddress checks the value and the type, increments the
+    /// word, and wakes the thread that waits for the address.
+    #[test]
+    fn signal_to_address_wakes_the_waiting_thread() {
+        let run = run_nro(&nro(super::signal_to_address())).unwrap();
+        let registers = run.result.unwrap();
+        // InvalidState, InvalidEnumValue, ResultSuccess, the word 1 and the
+        // ResultSuccess of thread B.
+        assert_eq!(registers.x[22..27], [0xfa01, 0xf001, 0, 1, 0]);
+    }
+
     /// svcSignalEvent signals the writable side of an event, and the
     /// readable side gives InvalidHandle. svcClearEvent clears either
     /// side, and another handle gives InvalidHandle.
@@ -2705,7 +2872,7 @@ mod needs_vm {
     #[test]
     fn sm_opens_the_application_services() {
         let run = run_nro(&nro(super::open_the_application_services())).unwrap();
-        assert_eq!(run.result.unwrap().x[22..24], [6, 0]);
+        assert_eq!(run.result.unwrap().x[22..24], [7, 0]);
     }
 
     /// A break that only notifies succeeds. Another break stops the run
@@ -2757,6 +2924,27 @@ mod needs_vm {
         let error = run.result.unwrap_err().to_string();
         let places = error.split("; at ").nth(1).unwrap();
         assert_eq!(places.split(" <- ").count(), 2, "{places}");
+    }
+
+    /// The error of a guest exception names the instruction that took it,
+    /// then the calls of X30 and of the frame record: with the read at R,
+    /// X30 gives R + 4 and the record R.
+    #[test]
+    fn an_exception_names_the_calls_of_the_frame_chain() {
+        let bytes = nro(super::fault_in_a_frame_chain());
+        let modules = loader::nro_modules(&Nro::parse(&bytes).unwrap());
+        let run = run_nro_with_setup(&bytes, |kernel| kernel.set_modules(modules)).unwrap();
+        let error = run.result.unwrap_err().to_string();
+        let places = error.split("; at ").nth(1).expect(&error);
+        let offsets: Vec<u64> = places
+            .split(" <- ")
+            .map(|place| {
+                let offset = place.strip_prefix("nro+0x").expect(place);
+                u64::from_str_radix(offset, 16).unwrap()
+            })
+            .collect();
+        let read = offsets[0];
+        assert_eq!(offsets, [read, read + 4, read]);
     }
 
     #[test]

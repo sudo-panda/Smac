@@ -444,6 +444,17 @@ mod needs_devkitpro {
             );
         }
 
+        /// keyboard activates the keyboard (ActivateKeyboard 31) and reads
+        /// its LIFO: the update writes new entries, with no modifiers and
+        /// no keys.
+        #[test]
+        fn keyboard_gets_entries_with_no_keys() {
+            let run = run_nro(&homebrew::nro("keyboard")).unwrap();
+            run.result.unwrap();
+            assert!(run.exited);
+            assert_eq!(run.debug_output, ["updated: modifiers 0x0, keys 0x0"]);
+        }
+
         /// players finds the controllers of five players in handheld mode, as
         /// Ryujinx connects them (NpadDevices.cs, SetupNpad): player 1 has a
         /// handheld controller, which is the Handheld npad, so player 1 has

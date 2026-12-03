@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::event::EventId;
-use crate::gpu_vm::GpuMappings;
+use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
@@ -935,6 +935,14 @@ impl Service for SyncptSession {
     const TIPC: bool = true;
 }
 
+/// The size of a request of GpuSession 216 (Lichii nx2_gsv.h,
+/// SparseMapRequest).
+const SPARSE_MAP_REQUEST_SIZE: usize = 0x28;
+
+/// The size of the GPU accessible memory that holds the semaphores of a
+/// queue: two pages (Lichii nx2_gsv.h, SubRegisterMemory).
+const SEMAPHORE_REGION_SIZE: u64 = 0x2000;
+
 /// The TIPC session of the GPU, from GraphicsSupervisor 497. Its commands
 /// have no public documentation; Lichii describes them (nx2_gsv.h,
 /// INx2GpuSession).
@@ -956,6 +964,8 @@ struct GpuState {
     /// The GPU accessible memory of command 101, by handle: its address
     /// and size.
     memory: BTreeMap<u32, (u64, u64)>,
+    /// The number of handles that command 101 gave.
+    memory_handles: u32,
 }
 
 /// The GPU virtual addresses that Lichii gives to programs for their
@@ -1130,11 +1140,14 @@ impl GpuSession {
     /// accessible with svcSetGpuMemoryAttribute, and more words that Lichii
     /// does not use, and gives a u32 handle of the memory, which later
     /// commands name (nx2_gsv.h, SubRegisterMemory). The handles are 1, 2
-    /// and so on, as Lichii gives. Smac keeps the address and the size of
+    /// and so on, as Lichii gives, and a handle that command 102 destroyed
+    /// does not come again. Smac keeps the address and the size of
     /// the memory, and maps the memory at the GPU addresses equal to its
     /// own, as Lichii does (nvdrv/devices/nx2_stub_device.h,
     /// Nx2GpuMemoryRegistry::Register). It rejects a last address before
-    /// the first.
+    /// the first. Memory of two pages becomes a semaphore region of the
+    /// GPU (gpu_vm.rs, SemaphoreRegions), as in Lichii (nx2_gsv.h,
+    /// SubRegisterMemory), with a second warning.
     fn create_gpu_accessible_memory(
         &mut self,
         context: &mut dyn Context,
@@ -1155,14 +1168,61 @@ impl GpuSession {
             )));
         };
         let mut state = self.lock();
-        let handle = state
-            .memory
-            .last_key_value()
-            .map_or(1, |(handle, _)| handle + 1);
+        let Some(handle) = state.memory_handles.checked_add(1) else {
+            return Err(Error::Unsupported(
+                "GpuSession 101 after 0xffffffff handles".to_string(),
+            ));
+        };
+        state.memory_handles = handle;
         state.memory.insert(handle, (first, size));
         self.mappings.map(first, size, first);
         drop(state);
+        if size == SEMAPHORE_REGION_SIZE {
+            self.mappings.add_semaphore_region(first);
+            context.warn(format!(
+                "GpuSession 101 gave memory of two pages at {first:#x}: the GPU mirrors its \
+                 releases into the second page to the first page, as Lichii does \
+                 (video_core/nx2.h, Nx2SemaphoreMirror); the console does it in a way that has \
+                 no public documentation"
+            ));
+        }
         undocumented(context, "GpuSession 101", handle.to_le_bytes().to_vec())
+    }
+
+    /// Command 102 (DestroyGpuAccessibleMemory, Lichii's guess): takes the
+    /// u32 handle of GPU accessible memory (command 101) and the u32 slot of
+    /// a job. Lichii says that the program uses the memory as heap again
+    /// right after, so it unmaps every GPU address that maps to the memory,
+    /// ends the semaphore region of memory of two pages, forgets the handle
+    /// and signals the event of the slot when the GPU is done (nx2_gsv.h,
+    /// SubDestroyMemory). Smac does the same; the null GPU is done at once.
+    /// An unknown handle gives an error; Lichii writes a warning.
+    fn destroy_gpu_accessible_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(handle), Some(slot)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<4>(4).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 102 with {} bytes of input, less than 8",
+                request.data.len()
+            )));
+        };
+        let (address, size) = self.lock().memory.remove(&handle).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GpuSession 102 with the unknown memory handle {handle}"
+            ))
+        })?;
+        self.mappings.unmap_guest(address, size);
+        if size == SEMAPHORE_REGION_SIZE {
+            self.mappings.remove_semaphore_region(address, address);
+        }
+        let event = self.event_of_id(context, slot, 102)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 102", Vec::new())
     }
 
     /// Command 211 (NormalMapGpuMemory4K in Lichii): maps GPU addresses to
@@ -1212,6 +1272,173 @@ impl GpuSession {
         let event = self.event_of_id(context, slot, 211)?;
         context.signal_event(event);
         undocumented(context, "GpuSession 211", Vec::new())
+    }
+
+    /// Command 213 (NormalUnmapGpuMemory4K in Lichii): unmaps GPU addresses,
+    /// as a job of a slot. Lichii reads the u64 first and last GPU addresses
+    /// at the offsets 4 and 12 of the input and the u32 slot at offset 0x18;
+    /// it unmaps the addresses and signals the event of the slot when the
+    /// GPU is done (nx2_gsv.h, SubUnmapJob). Smac does the same; the null
+    /// GPU is done at once. A range that is not whole 4 KiB pages gives an
+    /// error; Lichii unmaps nothing for a last address that is not after
+    /// the first, and unmaps other ranges as they are.
+    fn unmap_gpu_memory(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x18).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 213 with {} bytes of input, less than 0x1c",
+                request.data.len()
+            )));
+        };
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        let Some(size) = size.filter(|size| size.is_multiple_of(SMALL_PAGE_SIZE)) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 213 of {first:#x} to {last:#x}, which is not whole 4 KiB pages"
+            )));
+        };
+        self.mappings.unmap(first, size);
+        let event = self.event_of_id(context, slot, 213)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 213", Vec::new())
+    }
+
+    /// Command 214 (CreateSparseRegion in Lichii): makes GPU-only memory,
+    /// at GPU addresses that the program does not map, as a job of a slot.
+    /// Lichii reads the u64 first and last GPU addresses at the offsets 4
+    /// and 12 of the input, u32 flags at offset 20 (0x200 a sparse region)
+    /// and the u32 slot at offset 0x24; it backs the region with memory of
+    /// its own and signals the event of the slot at once (nx2_gsv.h,
+    /// SubCreateGpuOnlyRegion). The null GPU writes only semaphores, so
+    /// Smac backs nothing: the GPU writes there are dropped with the
+    /// warning of unmapped GPU addresses. It signals the event of the slot.
+    /// A last address before the first, or a size that is not a multiple of
+    /// 4 KiB, gives an error; Lichii writes a warning.
+    fn create_sparse_region(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(first), Some(last), Some(slot)) = (
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+            request.bytes::<4>(0x24).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 214 with {} bytes of input, less than 0x28",
+                request.data.len()
+            )));
+        };
+        let size = last.checked_sub(first).and_then(|size| size.checked_add(1));
+        if !size.is_some_and(|size| size.is_multiple_of(SMALL_PAGE_SIZE)) {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 214 of {first:#x} to {last:#x}, which is not whole 4 KiB pages"
+            )));
+        }
+        let event = self.event_of_id(context, slot, 214)?;
+        context.signal_event(event);
+        undocumented(context, "GpuSession 214", Vec::new())
+    }
+
+    /// Command 216 (ExecuteSparseMapRequests in Lichii): maps and unmaps
+    /// GPU addresses, as a job of a slot. The send buffer holds requests of
+    /// 0x28 bytes (Lichii nx2_gsv.h, SparseMapRequest): the u64 GPU address
+    /// and the u64 size, the u8 kind at offset 0x13, the u32 handle of GPU
+    /// accessible memory (command 101) at offset 0x18, or 0 to unmap, and
+    /// the u64 offset in the memory at offset 0x20. The input has the u64
+    /// size of a request at offset 0xc and the u32 slot at offset 0x18
+    /// (Lichii's words 11 and 14 of the message, after the header and the
+    /// two buffer descriptors).
+    /// Lichii applies the requests, writes the kind of each as a u8 to the
+    /// receive buffer, signals the event of the slot when the GPU is done,
+    /// and gives the u64 number of requests (SubSparseMap). Smac does the
+    /// same; the null GPU is done at once. A request with an unknown
+    /// handle, a range outside its memory, or a range that wraps gives an
+    /// error before Smac applies any request; Lichii writes a warning and
+    /// skips the request. A request of size 0 changes nothing, as in
+    /// Lichii.
+    fn execute_sparse_map_requests(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(request_size), Some(slot)) = (
+            request.bytes::<8>(0xc).map(u64::from_le_bytes),
+            request.bytes::<4>(0x18).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 216 with {} bytes of input, less than 0x1c",
+                request.data.len()
+            )));
+        };
+        if request_size != SPARSE_MAP_REQUEST_SIZE as u64 {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 216 with requests of {request_size:#x} bytes; Lichii reads 0x28"
+            )));
+        }
+        let buffer = request.sends.first().copied().unwrap_or_default();
+        let mut bytes = vec![0; buffer.size as usize];
+        context.read(buffer.address, &mut bytes)?;
+        let state = self.lock();
+        let mut maps = Vec::new();
+        let mut kinds = Vec::new();
+        for entry in bytes.as_chunks::<SPARSE_MAP_REQUEST_SIZE>().0 {
+            let u64_at =
+                |offset: usize| u64::from_le_bytes(entry[offset..offset + 8].try_into().unwrap());
+            let (gpu, size, offset) = (u64_at(0), u64_at(8), u64_at(0x20));
+            let handle = u32::from_le_bytes(entry[0x18..0x1c].try_into().unwrap());
+            kinds.push(entry[0x13]);
+            // Lichii skips a request of size 0 (ApplySparseMapRequest).
+            if size == 0 {
+                continue;
+            }
+            if gpu.checked_add(size).is_none() {
+                return Err(Error::Unsupported(format!(
+                    "GpuSession 216 of {size:#x} bytes at {gpu:#x}, which wraps"
+                )));
+            }
+            if handle == 0 {
+                maps.push((gpu, size, None));
+                continue;
+            }
+            let fits = |&(_, memory_size): &(u64, u64)| {
+                offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= memory_size)
+            };
+            let Some(&(address, _)) = state.memory.get(&handle).filter(|memory| fits(memory))
+            else {
+                return Err(Error::Unsupported(format!(
+                    "GpuSession 216 of {size:#x} bytes at {gpu:#x} to the offset {offset:#x} of \
+                     memory {handle}, which is unknown or smaller"
+                )));
+            };
+            maps.push((gpu, size, Some(address + offset)));
+        }
+        drop(state);
+        for (gpu, size, guest) in maps {
+            match guest {
+                Some(guest) => self.mappings.map(gpu, size, guest),
+                None => self.mappings.unmap(gpu, size),
+            }
+        }
+        if let Some(receive) = request.receives.first().filter(|_| !kinds.is_empty()) {
+            let length = kinds.len().min(receive.size as usize);
+            context.write(receive.address, &kinds[..length])?;
+        }
+        let event = self.event_of_id(context, slot, 216)?;
+        context.signal_event(event);
+        undocumented(
+            context,
+            "GpuSession 216",
+            (kinds.len() as u64).to_le_bytes().to_vec(),
+        )
     }
 
     /// Command 41 (CreateGraphicsDevice in Lichii): takes a u64 name, u64
@@ -1357,9 +1584,29 @@ impl Service for GpuSession {
             handler: GpuSession::create_gpu_accessible_memory,
         },
         Command {
+            id: 102,
+            name: "DestroyGpuAccessibleMemory (Lichii's guess)",
+            handler: GpuSession::destroy_gpu_accessible_memory,
+        },
+        Command {
             id: 211,
             name: "NormalMapGpuMemory4K (Lichii's name)",
             handler: GpuSession::map_gpu_memory,
+        },
+        Command {
+            id: 213,
+            name: "NormalUnmapGpuMemory4K (Lichii's name)",
+            handler: GpuSession::unmap_gpu_memory,
+        },
+        Command {
+            id: 214,
+            name: "CreateSparseRegion (Lichii's name)",
+            handler: GpuSession::create_sparse_region,
+        },
+        Command {
+            id: 216,
+            name: "ExecuteSparseMapRequests (Lichii's name)",
+            handler: GpuSession::execute_sparse_map_requests,
         },
         Command {
             id: 202,
@@ -2156,6 +2403,69 @@ mod tests {
         );
     }
 
+    /// GPU accessible memory of two pages becomes a semaphore region, with
+    /// a second warning; other sizes do not.
+    #[test]
+    fn two_pages_of_gpu_accessible_memory_hold_semaphores() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| Request {
+            data: [first, last, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create(0x2000_0000, 0x2000_1fff)).unwrap();
+        assert_eq!(context.warnings.len(), 2);
+        assert_eq!(
+            gpu.mappings.semaphore_mirror(0x2000_1008),
+            Some(0x2000_0008)
+        );
+        Session::invoke(&mut gpu, &mut context, &create(0x3000_0000, 0x3000_2fff)).unwrap();
+        assert_eq!(context.warnings.len(), 3);
+        assert_eq!(gpu.mappings.semaphore_mirror(0x3000_1008), None);
+    }
+
+    /// Destroyed memory leaves the GPU addresses, its semaphore region and
+    /// its handle.
+    #[test]
+    fn destroyed_gpu_accessible_memory_is_unmapped() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = Request {
+            data: [0x2000_0000_u64, 0x2000_1fff]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        gpu.mappings.map(0x9000_0000, 0x1000, 0x2000_1000);
+        let destroy = |handle: u32| Request {
+            data: [handle, 6]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(102)
+        };
+        let reply = Session::invoke(&mut gpu, &mut context, &destroy(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(gpu.mappings.translate(0x2000_0000), None);
+        assert_eq!(gpu.mappings.translate(0x9000_0000), None);
+        assert_eq!(gpu.mappings.semaphore_mirror(0x2000_1000), None);
+        assert!(gpu.lock().memory.is_empty());
+        assert_eq!(context.events, [true]);
+        let error = Session::invoke(&mut gpu, &mut context, &destroy(1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 102 with the unknown memory handle 1"
+        );
+        // New memory gets a new handle.
+        let reply = Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        assert_eq!(reply.data, 2_u32.to_le_bytes());
+    }
+
     /// A map job keeps the mapping and completes at once.
     #[test]
     fn a_map_job_maps_and_completes() {
@@ -2191,6 +2501,159 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 211 with the unknown memory handle 2"
         );
+    }
+
+    /// An unmap job unmaps the range only, and completes at once.
+    #[test]
+    fn an_unmap_job_unmaps_and_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        gpu.mappings.map(0x9000_0000, 0x3000, 0x2000_0000);
+        let unmap = |first: u64, last: u64| {
+            let mut data = vec![0; 0x1c];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+            Request { data, ..tipc(213) }
+        };
+        let reply =
+            Session::invoke(&mut gpu, &mut context, &unmap(0x9000_1000, 0x9000_1fff)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_0000, 0x1000))
+        );
+        assert_eq!(gpu.mappings.translate(0x9000_1000), None);
+        assert_eq!(
+            gpu.mappings.translate(0x9000_2000),
+            Some((0x2000_2000, 0x1000))
+        );
+        assert_eq!(context.events, [true]);
+        assert!(Session::invoke(&mut gpu, &mut context, &unmap(0x2000, 0x1000)).is_err());
+        let error =
+            Session::invoke(&mut gpu, &mut context, &unmap(0x9000_0000, 0x9000_0000)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 213 of 0x90000000 to 0x90000000, which is not whole 4 KiB \
+             pages"
+        );
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_0000, 0x1000))
+        );
+    }
+
+    /// A sparse region job completes at once; a range that is not whole
+    /// pages gives an error.
+    #[test]
+    fn a_sparse_region_job_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = |first: u64, last: u64| {
+            let mut data = vec![0; 0x30];
+            data[4..12].copy_from_slice(&first.to_le_bytes());
+            data[12..20].copy_from_slice(&last.to_le_bytes());
+            data[0x24..0x28].copy_from_slice(&3_u32.to_le_bytes());
+            Request { data, ..tipc(214) }
+        };
+        let reply = Session::invoke(
+            &mut gpu,
+            &mut context,
+            &create(0x81_0000_0000, 0x81_0000_ffff),
+        )
+        .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.events, [true]);
+        assert_eq!(context.warnings.len(), 1);
+        let error = Session::invoke(&mut gpu, &mut context, &create(0x1000, 0x1800)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: GpuSession 214 of 0x1000 to 0x1800, which is not whole 4 KiB pages"
+        );
+        assert!(Session::invoke(&mut gpu, &mut context, &create(0x2000, 0x0fff)).is_err());
+    }
+
+    /// Sparse map requests map GPU addresses to GPU accessible memory and
+    /// unmap them, and give their kinds.
+    #[test]
+    fn sparse_map_requests_map_and_unmap() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let create = Request {
+            data: [0x2000_0000_u64, 0x2000_3fff]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            ..tipc(101)
+        };
+        Session::invoke(&mut gpu, &mut context, &create).unwrap();
+        let entry = |gpu: u64, size: u64, kind: u8, handle: u32, offset: u64| {
+            let mut entry = vec![0; 0x28];
+            entry[0..8].copy_from_slice(&gpu.to_le_bytes());
+            entry[8..16].copy_from_slice(&size.to_le_bytes());
+            entry[0x13] = kind;
+            entry[0x18..0x1c].copy_from_slice(&handle.to_le_bytes());
+            entry[0x20..0x28].copy_from_slice(&offset.to_le_bytes());
+            entry
+        };
+        let mut requests = entry(0x9000_0000, 0x3000, 0xdb, 1, 0x1000);
+        requests.extend(entry(0x9000_1000, 0x1000, 0xfe, 0, 0));
+        context.regions.push((0x5000, requests.clone()));
+        context.regions.push((0x6000, vec![0; 2]));
+        let mut data = vec![0; 0x1c];
+        data[0xc..0x14].copy_from_slice(&0x28_u64.to_le_bytes());
+        data[0x18..0x1c].copy_from_slice(&4_u32.to_le_bytes());
+        let execute = Request {
+            data,
+            sends: vec![crate::ipc::Buffer {
+                address: 0x5000,
+                size: 0x50,
+            }],
+            receives: vec![crate::ipc::Buffer {
+                address: 0x6000,
+                size: 2,
+            }],
+            ..tipc(216)
+        };
+        let reply = Session::invoke(&mut gpu, &mut context, &execute).unwrap();
+        assert_eq!(reply.data, 2_u64.to_le_bytes());
+        assert_eq!(context.regions[1].1, [0xdb, 0xfe]);
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_1000, 0x1000))
+        );
+        assert_eq!(gpu.mappings.translate(0x9000_1000), None);
+        assert_eq!(
+            gpu.mappings.translate(0x9000_2000),
+            Some((0x2000_3000, 0x1000))
+        );
+        assert_eq!(context.events, [true]);
+        // A request of size 0 changes nothing, whatever its handle.
+        context.regions[0].1 = entry(0x9000_2000, 0, 0, 1, 0);
+        context.regions[0].1.extend(entry(0x9000_0000, 0, 0, 9, 0));
+        Session::invoke(&mut gpu, &mut context, &execute).unwrap();
+        assert_eq!(
+            gpu.mappings.translate(0x9000_2000),
+            Some((0x2000_3000, 0x1000))
+        );
+        assert_eq!(
+            gpu.mappings.translate(0x9000_0000),
+            Some((0x2000_1000, 0x1000))
+        );
+        // A range past the end of the memory gives an error, and the
+        // request before it maps nothing.
+        context.regions[0].1 = entry(0xb000_0000, 0x1000, 0, 1, 0);
+        context.regions[0]
+            .1
+            .extend(entry(0xa000_0000, 0x1000, 0, 1, 0x4000));
+        let error = Session::invoke(&mut gpu, &mut context, &execute).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("GpuSession 216 of 0x1000 bytes at 0xa0000000")
+        );
+        assert_eq!(gpu.mappings.translate(0xb000_0000), None);
+        assert_eq!(gpu.mappings.translate(0xa000_0000), None);
     }
 
     /// Ranges of GPU memory that do not fit give errors.

@@ -270,6 +270,64 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcUnmapPhysicalMemory (0x2d): X0 the address, X1 the size. Maps three
+// pages at the start of the alias region, writes to the second, reads
+// UsedMemorySize (X21), unmaps the second (X20), reads UsedMemorySize
+// again (X22) and the memory type of the second page (X18), maps it again
+// (X23) and reads it (X24). Then unmaps the three pages (X25), again (X26),
+// a page of the heap region (X27) and an unaligned address (X28).
+guest_program!(
+    unmap_physical_memory,
+    "    movz x9, #0x10, lsl #32  // the alias region",
+    "    mov  x0, x9",
+    "    mov  x1, #0x3000",
+    "    svc  #0x2c",
+    "    mov  x19, x0",
+    "    mov  x10, #0x5678",
+    "    str  x10, [x9, #0x1000]",
+    "    mov  w2, #0xffff8001    // the current process",
+    "    mov  x3, #0",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x21, x1",
+    "    add  x0, x9, #0x1000",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2d",
+    "    mov  x20, x0",
+    "    mov  w2, #0xffff8001",
+    "    mov  x3, #0",
+    "    mov  x1, #7",
+    "    svc  #0x29",
+    "    mov  x22, x1",
+    "    sub  sp, sp, #0x40",
+    "    mov  x0, sp",
+    "    add  x2, x9, #0x1000",
+    "    svc  #0x06",
+    "    ldr  w18, [sp, #16]      // the memory type",
+    "    add  x0, x9, #0x1000",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2c",
+    "    mov  x23, x0",
+    "    ldr  x24, [x9, #0x1000]",
+    "    mov  x0, x9",
+    "    mov  x1, #0x3000",
+    "    svc  #0x2d",
+    "    mov  x25, x0",
+    "    mov  x0, x9",
+    "    mov  x1, #0x3000",
+    "    svc  #0x2d",
+    "    mov  x26, x0",
+    "    movz x0, #0x20, lsl #32  // the heap region",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2d",
+    "    mov  x27, x0",
+    "    add  x0, x9, #0x800",
+    "    mov  x1, #0x1000",
+    "    svc  #0x2d",
+    "    mov  x28, x0",
+    "    svc  #0x07",
+);
+
 // svcCreateThread (0x8) on core 1 with priority 0x1b and 0x3c, outside
 // the priorities 28 to 59 of the NPDM, then with 0x1c and 0x3b, the ends
 // of the range. The threads are not started.
@@ -519,6 +577,23 @@ mod needs_vm {
         assert_eq!(x[24..28], [0xcc01, 0xca01, 0xdc01, 0xdc01]);
         assert_eq!(x[28], 0x3000);
         assert_eq!(x[18] as u32, MemoryState::NORMAL.memory_type());
+    }
+
+    /// svcUnmapPhysicalMemory frees the pages, and a new map gives zero
+    /// memory.
+    #[test]
+    fn unmap_physical_memory_frees_the_pages() {
+        let mut npdm = npdm(
+            /* switch_2= */ true, /* priority= */ 0x2c, /* core= */ 0,
+            /* stack_size= */ 0x40_0000,
+        );
+        npdm[0x14..0x18].copy_from_slice(&0x20_0000_u32.to_le_bytes());
+        let run = run_exefs(&[nso(unmap_physical_memory())], &npdm).unwrap();
+        let x = run.result.unwrap().x;
+        assert_eq!((x[19], x[20]), (0, 0));
+        assert_eq!(x[21] - x[22], 0x1000);
+        assert_eq!(x[18] as u32, MemoryState::FREE.memory_type());
+        assert_eq!(x[23..29], [0, 0, 0, 0, 0xdc01, 0xcc01]);
     }
 
     /// A new thread must have a priority of the priority mask of the NPDM:

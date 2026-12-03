@@ -44,6 +44,13 @@ pub trait HostCallHandler {
         Ok(None)
     }
 
+    /// The places of the guest at an exception that ends the run, for
+    /// [`Error::GuestException`]. The default names none.
+    fn exception_places(&mut self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        let _ = vcpu;
+        Ok(Vec::new())
+    }
+
     /// Handles a stop of the vCPU with `Canceler::cancel`. The default is
     /// an error, `Error::UnexpectedExit` with `Exit::Canceled`.
     fn canceled(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
@@ -97,6 +104,7 @@ pub fn run_until_stop(
                             syndrome,
                             address: vcpu.sys_reg(SysReg::FAR_EL1)?,
                             pc: vcpu.sys_reg(SysReg::ELR_EL1)?,
+                            places: handler.exception_places(vcpu)?,
                         });
                     }
                     if handler.host_call(vcpu, immediate)? == Control::Stop {

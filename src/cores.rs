@@ -329,6 +329,10 @@ impl<M: UserMemory> HostCallHandler for CoreHandler<'_, M> {
         }
     }
 
+    fn exception_places(&mut self, vcpu: &Vcpu<'_>) -> Result<Vec<String>, Error> {
+        lock(&self.shared.kernel).exception_site(vcpu)
+    }
+
     fn system_register_trap(
         &mut self,
         vcpu: &mut Vcpu<'_>,

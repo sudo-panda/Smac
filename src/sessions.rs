@@ -805,6 +805,10 @@ mod tests {
             unreachable!()
         }
 
+        fn unmap_physical_memory(&self, _: u64, _: u64) -> Result<u32, Error> {
+            unreachable!()
+        }
+
         fn physical_memory_size(&self) -> u64 {
             unreachable!()
         }

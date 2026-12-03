@@ -153,6 +153,16 @@ const MOUSE_BUTTONS: usize = 0x20;
 const MOUSE_ATTRIBUTES: usize = 0x24;
 const MOUSE_IS_CONNECTED: u32 = 1 << 1;
 
+// The keyboard (libnx hid.h HidKeyboardSharedMemoryFormat), after the mouse:
+// a HidKeyboardLifo, whose HidKeyboardStateAtomicStorage entries are the
+// sampling number and a HidKeyboardState of 0x30 bytes.
+const KEYBOARD_OFFSET: u64 = 0x3800;
+const KEYBOARD_SIZE: usize = 0x400;
+const KEYBOARD_ENTRY_SIZE: usize = 0x38;
+
+// HidKeyboardState, after the sampling number of its atomic storage.
+const KEYBOARD_SAMPLING: usize = 0x0;
+
 /// The vibration devices of a controller: left (0) and right (1), the
 /// device index of libnx HidVibrationDeviceHandle.
 pub const VIBRATION_DEVICES: usize = 2;
@@ -427,6 +437,8 @@ struct Shared {
     mouse: Option<MouseState>,
     /// True after ActivateMouse: the update writes the mouse.
     mouse_active: bool,
+    /// True after ActivateKeyboard: the update writes the keyboard.
+    keyboard_active: bool,
 }
 
 impl Default for Shared {
@@ -448,6 +460,7 @@ impl Default for Shared {
             rumble_waker: None,
             mouse: None,
             mouse_active: false,
+            keyboard_active: false,
         }
     }
 }
@@ -654,6 +667,8 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
         Image::new(MOUSE_SIZE, vec![Lifo::mouse()]),
         MouseState::default(),
     );
+    // The image of the keyboard.
+    let mut keyboard = Image::new(KEYBOARD_SIZE, vec![Lifo::keyboard()]);
     // The time of the last update.
     let mut last: Option<Instant> = None;
     let input = input.clone();
@@ -667,7 +682,17 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
         let shared = input.lock();
         let (connected, docked) = (shared.npads(), shared.docked);
         let (mouse_now, mouse_active) = (shared.mouse, shared.mouse_active);
+        let keyboard_active = shared.keyboard_active;
         drop(shared);
+        if keyboard_active {
+            update_keyboard(&mut keyboard);
+            for words in keyboard.steps() {
+                if !context.update_shared_memory(SHARED_MEMORY_NAME, KEYBOARD_OFFSET, &words)? {
+                    return Ok(());
+                }
+            }
+            keyboard.published = keyboard.words.clone();
+        }
         if mouse_active {
             let (image, last) = &mut mouse;
             update_mouse(image, last, mouse_now);
@@ -739,6 +764,14 @@ impl Lifo {
         Lifo {
             offset: 0,
             entry_size: LIFO_ENTRY_SIZE,
+        }
+    }
+
+    /// The keyboard LIFO, at the start of its region.
+    fn keyboard() -> Lifo {
+        Lifo {
+            offset: 0,
+            entry_size: KEYBOARD_ENTRY_SIZE,
         }
     }
 
@@ -866,6 +899,25 @@ fn update_mouse(image: &mut Image, last: &mut MouseState, now: Option<MouseState
         put(image, MOUSE_WHEEL_DELTA_Y, now.wheel.1 - previous.wheel.1);
         image.put32(at + MOUSE_BUTTONS, now.buttons);
         image.put32(at + MOUSE_ATTRIBUTES, MOUSE_IS_CONNECTED);
+    });
+}
+
+/// Writes the next entry of the keyboard: the sampling number only, with
+/// no keys and not connected, as Eden writes it while its keyboard is not
+/// enabled (keyboard.cpp, Keyboard::OnUpdate). The keyboard of the host
+/// goes to the controllers of the input config, not to a keyboard of the
+/// program. The first update also fills the LIFO, as the mouse does.
+fn update_keyboard(image: &mut Image) {
+    if image.get64(LIFO_BUFFER_COUNT) == 0 {
+        image.set_buffer_counts();
+        for _ in 1..ENTRIES {
+            image.push(Lifo::keyboard(), |image, at, sampling| {
+                image.put64(at + KEYBOARD_SAMPLING, sampling);
+            });
+        }
+    }
+    image.push(Lifo::keyboard(), |image, at, sampling| {
+        image.put64(at + KEYBOARD_SAMPLING, sampling);
     });
 }
 
@@ -1257,6 +1309,32 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// ActivateKeyboard: takes the applet resource user ID (libnx
+    /// hidInitializeKeyboard); the update then writes the keyboard, as Eden
+    /// activates it (hid_server.cpp, ActivateKeyboard).
+    fn activate_keyboard(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input_u32("ActivateKeyboard", request)?;
+        self.input.lock().keyboard_active = true;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SetMouseLibraryVersion ([21.0.0+] on Switchbrew HID_services, with no
+    /// description of its arguments): Eden takes the applet resource user
+    /// ID and gives success (hid_server.cpp, SetMouseLibraryVersion). The
+    /// mouse of Smac has no version to set, so Smac does the same.
+    fn set_mouse_library_version(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        input_u32("SetMouseLibraryVersion", request)?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// ActivateNpadWithRevision: takes the revision and the applet resource
     /// user ID, and activates the npads.
     fn activate_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -1288,6 +1366,11 @@ impl Service for Hid {
             id: 67,
             name: "StopSixAxisSensor",
             handler: Hid::stop_six_axis,
+        },
+        Command {
+            id: 31,
+            name: "ActivateKeyboard",
+            handler: Hid::activate_keyboard,
         },
         Command {
             id: 100,
@@ -1323,6 +1406,11 @@ impl Service for Hid {
             id: 206,
             name: "SendVibrationValues",
             handler: Hid::send_vibrations,
+        },
+        Command {
+            id: 3150,
+            name: "SetMouseLibraryVersion",
+            handler: Hid::set_mouse_library_version,
         },
     ];
 }
@@ -1618,6 +1706,31 @@ mod tests {
         assert_eq!(fields(&image, entry(1)), [90, 50, -10, 0, -1, 0, 1, 2]);
         update_mouse(&mut image, &mut last, None);
         assert_eq!(fields(&image, entry(2)), [0; 8]);
+    }
+
+    /// The keyboard entries have the sampling number only; ActivateKeyboard
+    /// starts them.
+    #[test]
+    fn updates_write_the_keyboard() {
+        let mut image = Image::new(KEYBOARD_SIZE, vec![Lifo::keyboard()]);
+        update_keyboard(&mut image);
+        update_keyboard(&mut image);
+        assert_eq!(image.get64(LIFO_BUFFER_COUNT), 17);
+        assert_eq!(image.get64(LIFO_TAIL), 1);
+        let entry = |index: usize| 0x20 + 0x38 * index + 8;
+        assert_eq!(image.get64(entry(1)), 18);
+        assert_eq!(image.get64(entry(1) + KEYBOARD_SAMPLING), 18);
+        // No modifiers, not connected, and no keys.
+        for offset in (8..0x30).step_by(8) {
+            assert_eq!(image.get64(entry(1) + offset), 0, "{offset:#x}");
+        }
+        let input = Input::default();
+        let mut hid = Hid {
+            input: input.clone(),
+        };
+        hid.invoke(&mut Client(Vec::new()), &request(31, &[0; 8], None))
+            .unwrap();
+        assert!(input.lock().keyboard_active);
     }
 
     /// The motion of a controller at rest.
@@ -1956,6 +2069,22 @@ mod tests {
         assert!(!input.lock().active);
         assert!(invoke(109, &[5, 0, 0, 0], &[]).is_ok());
         assert!(input.lock().active);
+    }
+
+    /// SetMouseLibraryVersion succeeds with the applet resource user ID.
+    #[test]
+    fn set_mouse_library_version_succeeds() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let reply = hid
+            .invoke(&mut Client(Vec::new()), &request(3150, &[0; 8], None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert!(
+            hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
+                .is_err()
+        );
     }
 
     /// SendVibrationValues changes no value if one of its handles is

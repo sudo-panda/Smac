@@ -400,6 +400,10 @@ const AS_BIND_CHANNEL: u32 = 0x4004_4101;
 /// NV_services, [S2]; Linux nvgpu nvgpu.h): 24 bytes, read and write.
 const TSG_BIND_CHANNEL_EX: u32 = 0xc018_540b;
 
+/// NVGPU_TSG_IOCTL_UNBIND_CHANNEL of /dev/nvhost-tsg-gpu (Switchbrew
+/// NV_services): 4 bytes, read and write.
+const TSG_UNBIND_CHANNEL: u32 = 0xc004_5402;
+
 /// NVGPU_IOCTL_TSG_SET_TIMESLICE of /dev/nvhost-tsg-gpu ([S2] on
 /// Switchbrew NV_services): 4 bytes, read and write.
 const TSG_SET_TIMESLICE: u32 = 0xc004_5408;
@@ -483,6 +487,10 @@ const ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 /// The size of the zcull context that Eden and Lichii give
 /// (nvhost_ctrl_gpu.cpp, ZCullGetCtxSize).
 const ZCULL_CTX_SIZE: u32 = 1;
+
+/// NVGPU_GPU_IOCTL_ZBC_SET_TABLE of /dev/nvhost-ctrl-gpu (Switchbrew
+/// NV_services): 0x2c bytes, write.
+const ZBC_SET_TABLE: u32 = 0x402c_4703;
 
 /// NVGPU_GPU_IOCTL_ZCULL_GET_INFO of /dev/nvhost-ctrl-gpu (Switchbrew
 /// NV_services): gives ten u32.
@@ -738,6 +746,9 @@ impl NvDrv {
                 (Device::NvhostTsgGpu, None) if number == TSG_BIND_CHANNEL_EX => {
                     self.bind_channel_to_group(fd, &argument)?
                 }
+                (Device::NvhostTsgGpu, None) if number == TSG_UNBIND_CHANNEL => {
+                    self.unbind_channel_from_group(fd, &argument)?
+                }
                 // [S2] SET_TIMESLICE: the u32 time slice of the group. The work
                 // of the GPU of Smac completes at once, so time slices change
                 // nothing.
@@ -758,6 +769,22 @@ impl NvDrv {
                     gpu_warning(context, "ZcullGetCtxSize", "Eden and Lichii");
                     argument.copy_from_slice(&ZCULL_CTX_SIZE.to_le_bytes());
                     NV_SUCCESS
+                }
+                // ZBC_SET_TABLE: an entry of the zero bandwidth clear table of
+                // the GPU: four color words, four L2 color words, a depth, a
+                // format and a type (Eden nvhost_ctrl_gpu.h, IoctlZbcSetTable).
+                // Eden gives BadParameter for a type above 2 (1 color, 2
+                // depth), and keeps the entry for the clears of the GPU and for
+                // ZBC_QUERY_TABLE (nvhost_ctrl_gpu.cpp, ZBCSetTable). The null
+                // GPU does no clears, so Smac checks the type and keeps no
+                // table; ZBC_QUERY_TABLE gives an error.
+                (Device::NvhostCtrlGpu, None) if number == ZBC_SET_TABLE => {
+                    let kind = u32::from_le_bytes(argument[0x28..0x2c].try_into().unwrap());
+                    if kind > 2 {
+                        NV_INVALID_PARAMETER
+                    } else {
+                        NV_SUCCESS
+                    }
                 }
                 (Device::NvhostCtrlGpu, None) if number == ZCULL_GET_INFO => {
                     gpu_warning(context, "ZcullGetInfo", "Eden and Lichii");
@@ -833,6 +860,22 @@ impl NvDrv {
             )));
         }
         self.channel_groups.insert(channel, (fd, subcontext));
+        Ok(NV_SUCCESS)
+    }
+
+    /// UNBIND_CHANNEL of the time slice group `fd`: the s32 file of a
+    /// channel, which leaves the group (Switchbrew NV_services). The
+    /// argument stays as it is. Smac gives an error for a channel that is
+    /// not in the group.
+    fn unbind_channel_from_group(&mut self, fd: u32, argument: &[u8]) -> Result<u32, Error> {
+        let channel = u32::from_le_bytes(argument[0..4].try_into().unwrap());
+        if self.channel_groups.get(&channel).map(|&(group, _)| group) != Some(fd) {
+            return Err(Error::Unsupported(format!(
+                "nvdrv /dev/nvhost-tsg-gpu UNBIND_CHANNEL of the file {channel}, which is not a \
+                 channel of the group {fd}"
+            )));
+        }
+        self.channel_groups.remove(&channel);
         Ok(NV_SUCCESS)
     }
 
@@ -1895,6 +1938,33 @@ mod tests {
         );
         assert_eq!(nvdrv.channel_groups[&1], (0, 63));
         assert!(nvdrv.bind_channel_to_group(0, &bind(1, 0)).is_err());
+        // UNBIND_CHANNEL takes the channel out of its group only.
+        assert!(
+            nvdrv
+                .unbind_channel_from_group(1, &1_u32.to_le_bytes())
+                .is_err()
+        );
+        assert!(
+            nvdrv
+                .unbind_channel_from_group(0, &0_u32.to_le_bytes())
+                .is_err()
+        );
+        assert_eq!(
+            nvdrv
+                .unbind_channel_from_group(0, &1_u32.to_le_bytes())
+                .unwrap(),
+            NV_SUCCESS
+        );
+        assert!(!nvdrv.channel_groups.contains_key(&1));
+        assert!(
+            nvdrv
+                .unbind_channel_from_group(0, &1_u32.to_le_bytes())
+                .is_err()
+        );
+        assert_eq!(
+            nvdrv.bind_channel_to_group(0, &bind(1, 0)).unwrap(),
+            NV_SUCCESS
+        );
     }
 
     /// An address space binds channels, not other files.
@@ -2020,6 +2090,39 @@ mod tests {
         assert_eq!(inline[0..0x10], [0; 0x10]);
         assert_eq!(inline[0x10..0x14], 2_u32.to_le_bytes());
         assert_eq!(inline[0x18..0x1c], 1_u32.to_le_bytes());
+    }
+
+    /// ZBC_SET_TABLE takes the types 0 to 2.
+    #[test]
+    fn zbc_set_table_checks_the_type() {
+        let mut context = crate::service::testing::TestContext::default();
+        let mut nvdrv = nvdrv();
+        let open = open_request(&mut context, "/dev/nvhost-ctrl-gpu");
+        crate::service::Session::invoke(&mut nvdrv, &mut context, &open).unwrap();
+        let mut data = 0_u32.to_le_bytes().to_vec();
+        data.extend(ZBC_SET_TABLE.to_le_bytes());
+        let ioctl = Request {
+            message_type: 4,
+            command: 1,
+            data,
+            sends: vec![crate::ipc::Buffer {
+                address: 0x2000,
+                size: 0x2c,
+            }],
+            ..Request::default()
+        };
+        for (kind, result) in [
+            (1_u32, NV_SUCCESS),
+            (2, NV_SUCCESS),
+            (3, NV_INVALID_PARAMETER),
+        ] {
+            let mut entry = vec![0; 0x2c];
+            entry[0x28..0x2c].copy_from_slice(&kind.to_le_bytes());
+            context.regions.truncate(1);
+            context.regions.push((0x2000, entry));
+            let reply = crate::service::Session::invoke(&mut nvdrv, &mut context, &ioctl).unwrap();
+            assert_eq!(reply.data, result.to_le_bytes());
+        }
     }
 
     #[test]

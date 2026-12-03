@@ -12,10 +12,11 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::account::Account;
 use crate::event::EventId;
 use crate::gsv::{Graphics, GraphicsSupervisor};
 use crate::hv::Error;
-use crate::ipc::{Reply, Request};
+use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::{PROCESS_ID, RESULT_SUCCESS};
 use crate::service::{Command, Context, Registry, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
@@ -40,6 +41,125 @@ const PERFORMANCE_MODE_BOOST: u32 = 1;
 /// Applet_Manager_services page, ReceiveMessage; libnx applet.c).
 const RESULT_NO_MESSAGES: u32 = 0x680;
 
+/// NoDataInChannel of AM (module 128, description 2): a channel of launch
+/// parameters has no data (Eden am_results.h, ResultNoDataInChannel).
+const RESULT_NO_DATA_IN_CHANNEL: u32 = 2 << 9 | 128;
+
+/// The launch parameter kinds of the user channel and of the preselected
+/// user (Eden am_types.h, LaunchParameterKind).
+const LAUNCH_PARAMETER_USER_CHANNEL: u32 = 1;
+const LAUNCH_PARAMETER_PRESELECTED_USER: u32 = 2;
+
+/// IStorage (Switchbrew Applet_Manager_services): data that applets give
+/// each other, here a launch parameter.
+pub struct Storage {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Storage {
+    fn new(data: Vec<u8>) -> Storage {
+        Storage {
+            data: Arc::new(Mutex::new(data)),
+        }
+    }
+
+    /// Open (0): an IStorageAccessor of the data.
+    fn open(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        context.output_object(Box::new(StorageAccessor {
+            data: Arc::clone(&self.data),
+        }));
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for Storage {
+    const NAME: &'static str = "IStorage";
+    const COMMANDS: &'static [Command<Self>] = &[Command {
+        id: 0,
+        name: "Open",
+        handler: Storage::open,
+    }];
+}
+
+/// InvalidOffset of AM (module 128, description 503): a read or a write
+/// outside the data of a storage (Eden am_results.h; library_applet_
+/// storage.cpp, ValidateOffset).
+const RESULT_INVALID_OFFSET: u32 = 503 << 9 | 128;
+
+/// IStorageAccessor (Switchbrew Applet_Manager_services): reads and writes
+/// the data of an IStorage.
+pub struct StorageAccessor {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StorageAccessor {
+    fn data(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.data
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// GetSize (0): the s64 size of the data.
+    fn get_size(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: (self.data().len() as u64).to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
+    /// Read (11): takes an s64 offset and an auto-select output buffer, and
+    /// fills the buffer with the data from the offset. As in Eden
+    /// (library_applet_storage.cpp, ValidateOffset), a negative offset, or
+    /// an offset and a buffer that reach past the data, give InvalidOffset.
+    fn read(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let offset = request
+            .bytes::<8>(0)
+            .map(i64::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "IStorageAccessor Read with {} bytes of input, not 8",
+                    request.data.len()
+                ))
+            })?;
+        let buffer = auto_select(&request.receives, &request.receive_list, 0)
+            .ok_or_else(|| Error::Unsupported("IStorageAccessor Read without a buffer".into()))?;
+        let data = self.data();
+        let range = usize::try_from(offset)
+            .ok()
+            .and_then(|start| Some(start..start.checked_add(buffer.size as usize)?))
+            .filter(|range| range.end <= data.len());
+        let Some(range) = range else {
+            return Ok(Reply::with_result(RESULT_INVALID_OFFSET));
+        };
+        context.write(buffer.address, &data[range])?;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+}
+
+impl Service for StorageAccessor {
+    const NAME: &'static str = "IStorageAccessor";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 0,
+            name: "GetSize",
+            handler: StorageAccessor::get_size,
+        },
+        Command {
+            id: 11,
+            name: "Read",
+            handler: StorageAccessor::read,
+        },
+    ];
+}
+
+/// The magic of the launch parameter of the preselected user (Eden
+/// applet_manager.cpp, LaunchParameterAccountPreselectedUserMagic).
+const PRESELECTED_USER_MAGIC: u32 = 0xc794_97ca;
+
+/// The size of the launch parameter of the preselected user (Eden
+/// applet_manager.cpp, LaunchParameterAccountPreselectedUser).
+const PRESELECTED_USER_SIZE: usize = 0x88;
+
 /// The state of the applet of the application, which all its interfaces
 /// share, as the Applet of Eden (src/core/hle/service/am/applet.h).
 ///
@@ -52,6 +172,8 @@ pub struct Applet {
     state: Arc<Mutex<AppletState>>,
     /// What the graphics supervisor of the applet shares with the kernel.
     graphics: Graphics,
+    /// The user of the console.
+    account: Account,
 }
 
 impl Default for Applet {
@@ -65,6 +187,7 @@ impl Applet {
     pub fn new(graphics: Graphics) -> Applet {
         Applet {
             graphics,
+            account: Account::default(),
             state: Arc::new(Mutex::new(AppletState {
                 focus_state_changed: true,
                 handheld: false,
@@ -91,6 +214,8 @@ struct AppletState {
     /// hid also follows. Docked by default, as on Eden on desktops
     /// (settings.h, use_docked_mode).
     handheld: bool,
+    /// True after PopLaunchParameter gave the preselected user.
+    preselected_user_popped: bool,
 }
 
 impl AppletState {
@@ -143,6 +268,11 @@ impl Applet {
     /// What the graphics supervisor of the applet shares with the kernel.
     pub fn graphics(&self) -> &Graphics {
         &self.graphics
+    }
+
+    /// The user of the console, which the account service shares.
+    pub fn account(&self) -> &Account {
+        &self.account
     }
 
     /// Puts the console in docked mode, or in handheld mode.
@@ -662,6 +792,51 @@ impl Interface for ApplicationFunctions {
 const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
 
 impl ApplicationFunctions {
+    /// PopLaunchParameter (1): takes a u32 LaunchParameterKind and gives an
+    /// IStorage with the next launch parameter of the kind. Eden gives the
+    /// user channel data of the application that launched this one, and
+    /// NoDataInChannel when the channel is empty (application_functions.cpp
+    /// and applet_manager.cpp). Smac starts the application from the
+    /// frontend, so its user channel is empty.
+    ///
+    /// The channel of the preselected user has one parameter, as Eden gives
+    /// it to every application (applet_manager.cpp; its comment says that
+    /// the NACP should tell whether the application needs it): the magic
+    /// 0xC79497CA, a u32 1 (a user is selected) and the user ID, then zeros
+    /// up to 0x88 bytes. Other kinds give an error.
+    fn pop_launch_parameter(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let kind = request
+            .bytes::<4>(0)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "IApplicationFunctions PopLaunchParameter with {} bytes of input, not 4",
+                    request.data.len()
+                ))
+            })?;
+        match kind {
+            LAUNCH_PARAMETER_USER_CHANNEL => Ok(Reply::with_result(RESULT_NO_DATA_IN_CHANNEL)),
+            LAUNCH_PARAMETER_PRESELECTED_USER => {
+                if std::mem::replace(&mut self.applet.lock().preselected_user_popped, true) {
+                    return Ok(Reply::with_result(RESULT_NO_DATA_IN_CHANNEL));
+                }
+                let mut data = vec![0; PRESELECTED_USER_SIZE];
+                data[0..4].copy_from_slice(&PRESELECTED_USER_MAGIC.to_le_bytes());
+                data[4..8].copy_from_slice(&1_u32.to_le_bytes());
+                data[8..24].copy_from_slice(&self.applet.account().user().uid);
+                context.output_object(Box::new(Storage::new(data)));
+                Ok(Reply::with_result(RESULT_SUCCESS))
+            }
+            _ => Err(Error::Unimplemented(format!(
+                "IApplicationFunctions PopLaunchParameter of the kind {kind}"
+            ))),
+        }
+    }
+
     /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
     /// the application uses. Eden gives the system language if the NACP of
     /// the application supports it, and allows all languages with no NACP
@@ -721,6 +896,11 @@ impl ApplicationFunctions {
 impl Service for ApplicationFunctions {
     const NAME: &'static str = "IApplicationFunctions";
     const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "PopLaunchParameter",
+            handler: ApplicationFunctions::pop_launch_parameter,
+        },
         Command {
             id: 21,
             name: "GetDesiredLanguage",
@@ -1085,6 +1265,54 @@ mod tests {
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(context.warnings.len(), 2);
         assert!(context.warnings[1].ends_with("Smac gives no output, as Lichii and Eglantine do"));
+    }
+
+    /// The user channel is empty, and other kinds give an error.
+    #[test]
+    fn the_user_channel_has_no_launch_parameter() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let mut context = TestContext::default();
+        let pop = |kind: u32| Request {
+            data: kind.to_le_bytes().to_vec(),
+            ..request(1)
+        };
+        let reply = Session::invoke(&mut functions, &mut context, &pop(1)).unwrap();
+        assert_eq!(reply, Reply::with_result(0x480));
+        let error = Session::invoke(&mut functions, &mut context, &pop(3)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unimplemented IApplicationFunctions PopLaunchParameter of the kind 3"
+        );
+        // The preselected user, once.
+        let reply = Session::invoke(&mut functions, &mut context, &pop(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let mut storage = context.objects.pop().unwrap();
+        assert_eq!(storage.service_name(), "IStorage");
+        let reply = Session::invoke(&mut functions, &mut context, &pop(2)).unwrap();
+        assert_eq!(reply, Reply::with_result(0x480));
+        // Its accessor gives the size and the data.
+        storage.invoke(&mut context, &request(0)).unwrap();
+        let mut accessor = context.objects.pop().unwrap();
+        let reply = accessor.invoke(&mut context, &request(0)).unwrap();
+        assert_eq!(reply.data, 0x88_u64.to_le_bytes());
+        context.regions.push((0x1000, vec![0xee; 0x18]));
+        let read = |offset: i64, size: u64| Request {
+            data: offset.to_le_bytes().to_vec(),
+            receives: vec![crate::ipc::Buffer {
+                address: 0x1000,
+                size,
+            }],
+            ..request(11)
+        };
+        let reply = accessor.invoke(&mut context, &read(0, 0x18)).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let bytes = &context.regions[0].1;
+        assert_eq!(bytes[0..8], [0xca, 0x97, 0x94, 0xc7, 1, 0, 0, 0]);
+        assert_eq!(bytes[8..24], crate::account::User::default().uid);
+        for (offset, size) in [(0x80, 0x10), (-1, 1)] {
+            let reply = accessor.invoke(&mut context, &read(offset, size)).unwrap();
+            assert_eq!(reply, Reply::with_result(503 << 9 | 128));
+        }
     }
 
     #[test]

@@ -293,6 +293,9 @@ struct Blocks<'vm> {
     physical: Vec<GuestMemory<'vm>>,
     /// The size of the pages of the window that are mapped.
     physical_used: u64,
+    /// The IPAs of the pages of the window that svcUnmapPhysicalMemory
+    /// freed, which new pages take first.
+    free_physical: Vec<u64>,
     /// The IPA of the shared memory window, after the physical memory
     /// window.
     shared_ipa: u64,
@@ -324,6 +327,11 @@ impl<'vm> Blocks<'vm> {
     /// The IPA of a new zero page of the physical memory window, with a
     /// new block when the page is the first of its block.
     fn physical_page(&mut self, vm: &'vm Vm) -> Result<u64, Error> {
+        if let Some(ipa) = self.free_physical.pop() {
+            let block = self.find(ipa).expect("a freed page is in a block");
+            block.write(ipa, &[0; GRANULE as usize])?;
+            return Ok(ipa);
+        }
         let offset = self.physical_used;
         if offset >= self.physical_window {
             return Err(Error::Unsupported(format!(
@@ -376,6 +384,7 @@ impl<'vm> ProcessMemory<'vm> {
                 physical_window,
                 physical: Vec::new(),
                 physical_used: 0,
+                free_physical: Vec::new(),
                 shared_ipa,
                 shared: Vec::new(),
             }),
@@ -714,6 +723,27 @@ impl UserMemory for ProcessMemory<'_> {
                 tables
                     .map(region.start + offset, ipa, GRANULE, Access::UserReadWrite)
                     .map_err(Error::Map)?;
+            }
+        }
+        write_tables(&mut lock(&self.table_memory), &tables)?;
+        Ok(RESULT_SUCCESS)
+    }
+
+    fn unmap_physical_memory(&self, va: u64, size: u64) -> Result<u32, Error> {
+        let mut map = lock(&self.map);
+        let normal = match map.unmap_physical_memory(va, size) {
+            Ok(normal) => normal,
+            Err(result) => return Ok(result),
+        };
+        let mut tables = lock(&self.tables);
+        let mut blocks = lock(&self.blocks);
+        for region in normal {
+            for page in (region.start..region.end()).step_by(GRANULE as usize) {
+                let translation = tables.translate(page).ok_or_else(|| {
+                    Error::Unsupported(format!("physical memory page {page:#x} is not mapped"))
+                })?;
+                tables.unmap(page, GRANULE).map_err(Error::Map)?;
+                blocks.free_physical.push(translation.ipa);
             }
         }
         write_tables(&mut lock(&self.table_memory), &tables)?;
