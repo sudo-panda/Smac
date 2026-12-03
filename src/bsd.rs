@@ -9,6 +9,12 @@
 //! Smac gives the guest no network (nifm.rs). The services take a client
 //! and start its monitoring, as Eden does (src/core/hle/service/sockets/
 //! bsd.cpp, RegisterClient and StartMonitoring, which do nothing more).
+//! They answer as Eden in its airplane mode, the mode whose values nifm.rs
+//! gives: a socket that needs a connection fails with ENOTCONN, and other
+//! sockets exist but send and receive nothing. The errno values are those
+//! of Linux, as in Eden (sockets.h, Errno) and Ryujinx (LinuxError.cs).
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
@@ -18,9 +24,69 @@ use crate::service::{Command, Context, Service, undocumented};
 /// The names of the services: `Client<N>` is `NAMES[N]`.
 pub const NAMES: [&str; 2] = ["bsd:s", "bsd:u"];
 
+/// The Linux errno ENOTCONN (Eden sockets.h, Errno::NOTCONN).
+const ENOTCONN: u32 = 107;
+
+/// The Linux errno EMFILE (Eden sockets.h, Errno::MFILE).
+const EMFILE: u32 = 24;
+
+/// The number of file descriptors of a process (Eden bsd.h, MAX_FD).
+const MAX_FD: usize = 128;
+
+/// The domains AF_INET (Eden sockets.h, Domain::INET) and AF_INET6, the
+/// value of FreeBSD (Lichii sockets.h, Domain::INET6).
+const DOMAINS: [u32; 2] = [2, 28];
+
+/// The socket types SOCK_STREAM and SOCK_DGRAM (Eden sockets.h, Type).
+const SOCK_STREAM: u32 = 1;
+const SOCK_DGRAM: u32 = 2;
+
+/// A flag of the socket type that Eden removes and does not name
+/// (bsd.cpp, SocketImpl). It is SOCK_NONBLOCK in FreeBSD sys/socket.h.
+const SOCK_NONBLOCK: u32 = 0x2000_0000;
+
+/// The protocols IP (the default of the type), TCP and UDP (Eden
+/// sockets.h, Protocol).
+const PROTOCOLS: [u32; 3] = [0, 6, 17];
+
+/// A socket of the guest. It has no host socket.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct Socket {
+    kind: u32,
+    protocol: u32,
+}
+
+/// The file descriptors of the process, which all sessions share: slot
+/// `n` is file descriptor `n`.
+type Sockets = Arc<Mutex<Vec<Option<Socket>>>>;
+
+/// Adds the services of `NAMES`, which share their file descriptors.
+pub fn register(registry: &mut crate::service::Registry) {
+    let sockets = Sockets::default();
+    let system = sockets.clone();
+    registry.register_with(move || Client::<0> {
+        sockets: system.clone(),
+    });
+    registry.register_with(move || Client::<1> {
+        sockets: sockets.clone(),
+    });
+}
+
+/// The reply of a call that gives an s32 return value and a u32 errno.
+fn result(value: i32, errno: u32) -> Reply {
+    let mut data = value.to_le_bytes().to_vec();
+    data.extend_from_slice(&errno.to_le_bytes());
+    Reply {
+        data,
+        ..Reply::with_result(RESULT_SUCCESS)
+    }
+}
+
 /// One of the services of `NAMES` (IClient).
-#[derive(Default)]
-pub struct Client<const N: usize>;
+pub struct Client<const N: usize> {
+    sockets: Sockets,
+}
 
 impl<const N: usize> Client<N> {
     /// RegisterClient (0): takes the LibraryConfigData, a u64 reserved
@@ -39,6 +105,44 @@ impl<const N: usize> Client<N> {
     /// _bsdStartMonitoring). Success without output, as Eden gives.
     fn start_monitoring(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// Socket (2): takes a u32 domain, type and protocol, and gives an s32
+    /// file descriptor and a u32 errno (Switchbrew Sockets_services; libnx
+    /// bsd.c, bsdSocket). The lowest free file descriptor, as in Eden
+    /// (FindFreeFileDescriptorHandle). Eden in airplane mode gives -1 and
+    /// ENOTCONN for a stream socket (bsd.cpp, SocketImpl).
+    fn socket(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let word = |at| request.bytes::<4>(at).map(u32::from_le_bytes);
+        let (Some(domain), Some(kind), Some(protocol)) = (word(0), word(4), word(8)) else {
+            return Err(Error::Unsupported(format!(
+                "bsd Socket with {} bytes of input",
+                request.data.len()
+            )));
+        };
+        let base = kind & !SOCK_NONBLOCK;
+        if !DOMAINS.contains(&domain)
+            || !matches!(base, SOCK_STREAM | SOCK_DGRAM)
+            || !PROTOCOLS.contains(&protocol)
+        {
+            return Err(Error::Unsupported(format!(
+                "bsd Socket of the domain {domain}, the type {kind:#x} and the protocol {protocol}"
+            )));
+        }
+        if base == SOCK_STREAM {
+            return Ok(result(-1, ENOTCONN));
+        }
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let fd = match sockets.iter().position(Option::is_none) {
+            Some(fd) => fd,
+            None if sockets.len() < MAX_FD => {
+                sockets.push(None);
+                sockets.len() - 1
+            }
+            None => return Ok(result(-1, EMFILE)),
+        };
+        sockets[fd] = Some(Socket { kind, protocol });
+        Ok(result(fd as i32, 0))
     }
 
     /// Command 36 ([18.0.0+]): Switchbrew gives no name and no arguments.
@@ -64,6 +168,11 @@ impl<const N: usize> Service for Client<N> {
             handler: Self::start_monitoring,
         },
         Command {
+            id: 2,
+            name: "Socket",
+            handler: Self::socket,
+        },
+        Command {
             id: 36,
             name: "36",
             handler: Self::unknown_36,
@@ -76,6 +185,16 @@ mod tests {
     use super::*;
     use crate::service::Session;
     use crate::service::testing::TestContext;
+
+    fn client<const N: usize>() -> Client<N> {
+        Client {
+            sockets: Sockets::default(),
+        }
+    }
+
+    fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
 
     fn request(command: u32, data: Vec<u8>) -> Request {
         Request {
@@ -91,7 +210,7 @@ mod tests {
     #[test]
     fn command_36_gives_errno_0_with_a_warning() {
         let mut context = TestContext::default();
-        let reply = Client::<1>
+        let reply = client::<1>()
             .invoke(&mut context, &request(36, vec![0; 0x10]))
             .unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
@@ -105,8 +224,8 @@ mod tests {
     fn a_client_registers_and_starts_monitoring() {
         let mut context = TestContext::default();
         for client in [
-            &mut Client::<0> as &mut dyn Session,
-            &mut Client::<1> as &mut dyn Session,
+            &mut client::<0>() as &mut dyn Session,
+            &mut client::<1>() as &mut dyn Session,
         ] {
             let reply = client
                 .invoke(&mut context, &request(0, vec![0; 0x30]))
@@ -117,6 +236,44 @@ mod tests {
                 .invoke(&mut context, &request(1, vec![0; 8]))
                 .unwrap();
             assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        }
+    }
+
+    /// A datagram socket takes the lowest free file descriptor, for IPv4
+    /// and IPv6, with SOCK_NONBLOCK or not. A stream socket gives -1 and
+    /// ENOTCONN, as Eden in airplane mode. Both services share the file
+    /// descriptors.
+    #[test]
+    fn sockets_take_the_lowest_free_file_descriptors() {
+        let mut context = TestContext::default();
+        let mut system = client::<0>();
+        let mut user = Client::<1> {
+            sockets: system.sockets.clone(),
+        };
+        let reply = system
+            .invoke(&mut context, &request(2, words(&[2, 2, 17])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[0, 0]));
+        let reply = user
+            .invoke(&mut context, &request(2, words(&[28, 0x2000_0002, 0])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[1, 0]));
+        let reply = user
+            .invoke(&mut context, &request(2, words(&[2, 1, 6])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[u32::MAX, ENOTCONN]));
+    }
+
+    /// A domain, type or protocol that Smac does not know gives an error
+    /// that names it.
+    #[test]
+    fn an_unknown_socket_kind_is_unsupported() {
+        let mut context = TestContext::default();
+        for kind in [[1, 2, 17], [2, 3, 0], [2, 2, 255]] {
+            let error = client::<1>()
+                .invoke(&mut context, &request(2, words(&kind)))
+                .unwrap_err();
+            assert!(error.to_string().contains("bsd Socket of the domain"));
         }
     }
 }
