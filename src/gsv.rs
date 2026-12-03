@@ -1255,13 +1255,40 @@ impl VideoSession {
     }
 }
 
+impl VideoSession {
+    /// Commands 200, 201, 202 and 210 (initializations in Lichii and
+    /// Eglantine): success without output (nx2_gsv.h, Succeed).
+    fn initialize(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            &format!("VideoSession {}", request.command),
+            Vec::new(),
+        )
+    }
+}
+
+/// An initialization command of the video session, `id` and `name`.
+const fn video_initialize(id: u32, name: &'static str) -> Command<VideoSession> {
+    Command {
+        id,
+        name,
+        handler: VideoSession::initialize,
+    }
+}
+
 impl Service for VideoSession {
     const NAME: &'static str = "VideoSession";
-    const COMMANDS: &'static [Command<Self>] = &[Command {
-        id: 1,
-        name: "CreateVideoDecoderService (Lichii's name)",
-        handler: VideoSession::command_1,
-    }];
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "CreateVideoDecoderService (Lichii's name)",
+            handler: VideoSession::command_1,
+        },
+        video_initialize(200, "Initialize (Lichii's name)"),
+        video_initialize(201, "InitializeWithFlag (Lichii's name)"),
+        video_initialize(202, "InitializeWithFlagAndValue (Lichii's name)"),
+        video_initialize(210, "Unknown210"),
+    ];
     const TIPC: bool = true;
 }
 
@@ -3358,6 +3385,18 @@ mod tests {
         };
         assert_eq!(pool(1, 1920, 1080, 2), 1920 * (1152 + 640) * 2);
         assert_eq!(pool(3, 100, 100, 0), 448 * 128);
+    }
+
+    /// The initializations of a video session succeed, each with a
+    /// warning.
+    #[test]
+    fn video_sessions_initialize() {
+        let mut context = TestContext::default();
+        for command in [200, 201, 202, 210] {
+            let reply = Session::invoke(&mut VideoSession, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply, Reply::default());
+        }
+        assert_eq!(context.warnings.len(), 4);
     }
 
     /// The second session shares the events of the IDs.
