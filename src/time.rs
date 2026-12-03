@@ -53,6 +53,10 @@ const SHARED_MEMORY_SIZE: u64 = 0x1000;
 const STEADY_CLOCK_OFFSET: usize = 0x00;
 const LOCAL_CLOCK_OFFSET: usize = 0x38;
 const NETWORK_CLOCK_OFFSET: usize = 0x80;
+/// The offset of the ContinuousAdjustmentTimePoint (Eden psc/time/
+/// shared_memory.h, continuous_adjustment_time_points), of 0x38 bytes.
+const CONTINUOUS_ADJUSTMENT_OFFSET: usize = 0xd0;
+const CONTINUOUS_ADJUSTMENT_SIZE: usize = 0x38;
 
 /// The static service of the time services.
 #[derive(Default)]
@@ -154,7 +158,7 @@ impl Service for SteadyClock {
 /// `uptime` after the start of the process, when the UTC time of the host
 /// is `now` after 1970. The clocks have the source `source_id`.
 fn clock_memory(uptime: Duration, now: Duration, source_id: [u8; 16]) -> Vec<u8> {
-    let mut bytes = vec![0; NETWORK_CLOCK_OFFSET + 8 + 0x20];
+    let mut bytes = vec![0; CONTINUOUS_ADJUSTMENT_OFFSET + 8 + 2 * CONTINUOUS_ADJUSTMENT_SIZE];
     let mut put = |offset: usize, value: &[u8]| {
         bytes[offset..offset + value.len()].copy_from_slice(value);
     };
@@ -173,6 +177,17 @@ fn clock_memory(uptime: Duration, now: Duration, source_id: [u8; 16]) -> Vec<u8>
         put(clock + 16, &time_point.to_le_bytes());
         put(clock + 24, &source_id);
     }
+    // ContinuousAdjustmentTimePoint (Eden psc/time/common.h: the s64s
+    // rtc_offset, diff_scale, shift_amount, lower and upper, then the clock
+    // source ID at 0x28), as Eden sets it up with the steady clock (psc/time/service_manager.cpp, SetupStandardSteadyClockCore;
+    // clocks/standard_steady_clock_core.cpp, SetContinuousAdjustment): the
+    // uptime in nanoseconds as the RTC offset, a scale and a shift of 0,
+    // the boot time (the base time, 0) as the lower and the upper bounds,
+    // and the source ID of the steady clock. The automatic correction flag
+    // at 0xc8 stays false.
+    let adjustment = CONTINUOUS_ADJUSTMENT_OFFSET + 8;
+    put(adjustment, &(uptime.as_nanos() as i64).to_le_bytes());
+    put(adjustment + 0x28, &source_id);
     bytes
 }
 
@@ -530,6 +545,11 @@ mod tests {
             let steady = (i64_at(8) + uptime.as_nanos() as i64) / 1_000_000_000;
             assert_eq!(i64_at(clock + 8) + steady, 1_700_000_000);
         }
+        // The continuous adjustment: the uptime, then four 0s, and the
+        // source.
+        assert_eq!(i64_at(0xd8), 5_700_000_000);
+        assert_eq!(bytes[0xe0..0x100], [0; 0x20]);
+        assert_eq!(bytes[0x100..0x110], id);
     }
 
     #[test]
