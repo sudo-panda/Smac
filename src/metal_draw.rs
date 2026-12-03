@@ -49,6 +49,8 @@ pub type ReadGpu<'a> = dyn FnMut(u64, &mut [u8]) -> bool + 'a;
 
 /// The bytes of a program that a draw reads at most.
 const PROGRAM_BYTES: usize = 0x10000;
+/// The bytes of a program that tell whether it is the one in the cache.
+const PROGRAM_CHECK_BYTES: usize = 0x200;
 
 /// A vertex stream: SET_VERTEX_STREAM_A_FORMAT (STRIDE 11:0, ENABLE 12),
 /// _LOCATION_A/B, SET_VERTEX_STREAM_SIZE_A/B and
@@ -167,11 +169,114 @@ pub(crate) struct Program {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
 
+type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type ProgramResult = Result<std::rc::Rc<Program>, String>;
+
+/// A pipeline to compile, or a compiled one, between the draw thread and
+/// the compiler thread.
+struct CompileJob {
+    key: u64,
+    descriptor: Retained<MTLRenderPipelineDescriptor>,
+}
+
+// SAFETY: Metal devices, pipeline descriptors and pipeline states can be
+// used from any thread (Apple: Metal Programming Guide, "Thread Safety");
+// the draw thread does not touch a descriptor after it sends it.
+unsafe impl Send for CompileJob {}
+
+struct Compiled(Result<Pipeline, String>);
+
+// SAFETY: as for `CompileJob`.
+unsafe impl Send for Compiled {}
+
+/// Compiles render pipelines on a thread of its own, so that a draw with a
+/// new pipeline does not wait for the Metal compiler.
+#[derive(Default)]
+struct PipelineCompiler {
+    jobs: Option<std::sync::mpsc::Sender<CompileJob>>,
+    done: std::sync::Arc<std::sync::Mutex<HashMap<u64, Compiled>>>,
+    pending: std::collections::HashSet<u64>,
+}
+
+impl PipelineCompiler {
+    fn compile(
+        &mut self,
+        device: &Retained<ProtocolObject<dyn MTLDevice>>,
+        key: u64,
+        descriptor: Retained<MTLRenderPipelineDescriptor>,
+    ) {
+        let jobs = self.jobs.get_or_insert_with(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<CompileJob>();
+            let done = self.done.clone();
+            struct Device(Retained<ProtocolObject<dyn MTLDevice>>);
+            // SAFETY: as for `CompileJob`.
+            unsafe impl Send for Device {}
+            let device = Device(device.clone());
+            std::thread::spawn(move || {
+                let device = device;
+                for job in receiver {
+                    let pipeline = device
+                        .0
+                        .newRenderPipelineStateWithDescriptor_error(&job.descriptor)
+                        .map_err(|e| format!("the pipeline: {}", e.localizedDescription()));
+                    done.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(job.key, Compiled(pipeline));
+                }
+            });
+            sender
+        });
+        if jobs.send(CompileJob { key, descriptor }).is_ok() {
+            self.pending.insert(key);
+        }
+    }
+
+    fn is_pending(&self, key: u64) -> bool {
+        self.pending.contains(&key)
+    }
+
+    /// For tests: waits until the compiler has finished the pipelines that
+    /// wait for it, and gives false if none waited.
+    #[cfg(test)]
+    fn finish(&self) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let finished = || {
+            let done = self
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.pending.iter().all(|key| done.contains_key(key))
+        };
+        while !finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// The compiled pipeline of `key`, if the compiler has finished it.
+    fn take(&mut self, key: u64) -> Option<Result<Pipeline, String>> {
+        if !self.pending.contains(&key) {
+            return None;
+        }
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)?;
+        self.pending.remove(&key);
+        Some(done.0)
+    }
+}
+
 /// The caches of the draws, which `MetalGpu` keeps.
 #[derive(Default)]
 pub(crate) struct DrawCaches {
-    programs: HashMap<(u64, u64), Result<std::rc::Rc<Program>, String>>,
+    /// The programs by address, with their first `PROGRAM_CHECK_BYTES`.
+    programs: HashMap<u64, (Vec<u8>, ProgramResult)>,
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    compiler: PipelineCompiler,
     depth_states: HashMap<DepthKey, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// The libraries of vertex programs with integer attributes, by
     /// program and attribute types.
@@ -443,7 +548,11 @@ impl MetalGpu {
         let vertex = self.program(Stage::Vertex, state.vertex_program, read)?;
         let pixel = self.program(Stage::Pixel, state.pixel_program, read)?;
         let flip_y = state.viewport[1] > 0.0;
-        let pipeline = self.pipeline(state, &vertex, &pixel, flip_y)?;
+        // A pipeline that is still compiling skips the draw: the frame
+        // misses it rather than wait (as the asynchronous shaders of Eden).
+        let Some(pipeline) = self.pipeline(state, &vertex, &pixel, flip_y)? else {
+            return Ok(());
+        };
         let textures = [
             self.bound_textures(
                 &vertex.translation,
@@ -773,13 +882,15 @@ impl MetalGpu {
         address: u64,
         read: &mut ReadGpu<'_>,
     ) -> Result<std::rc::Rc<Program>, RenderError> {
-        let bytes = read_bytes(read, address, PROGRAM_BYTES);
-        let mut hasher = DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        let key = (address, hasher.finish());
-        if let Some(program) = self.draw_caches.programs.get(&key) {
+        // The program of a draw is usually the one at its address before:
+        // its first bytes (the header and the first instructions) tell.
+        let start = read_bytes(read, address, PROGRAM_CHECK_BYTES);
+        if let Some((check, program)) = self.draw_caches.programs.get(&address)
+            && *check == start
+        {
             return program.clone().map_err(error);
         }
+        let bytes = read_bytes(read, address, PROGRAM_BYTES);
         let translation = shader::translate(stage, &bytes);
         // SMAC_SHADER_DUMP, a development aid: the folder for the programs
         // that the translator refuses.
@@ -811,7 +922,9 @@ impl MetalGpu {
                         )
                     })
             });
-        self.draw_caches.programs.insert(key, program.clone());
+        self.draw_caches
+            .programs
+            .insert(address, (start, program.clone()));
         program.map_err(error)
     }
 
@@ -940,7 +1053,7 @@ impl MetalGpu {
         vertex: &Program,
         pixel: &Program,
         flip_y: bool,
-    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, RenderError> {
+    ) -> Result<Option<Pipeline>, RenderError> {
         let mut hasher = DefaultHasher::new();
         // The programs live in the program cache, so their addresses name
         // them.
@@ -970,7 +1083,15 @@ impl MetalGpu {
         }
         let key = hasher.finish();
         if let Some(pipeline) = self.draw_caches.pipelines.get(&key) {
-            return Ok(pipeline.clone());
+            return Ok(Some(pipeline.clone()));
+        }
+        if let Some(done) = self.draw_caches.compiler.take(key) {
+            let pipeline = done.map_err(error)?;
+            self.draw_caches.pipelines.insert(key, pipeline.clone());
+            return Ok(Some(pipeline));
+        }
+        if self.draw_caches.compiler.is_pending(key) {
+            return Ok(None);
         }
         let descriptor = MTLRenderPipelineDescriptor::new();
         let vertex_library = self.vertex_library(state, vertex)?;
@@ -1058,12 +1179,10 @@ impl MetalGpu {
             set_layout(&out, 16, MTLVertexStepFunction::Constant, 0);
         }
         descriptor.setVertexDescriptor(Some(&layout));
-        let pipeline = self
-            .device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|e| error(format!("the pipeline: {}", e.localizedDescription())))?;
-        self.draw_caches.pipelines.insert(key, pipeline.clone());
-        Ok(pipeline)
+        self.draw_caches
+            .compiler
+            .compile(&self.device, key, descriptor);
+        Ok(None)
     }
 
     /// The texture of each texture binding of `translation`: its slot and
@@ -1660,6 +1779,17 @@ mod tests {
     /// Draws as `draw_color` does, with opaque writes, no depth target, and
     /// the state that `edit` changes.
     fn draw(gpu: &mut MetalGpu, rgba: [f32; 4], edit: impl FnOnce(&mut DrawState)) -> Vec<u8> {
+        draw_waiting(gpu, rgba, edit, true)
+    }
+
+    /// Draws as `draw` does; with `wait`, a draw that a compiling pipeline
+    /// skipped draws again once the pipeline is ready.
+    fn draw_waiting(
+        gpu: &mut MetalGpu,
+        rgba: [f32; 4],
+        edit: impl FnOnce(&mut DrawState),
+        wait: bool,
+    ) -> Vec<u8> {
         // The vertex program at 0x1000, the pixel program at 0x2000, and
         // three vertices of a position and an attribute at 0x3000.
         let mut memory = vec![0_u8; 0x4000];
@@ -1726,7 +1856,12 @@ mod tests {
         };
         let mut state = state;
         edit(&mut state);
+        // A draw with a pipeline that is still compiling is skipped: wait
+        // for the compiler and draw again.
         gpu.draw(&state, &mut read).unwrap();
+        if wait && gpu.draw_caches.compiler.finish() {
+            gpu.draw(&state, &mut read).unwrap();
+        }
         let (width, height, pixels) = gpu.read_rgba(target.address).unwrap().unwrap();
         assert_eq!((width, height), (8, 4));
         pixels
@@ -1982,6 +2117,37 @@ mod tests {
         gpu.flush();
         gpu.guest_buffer(0x1000, 16, &mut read).unwrap();
         assert_eq!(reads, 3);
+    }
+
+    /// A draw whose pipeline is new is skipped while the pipeline
+    /// compiles; a new program at the address of an old one, with other
+    /// first bytes, is translated again.
+    #[test]
+    fn new_pipelines_compile_in_the_background() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+        gpu.clear(TARGET, red).unwrap();
+        let pixels = draw(&mut gpu, [0.0, 1.0, 0.0, 1.0], |_| {});
+        assert_eq!(one_color(&pixels), [0, 0xff, 0, 0xff]);
+        // A blue program at the same address: its first instructions
+        // differ, so it is not the cached green one.
+        let pixels = draw(&mut gpu, [0.0, 0.0, 1.0, 1.0], |_| {});
+        assert_eq!(one_color(&pixels), [0, 0, 0xff, 0xff]);
+        // The first draw of a new pipeline (a new write mask) leaves the
+        // target as it was; once the pipeline is ready, it draws.
+        gpu.clear(TARGET, red).unwrap();
+        let green_only = |state: &mut DrawState| {
+            state.blends = vec![Blend {
+                write: 0x0010,
+                ..OPAQUE
+            }];
+        };
+        let pixels = draw_waiting(&mut gpu, [0.0, 1.0, 0.0, 1.0], green_only, false);
+        assert_eq!(one_color(&pixels), [0xff, 0, 0, 0xff]);
+        let pixels = draw(&mut gpu, [0.0, 1.0, 0.0, 1.0], green_only);
+        assert_eq!(one_color(&pixels), [0xff, 0xff, 0, 0xff]);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
