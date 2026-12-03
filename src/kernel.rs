@@ -893,7 +893,7 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
-        registry.register::<crate::audio::UserClientSession>();
+        let audio_task = crate::audio::register(&mut registry);
         registry.register::<crate::ectx::WriterForApplication>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<0>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
@@ -969,6 +969,7 @@ impl<M: UserMemory> Kernel<M> {
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, vsync_task);
         kernel.add_periodic_task(crate::gsv::SYNCPT_POLL_PERIOD, syncpt_task);
+        kernel.add_periodic_task(crate::audio::AUDIO_FRAME_PERIOD, audio_task);
         kernel
     }
 
