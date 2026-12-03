@@ -885,7 +885,7 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, aoc:u, acc:u0, appletOE with the vertical
+    /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, acc:u0, appletOE with the vertical
     /// sync task of its graphics and the sync point server task, hid with
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
@@ -893,6 +893,7 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
+        registry.register::<crate::audio::UserClientSession>();
         registry.register::<crate::ectx::WriterForApplication>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<0>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
