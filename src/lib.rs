@@ -195,6 +195,8 @@ pub mod mme;
 
 pub mod gpu_vm;
 
+pub mod shader;
+
 pub mod account;
 
 pub mod syncpoint;
