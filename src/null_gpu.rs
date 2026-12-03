@@ -300,8 +300,12 @@ pub struct Channel {
     qmds: Qmds,
     /// The inline-to-memory transfer that waits for its data, if one does.
     i2m: Option<I2m>,
-    /// The macro code of the MME, which the channels of a GPU share
-    /// (Lichii NX2_NOTES.md row 53).
+    /// The macro code and start addresses of the MME of this channel. Each
+    /// NVN queue uploads its own macro set, and the sets of two queues put
+    /// different macros at the same instructions, so each channel keeps its
+    /// own, as the graphics context of each channel holds its macro RAM.
+    /// (Lichii shares one macro RAM between the channels of a process,
+    /// channel_state.cpp, Nx2MacroContext.)
     mme: Arc<Mutex<Mme>>,
     /// The data RAM of the MME of this channel.
     data_ram: DataRam,
@@ -385,17 +389,15 @@ impl I2m {
 pub struct Channels {
     channels: Arc<Mutex<BTreeMap<u32, Channel>>>,
     qmds: Qmds,
-    mme: Arc<Mutex<Mme>>,
 }
 
 impl Channels {
     /// Runs `change` on the channel of the sync point `id`, a new channel
     /// if it has none.
     pub fn with<R>(&self, id: u32, change: impl FnOnce(&mut Channel) -> R) -> R {
-        let (qmds, mme) = (&self.qmds, &self.mme);
+        let qmds = &self.qmds;
         change(self.lock().entry(id).or_insert_with(|| Channel {
             qmds: qmds.clone(),
-            mme: mme.clone(),
             ..Channel::default()
         }))
     }
@@ -2414,6 +2416,43 @@ mod tests {
         assert_eq!(u32_at(&memory, 0x1008), 6);
     }
 
+    /// Each channel keeps its own macros: a channel that did not upload
+    /// macro 0 cannot call it.
+    #[test]
+    fn each_channel_has_its_own_macros() {
+        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+        let mut words = upload_macro(&code);
+        words.extend([header(1, 2, mme::CALL_MME_MACRO, 1), 0x77]);
+        let first = words.len();
+        words.extend([
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::CALL_MME_MACRO, 1),
+            0x88,
+        ]);
+        let (mappings, mut memory, _) = setup(&words);
+        let syncpoints = SyncPoints::default();
+        let channels = Channels::default();
+        channels.with(1, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, first)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        channels.with(2, |channel| {
+            channel.queue_entries(&gpfifo_entry(first, 4)).unwrap()
+        });
+        let error = channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("MME macro 0 has no start address"),
+            "{error}"
+        );
+    }
+
     /// SET_FALCON04 sets MME scratch register 0 to 1 at once, as the
     /// firmware does when it wrote the privileged register.
     #[test]
@@ -2429,12 +2468,9 @@ mod tests {
         assert_eq!(channel.engine_value(0, MME_SCRATCH_0), 1);
     }
 
-    /// A pushbuffer uploads a macro and calls it: the macro emits its
-    /// parameter to the engine. A CALL_MME_DATA without its CALL_MME_MACRO
-    /// gives an error.
-    #[test]
-    fn a_called_macro_emits_methods() {
-        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+    /// The words that set AMPERE_COMPUTE_B on subchannel 2 and upload
+    /// `code` as macro 0 at instruction 0.
+    fn upload_macro(code: &[u32]) -> Vec<u32> {
         let mut words = vec![
             header(1, 2, SET_OBJECT, 1),
             AMPERE_COMPUTE_B,
@@ -2445,7 +2481,17 @@ mod tests {
             0,
             header(3, 2, mme::LOAD_MME_INSTRUCTION_RAM, code.len() as u32),
         ];
-        words.extend(&code);
+        words.extend(code);
+        words
+    }
+
+    /// A pushbuffer uploads a macro and calls it: the macro emits its
+    /// parameter to the engine. A CALL_MME_DATA without its CALL_MME_MACRO
+    /// gives an error.
+    #[test]
+    fn a_called_macro_emits_methods() {
+        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+        let mut words = upload_macro(&code);
         words.extend([header(1, 2, mme::CALL_MME_MACRO, 1), 0x77]);
         let (mappings, mut memory, entry) = setup(&words);
         let mut channel = Channel::default();
