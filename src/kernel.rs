@@ -62,6 +62,13 @@ const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
 const INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL: u32 = 16;
 const INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED: u32 = 17;
 
+/// svcGetInfo UserExceptionContextAddress ([5.0.0+], Switchbrew SVC page,
+/// InfoType): the address of the process-local region, the thread-local
+/// region that the process keeps for user-mode exception handling (Eden
+/// svc_info.cpp, GetProcessLocalRegionAddress): the first one of
+/// `THREAD_LOCAL_AREA`.
+const INFO_TYPE_USER_EXCEPTION_CONTEXT_ADDRESS: u32 = 20;
+
 /// svcGetInfo TotalNonSystemMemorySize and UsedNonSystemMemorySize
 /// ([6.0.0+], Switchbrew SVC page, InfoType): the total and used memory
 /// without the system resource.
@@ -1805,6 +1812,7 @@ impl<M: UserMemory> Kernel<M> {
             INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL => Some(self.settings.system_resource_size),
             INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED => Some(0),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            INFO_TYPE_USER_EXCEPTION_CONTEXT_ADDRESS => Some(THREAD_LOCAL_AREA.start),
             // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
             // and GetUsedNonSystemUserPhysicalMemorySize) takes the system
             // resource away from both.

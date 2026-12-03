@@ -329,6 +329,21 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo UserExceptionContextAddress (20, [5.0.0+], Switchbrew SVC
+// page, InfoType).
+guest_program!(
+    get_user_exception_context_address,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x1, #20",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    svc  #0x07",
+);
+
 // svcGetInfo of the Switch 2 info types 29 to 33 (Switchbrew SVC page,
 // [S2]): RemoteRegionAddress, RemoteRegionSize, RemoteMemoryUsage,
 // RemoteMemoryUsagePeak and ProcessPageSize.
@@ -2409,7 +2424,7 @@ mod needs_vm {
     use smac::layout::{
         CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, REMOTE_REGION, STACK_REGION,
     };
-    use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
+    use smac::loader::{self, HEAP_SIZE, STACK_SIZE, THREAD_LOCAL_AREA};
     use smac::nro::Nro;
     use smac::process::Process;
     use smac::syndrome::{FaultStatus, Syndrome};
@@ -2685,6 +2700,16 @@ mod needs_vm {
     fn map_physical_memory_needs_a_system_resource() {
         let run = run_nro(&nro(super::map_a_physical_page())).unwrap();
         assert_eq!(run.result.unwrap().x[19], 0xfa01);
+    }
+
+    /// UserExceptionContextAddress is the first thread-local region of
+    /// the process, which it keeps for user exception handling (Eden
+    /// svc_info.cpp, GetProcessLocalRegionAddress).
+    #[test]
+    fn get_info_gives_the_user_exception_context_address() {
+        let run = run_nro(&nro(super::get_user_exception_context_address())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0, THREAD_LOCAL_AREA.start]);
     }
 
     #[test]
