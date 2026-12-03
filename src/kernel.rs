@@ -877,6 +877,8 @@ pub struct TaskContext<'a> {
     events: &'a mut Events,
     /// The warnings of the tasks, which the kernel records after them.
     warnings: Vec<String>,
+    /// The time since the process started, when the tasks began.
+    uptime: std::time::Duration,
 }
 
 impl TaskContext<'_> {
@@ -937,6 +939,10 @@ impl crate::null_gpu::GpuMemory for TaskContext<'_> {
 
     fn warn(&mut self, text: String) {
         TaskContext::warn(self, text);
+    }
+
+    fn uptime(&self) -> std::time::Duration {
+        self.uptime
     }
 }
 
@@ -1110,6 +1116,7 @@ impl<M: UserMemory> Kernel<M> {
             shared_memories: &self.shared_memories,
             events: &mut self.events,
             warnings: Vec::new(),
+            uptime: self.clock.elapsed(),
         };
         for task in self.tasks.iter_mut().filter(|task| task.next <= now) {
             (task.run)(&mut context)?;

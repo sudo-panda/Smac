@@ -42,6 +42,19 @@ pub trait GpuMemory {
     fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
     fn warn(&mut self, text: String);
+    /// The time since the process started.
+    fn uptime(&self) -> std::time::Duration;
+}
+
+/// The frequency of GPU timestamps: 614.4 MHz, the GPU tick of Eden and
+/// Lichii (common/cpu_features.h, GPUTickFreq), which they keep for Switch
+/// 2 programs.
+const GPU_TICK_FREQUENCY: u64 = 614_400_000;
+
+/// The GPU timestamp of now, in ticks of `GPU_TICK_FREQUENCY` since the
+/// process started.
+fn gpu_timestamp(memory: &dyn GpuMemory) -> u64 {
+    crate::clock::ticks(memory.uptime(), GPU_TICK_FREQUENCY)
 }
 
 /// The method address of SET_OBJECT, in words.
@@ -1009,8 +1022,16 @@ impl Channel {
             | u64::from(self.host_value(SEMAPHORE_B) & !3);
         let payload = self.host_value(SEMAPHORE_C);
         match operation & 0x1f {
-            2 if operation >> 24 & 1 == 1 => {
-                release(mappings, memory, address, &payload.to_le_bytes())?;
+            2 => {
+                // RELEASE_SIZE 0 is a release of 16 bytes: the payload as a
+                // u64, then the timestamp (Lichii puller.cpp, NoteRelease
+                // with four_words; Eden query cache, HasTimeout).
+                let mut bytes = payload.to_le_bytes().to_vec();
+                if operation >> 24 & 1 == 0 {
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
+                }
+                release(mappings, memory, address, &bytes)?;
                 // The mirror of the semaphore regions, as Lichii mirrors
                 // these releases (gpu_vm.rs, SemaphoreRegions; Lichii
                 // video_core/engines/puller.cpp).
@@ -1019,7 +1040,7 @@ impl Channel {
                         let then = read_u32(mappings, memory, mirror)?;
                         mappings.set_shadow(mirror, payload, then);
                     } else {
-                        write_gpu(mappings, memory, mirror, &payload.to_le_bytes())?;
+                        write_gpu(mappings, memory, mirror, &bytes)?;
                     }
                 }
                 Ok(())
@@ -1035,8 +1056,7 @@ impl Channel {
                 Ok(())
             }
             _ => Err(Error::Unsupported(format!(
-                "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases of 4 bytes and \
-                 acquires"
+                "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases and acquires"
             ))),
         }
     }
@@ -1842,6 +1862,11 @@ mod tests {
         fn warn(&mut self, text: String) {
             self.1.push(text);
         }
+
+        /// A fixed uptime of 1 s.
+        fn uptime(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(1)
+        }
     }
 
     /// A method header: SEC_OP `operation`, `count` and `method` in words.
@@ -2151,13 +2176,14 @@ mod tests {
 
     #[test]
     fn timestamps_and_unmapped_pushbuffers_give_errors() {
-        // A release of 16 bytes, with a timestamp.
+        // A release of 16 bytes: the payload as a u64 and the timestamp of
+        // 1 s.
         let (mappings, mut memory, entry) = setup(&[header(1, 6, SEMAPHORE_A, 4), 1, 0x1000, 3, 2]);
-        assert!(
-            Channel::default()
-                .run(&entry, &mappings, &mut memory)
-                .is_err()
-        );
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1000..0x1008], 3u64.to_le_bytes());
+        assert_eq!(memory.0[0x1008..0x1010], 614_400_000u64.to_le_bytes());
         let (mappings, mut memory, mut entry) = setup(&[header(4, 6, SEMAPHORE_A, 0)]);
         entry[4] = 2;
         let error = Channel::default()
