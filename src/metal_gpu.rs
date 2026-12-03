@@ -998,6 +998,46 @@ mod tests {
         assert_eq!(texture.pixelFormat(), MTLPixelFormat::RGBA8Uint);
     }
 
+    /// The parts of the upload arena start at 256-byte boundaries, one
+    /// after the other in one buffer, and hold their bytes; a part larger
+    /// than an arena gets a buffer of its own.
+    #[test]
+    fn uploads_go_to_aligned_parts_of_an_arena() {
+        let mut gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let first = gpu.upload_bytes(&[1; 100]).unwrap();
+        let second = gpu.upload_bytes(&[2; 8]).unwrap();
+        assert_eq!((first.offset, second.offset), (0, 256));
+        assert_eq!(first.buffer.gpuAddress(), second.buffer.gpuAddress());
+        let bytes = |slice: &Slice, len: usize| {
+            // SAFETY: the shared arena has `len` bytes from the offset of
+            // the part, and no command reads or writes it.
+            unsafe {
+                std::slice::from_raw_parts(
+                    slice
+                        .buffer
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(slice.offset),
+                    len,
+                )
+            }
+            .to_vec()
+        };
+        assert_eq!(bytes(&first, 100), [1; 100]);
+        assert_eq!(bytes(&second, 8), [2; 8]);
+        let large = gpu.upload_bytes(&vec![3; ARENA_BYTES + 1]).unwrap();
+        assert_eq!(large.offset, 0);
+        assert!(large.buffer.length() > ARENA_BYTES);
+    }
+
     #[test]
     fn a_cleared_target_reads_back_its_color() {
         let mut gpu = match MetalGpu::new() {
