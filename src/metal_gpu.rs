@@ -85,17 +85,32 @@ pub fn metal_gpu() -> Option<&'static Mutex<MetalGpu>> {
 /// The Metal pixel format of a color target format of the 3D engine
 /// (clc797.h, SET_COLOR_TARGET_FORMAT_V), for the formats that Smac has.
 pub fn color_format(format: u32) -> Option<MTLPixelFormat> {
+    // The X formats write their unused channel as Metal writes alpha.
     Some(match format {
-        0xc0 => MTLPixelFormat::RGBA32Float,
-        0xca => MTLPixelFormat::RGBA16Float,
-        0xd5 => MTLPixelFormat::RGBA8Unorm,
-        0xd6 => MTLPixelFormat::RGBA8Unorm_sRGB,
-        0xcf => MTLPixelFormat::BGRA8Unorm,
+        0xc0 | 0xc3 => MTLPixelFormat::RGBA32Float,
+        0xc6 => MTLPixelFormat::RGBA16Unorm,
+        0xc7 => MTLPixelFormat::RGBA16Snorm,
+        0xca | 0xce => MTLPixelFormat::RGBA16Float,
+        0xcb => MTLPixelFormat::RG32Float,
+        0xcf | 0xe6 => MTLPixelFormat::BGRA8Unorm,
+        0xd0 | 0xe7 => MTLPixelFormat::BGRA8Unorm_sRGB,
+        0xd1 => MTLPixelFormat::RGB10A2Unorm,
+        0xd5 | 0xf9 => MTLPixelFormat::RGBA8Unorm,
+        0xd6 | 0xfa => MTLPixelFormat::RGBA8Unorm_sRGB,
+        0xd7 => MTLPixelFormat::RGBA8Snorm,
+        0xda => MTLPixelFormat::RG16Unorm,
+        0xdb => MTLPixelFormat::RG16Snorm,
+        0xde => MTLPixelFormat::RG16Float,
+        0xdf => MTLPixelFormat::BGR10A2Unorm,
         0xe0 => MTLPixelFormat::RG11B10Float,
         0xe5 => MTLPixelFormat::R32Float,
         0xea => MTLPixelFormat::RG8Unorm,
+        0xeb => MTLPixelFormat::RG8Snorm,
         0xee => MTLPixelFormat::R16Unorm,
+        0xef => MTLPixelFormat::R16Snorm,
+        0xf2 => MTLPixelFormat::R16Float,
         0xf3 => MTLPixelFormat::R8Unorm,
+        0xf4 => MTLPixelFormat::R8Snorm,
         _ => return None,
     })
 }

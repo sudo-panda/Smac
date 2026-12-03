@@ -300,8 +300,60 @@ fn texture_format(header: &TextureHeader) -> Option<(MTLPixelFormat, usize, usiz
             8,
             8,
         ),
-        _ => return None,
+        _ => return other_texture_format(header),
     })
+}
+
+/// The formats of `texture_format` that one table holds: the uncompressed
+/// formats by COMPONENTS and the DATA_TYPE of R (1 SNORM, 2 UNORM, 7
+/// FLOAT), and the other BC and ASTC formats (clb097tex.h).
+fn other_texture_format(header: &TextureHeader) -> Option<(MTLPixelFormat, usize, usize, usize)> {
+    use MTLPixelFormat as F;
+    const SNORM: u32 = 1;
+    const UNORM: u32 = 2;
+    const FLOAT: u32 = 7;
+    let srgb = header.srgb;
+    let pick = |linear, srgb_format| if srgb { srgb_format } else { linear };
+    let uncompressed = |format, bytes| Some((format, bytes, 1, 1));
+    let astc =
+        |linear, srgb_format, width, height| Some((pick(linear, srgb_format), 16, width, height));
+    match (header.components, header.data_types[0]) {
+        (0x01, FLOAT) => uncompressed(F::RGBA32Float, 16),
+        (0x03, FLOAT) => uncompressed(F::RGBA16Float, 8),
+        (0x03, UNORM) => uncompressed(F::RGBA16Unorm, 8),
+        (0x03, SNORM) => uncompressed(F::RGBA16Snorm, 8),
+        (0x04, FLOAT) => uncompressed(F::RG32Float, 8),
+        (0x07, UNORM) => uncompressed(pick(F::RGBA8Unorm, F::RGBA8Unorm_sRGB), 4),
+        (0x08, SNORM) => uncompressed(F::RGBA8Snorm, 4),
+        (0x09, UNORM) => uncompressed(F::RGB10A2Unorm, 4),
+        (0x0c, FLOAT) => uncompressed(F::RG16Float, 4),
+        (0x0c, UNORM) => uncompressed(F::RG16Unorm, 4),
+        (0x0c, SNORM) => uncompressed(F::RG16Snorm, 4),
+        (0x0f, FLOAT) => uncompressed(F::R32Float, 4),
+        (0x18, SNORM) => uncompressed(F::RG8Snorm, 2),
+        (0x1b, FLOAT) => uncompressed(F::R16Float, 2),
+        (0x1b, UNORM) => uncompressed(F::R16Unorm, 2),
+        (0x1b, SNORM) => uncompressed(F::R16Snorm, 2),
+        (0x1d, SNORM) => uncompressed(F::R8Snorm, 1),
+        (0x20, _) => uncompressed(F::RGB9E5Float, 4),
+        (0x21, _) => uncompressed(F::RG11B10Float, 4),
+        (0x10, _) => Some((F::BC6H_RGBFloat, 16, 4, 4)),
+        (0x11, _) => Some((F::BC6H_RGBUfloat, 16, 4, 4)),
+        (0x27, SNORM) => Some((F::BC4_RSnorm, 8, 4, 4)),
+        (0x28, SNORM) => Some((F::BC5_RGSnorm, 16, 4, 4)),
+        (0x41, _) => astc(F::ASTC_5x5_LDR, F::ASTC_5x5_sRGB, 5, 5),
+        (0x45, _) => astc(F::ASTC_10x10_LDR, F::ASTC_10x10_sRGB, 10, 10),
+        (0x46, _) => astc(F::ASTC_12x12_LDR, F::ASTC_12x12_sRGB, 12, 12),
+        (0x50, _) => astc(F::ASTC_5x4_LDR, F::ASTC_5x4_sRGB, 5, 4),
+        (0x51, _) => astc(F::ASTC_6x5_LDR, F::ASTC_6x5_sRGB, 6, 5),
+        (0x52, _) => astc(F::ASTC_8x6_LDR, F::ASTC_8x6_sRGB, 8, 6),
+        (0x53, _) => astc(F::ASTC_10x8_LDR, F::ASTC_10x8_sRGB, 10, 8),
+        (0x54, _) => astc(F::ASTC_12x10_LDR, F::ASTC_12x10_sRGB, 12, 10),
+        (0x55, _) => astc(F::ASTC_8x5_LDR, F::ASTC_8x5_sRGB, 8, 5),
+        (0x56, _) => astc(F::ASTC_10x5_LDR, F::ASTC_10x5_sRGB, 10, 5),
+        (0x57, _) => astc(F::ASTC_10x6_LDR, F::ASTC_10x6_sRGB, 10, 6),
+        _ => None,
+    }
 }
 
 /// Sets a vertex attribute: its format, its byte offset in the vertex and
@@ -1588,6 +1640,51 @@ mod tests {
         gpu.clear_masked(TARGET, green, 0b0010).unwrap();
         let (_, _, pixels) = gpu.read_rgba(TARGET.address).unwrap().unwrap();
         assert_eq!(one_color(&pixels), [0xff, 0xff, 0, 0xff]);
+    }
+
+    /// A texture header of `components` with the R type `data_type`.
+    fn header(components: u32, data_type: u32, srgb: bool) -> TextureHeader {
+        TextureHeader {
+            address: 0,
+            width: 16,
+            height: 16,
+            depth: 1,
+            layout: crate::texture_header::Layout::Pitch { pitch: 64 },
+            components,
+            data_types: [data_type; 4],
+            swizzle: [2, 3, 4, 5],
+            texture_type: 1,
+            srgb,
+            max_mip_level: 0,
+        }
+    }
+
+    /// Texture formats: the Metal format, the bytes of a block, and the
+    /// width and height of a block.
+    #[test]
+    fn texture_formats_map_to_metal() {
+        use MTLPixelFormat as F;
+        assert_eq!(
+            texture_format(&header(0x03, 7, false)),
+            Some((F::RGBA16Float, 8, 1, 1))
+        );
+        assert_eq!(
+            texture_format(&header(0x0c, 1, false)),
+            Some((F::RG16Snorm, 4, 1, 1))
+        );
+        assert_eq!(
+            texture_format(&header(0x41, 2, true)),
+            Some((F::ASTC_5x5_sRGB, 16, 5, 5))
+        );
+        assert_eq!(
+            texture_format(&header(0x11, 7, false)),
+            Some((F::BC6H_RGBUfloat, 16, 4, 4))
+        );
+        assert_eq!(texture_format(&header(0x7f, 2, false)), None);
+        let color_format = crate::metal_gpu::color_format;
+        assert_eq!(color_format(0xc6), Some(F::RGBA16Unorm));
+        assert_eq!(color_format(0xf9), Some(F::RGBA8Unorm));
+        assert_eq!(color_format(0xe7), Some(F::BGRA8Unorm_sRGB));
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
