@@ -1562,9 +1562,13 @@ impl<M: UserMemory> Kernel<M> {
     /// frame pointer that is 0, not aligned to 8, not above the last one,
     /// or that EL0 cannot read.
     fn stop_site(&self, vcpu: &Vcpu<'_>, at: u64) -> Result<Vec<String>, Error> {
-        let link = vcpu.reg(Reg::x(30))?;
+        Ok(self.places(at, vcpu.reg(Reg::x(30))?, vcpu.reg(Reg::x(29))?))
+    }
+
+    /// The places of `stop_site` for the instruction `at`, the link
+    /// register `link` and the frame pointer `frame`.
+    fn places(&self, at: u64, link: u64, mut frame: u64) -> Vec<String> {
         let mut returns = vec![link];
-        let mut frame = vcpu.reg(Reg::x(29))?;
         while returns.len() < FRAME_LIMIT && frame != 0 && frame.is_multiple_of(8) {
             let Ok(record) = read_user_bytes(&self.memory, frame, 16) else {
                 break;
@@ -1583,10 +1587,59 @@ impl<M: UserMemory> Kernel<M> {
             .into_iter()
             .filter(|&address| address != 0)
             .map(|address| address.wrapping_sub(4));
-        Ok(std::iter::once(at)
+        std::iter::once(at)
             .chain(calls)
             .map(|address| self.modules.describe(address))
-            .collect())
+            .collect()
+    }
+
+    /// A report of each thread, for debugging a program that stops making
+    /// progress: its ID, state, priority and core, what it waits for (the
+    /// handles of svcWaitSynchronization with the service and command that
+    /// made each event, the lock, condition variable or address, and the
+    /// deadline), and the places of its saved context, as `stop_site`
+    /// gives them. A thread that a core runs has no saved context.
+    pub fn thread_report(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut lines = Vec::new();
+        for (&id, thread) in &self.threads {
+            let state = self.scheduler.state(id);
+            let mut line = format!("thread {} {state:?}", id.0);
+            if let Some(waits) = &thread.waits_for {
+                let objects: Vec<String> = waits
+                    .iter()
+                    .map(|waitable| match waitable {
+                        Waitable::Thread(thread) => format!("thread {}", thread.0),
+                        Waitable::Event(event) => format!(
+                            "event {} ({}, {})",
+                            event.0,
+                            self.events.label(*event).unwrap_or("kernel"),
+                            if self.events.is_signaled(*event) {
+                                "signaled"
+                            } else {
+                                "clear"
+                            }
+                        ),
+                    })
+                    .collect();
+                line += &format!(", waits for [{}]", objects.join(", "));
+            }
+            if let Some(arbitration) = &thread.arbitration {
+                line += &format!(", arbitration {arbitration:x?}");
+            }
+            if let Some(deadline) = thread.deadline {
+                line += &format!(", wakes in {:?}", deadline.saturating_duration_since(now));
+            }
+            if let Some(context) = &thread.context {
+                line += &format!(
+                    "; at {}",
+                    self.places(context.pc, context.x[30], context.x[29])
+                        .join(" <- ")
+                );
+            }
+            lines.push(line);
+        }
+        lines
     }
 
     /// The places of the thread at a guest exception: the instruction at
@@ -2397,6 +2450,14 @@ impl<M: UserMemory> Kernel<M> {
         }
     }
 
+    /// Keeps `context` as the context of the thread that `core` runs, for
+    /// the thread report after the run ended.
+    pub fn note_running_context(&mut self, core: usize, context: ThreadContext) {
+        if let Some(id) = self.scheduler.running(core) {
+            self.threads.get_mut(&id).unwrap().context = Some(context);
+        }
+    }
+
     /// The context of the thread that ended the process, at its last SVC.
     pub fn exit_context(&self) -> Option<&ThreadContext> {
         self.exit_context.as_ref()
@@ -3194,6 +3255,33 @@ mod tests {
             })
             .collect();
         assert_eq!(order, [4, 3, 2]);
+    }
+
+    /// The report names the state of a thread, the events that it waits
+    /// for with the label of each, and its deadline.
+    #[test]
+    fn the_thread_report_names_what_a_thread_waits_for() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        add_waiting_thread(&mut kernel, 2, Instant::now() + Duration::from_secs(60), 1);
+        let labeled = kernel.events.create();
+        kernel.events.set_label(labeled, "hid 100".to_string());
+        let unlabeled = kernel.events.create();
+        kernel.events.signal(unlabeled);
+        kernel.threads.get_mut(&ThreadId(2)).unwrap().waits_for =
+            Some(vec![Waitable::Event(labeled), Waitable::Event(unlabeled)]);
+        let report = kernel.thread_report();
+        let line = report
+            .iter()
+            .find(|line| line.starts_with("thread 2 "))
+            .unwrap();
+        assert!(
+            line.starts_with(
+                "thread 2 Some(Waiting), waits for [event 0 (hid 100, clear), \
+                 event 1 (kernel, signaled)], wakes in "
+            ),
+            "{line}"
+        );
+        assert!(line.contains("; at "), "{line}");
     }
 
     #[test]

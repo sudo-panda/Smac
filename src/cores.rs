@@ -348,9 +348,15 @@ impl<M: UserMemory> HostCallHandler for CoreHandler<'_, M> {
     /// A stop of the vCPU: the run ended, or a thread of a higher priority
     /// must preempt the thread of the core.
     fn canceled(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
-        if lock(&self.shared.kernel).outcome().is_some() {
+        let mut kernel = lock(&self.shared.kernel);
+        if kernel.outcome().is_some() {
+            // The thread report shows where the running thread was.
+            if let Some(context) = preemption_context(vcpu)? {
+                kernel.note_running_context(self.core, context);
+            }
             return Ok(Control::Stop);
         }
+        drop(kernel);
         self.switch_if_preempted(vcpu)
     }
 }

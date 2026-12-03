@@ -22,10 +22,23 @@ pub struct Events {
     /// The events that became signaled since the kernel last woke their
     /// waiting threads.
     newly_signaled: Vec<EventId>,
+    /// What created each event that has a label: the service and the
+    /// command, for reports.
+    labels: BTreeMap<EventId, String>,
 }
 
 impl Events {
     /// A new event that is not signaled.
+    /// Notes what created `id`, for reports.
+    pub fn set_label(&mut self, id: EventId, label: String) {
+        self.labels.insert(id, label);
+    }
+
+    /// What created `id`, if it has a label.
+    pub fn label(&self, id: EventId) -> Option<&str> {
+        self.labels.get(&id).map(String::as_str)
+    }
+
     pub fn create(&mut self) -> EventId {
         let id = EventId(self.signaled.len() as u32);
         self.signaled.insert(id, false);

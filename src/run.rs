@@ -181,6 +181,12 @@ pub fn emulate(
     kernel.set_warning_sink(|text| eprintln!("smac: warning: {text}"));
     setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
+    // SMAC_THREAD_REPORT=1 writes a report of the threads at the end.
+    if std::env::var_os("SMAC_THREAD_REPORT").is_some_and(|value| value == "1") {
+        for line in kernel.thread_report() {
+            eprintln!("smac: {line}");
+        }
+    }
     // The kernel has the sink of the screen.
     drop(kernel);
     Ok(result?)

@@ -327,6 +327,7 @@ impl Sessions {
                 debug_texts: &mut *debug_texts,
                 warnings: &mut *warnings,
                 objects: Vec::new(),
+                label: format!("{} {}", service.service_name(), request.command),
             };
             service
                 .invoke(&mut context, request)
@@ -512,6 +513,9 @@ struct ServiceContext<'a> {
     warnings: &'a mut Vec<String>,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
+    /// The service and the command of the request, the label of the
+    /// events that it creates.
+    label: String,
 }
 
 impl Context for ServiceContext<'_> {
@@ -545,7 +549,9 @@ impl Context for ServiceContext<'_> {
     }
 
     fn create_event(&mut self) -> EventId {
-        self.events.create()
+        let id = self.events.create();
+        self.events.set_label(id, self.label.clone());
+        id
     }
 
     fn event_handle(&mut self, id: EventId) -> Result<u32, Error> {
