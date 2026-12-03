@@ -404,6 +404,8 @@ pub enum Op {
         dst: Reg,
         src: Src,
     },
+    /// ISETP; with .EX (`low` set), operands that are equal give the
+    /// `low` predicate instead of the comparison (NAK `OpISetP` fold).
     Isetp {
         dsts: [Pred; 2],
         a: Src,
@@ -412,6 +414,7 @@ pub enum Op {
         signed: bool,
         op: BoolOp,
         acc: Pred,
+        low: Option<Pred>,
     },
     Lop3 {
         dst: Reg,
@@ -498,6 +501,9 @@ pub enum Op {
         centroid: bool,
         offset: Reg,
     },
+    /// TEX, or TLD4 if `gather` is the component to gather. With
+    /// `offset`, a register of the second vector holds texel offsets of 4
+    /// bits a coordinate (8 for TLD4; NAK `nak_nir_lower_tex.c`).
     Tex {
         dsts: [Reg; 2],
         srcs: [Reg; 2],
@@ -507,6 +513,8 @@ pub enum Op {
         lod: LodMode,
         scalar: bool,
         dc: bool,
+        offset: bool,
+        gather: Option<u8>,
     },
     Txq {
         dsts: [Reg; 2],
@@ -900,10 +908,13 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
             let b = alu.second(word, n)?;
             word.ignore(16, 24);
             let low = pred_src(word, 68, 71, alu.uniform);
-            if !low.is_true() {
-                return Err("ISETP low comparison predicate".into());
-            }
-            expect(word, 72, 73, 0, "ISETP .EX")?;
+            let low = if word.bit(72) {
+                Some(low)
+            } else if low.is_true() {
+                None
+            } else {
+                return Err("ISETP low comparison predicate without .EX".into());
+            };
             let signed = word.bit(73);
             let op = bool_op(word.field(74, 76))?;
             let cmp = int_cmp(word.field(76, 79));
@@ -920,6 +931,7 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
                 signed,
                 op,
                 acc,
+                low,
             }
         }
         // IADD3, UIADD3: NAK `OpIAdd3` and `OpIAdd3X`, lines 1596 to 1709.
@@ -1344,6 +1356,47 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 ty,
             }
         }
+        // ULDC with a uniform index register (24..30): the fields of
+        // Lichii lower_to_maxwell.h ("ULDC, direct or indexed"), with bit
+        // 91 set.
+        0xabb => {
+            let dst = Reg::Ugpr(word.field(16, 22) as u8);
+            let base = Reg::Ugpr(word.field(24, 30) as u8);
+            let offset = word.field(38, 54) as u16;
+            let index = word.field(54, 59) as u8;
+            let ty = mem_type(word.field(73, 76))?;
+            expect(word, 91, 92, 1, "indexed ULDC mode")?;
+            Op::Ldc {
+                dst,
+                index,
+                offset,
+                base,
+                ty,
+            }
+        }
+        // LD of global memory with a register address only: NAK `OpLd`
+        // before SM73, with .E (a 64-bit address) at bit 72.
+        0x381 => {
+            let dst = dst(word);
+            let base = gpr(word, 24);
+            let base_64 = word.bit(72);
+            let offset = word.signed_field(40, 64) as i32;
+            let ty = mem_type(word.field(73, 76))?;
+            word.ignore(77, 81);
+            if !pred_dst(word, 81, false).is_discard() {
+                return Err("LD predicate output".into());
+            }
+            word.ignore(84, 87);
+            Op::Ldg {
+                dst,
+                base,
+                base_64,
+                ubase: Reg::Ugpr(URZ),
+                ubase_64: false,
+                offset,
+                ty,
+            }
+        }
         // LD of global memory: NAK `OpLd`, lines 3432 to 3507. The memory
         // order (77..81) and eviction priority (84..87) do not change what
         // a thread reads.
@@ -1458,7 +1511,7 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
             };
             let dst1 = gpr(word, 64);
             let mask = word.field(72, 76) as u8;
-            expect(word, 76, 77, 0, "TEX .AOFFI")?;
+            let offset = word.bit(76);
             word.ignore(77, 78);
             let dc = word.bit(78);
             if !pred_dst(word, 81, false).is_discard() {
@@ -1482,6 +1535,53 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 lod,
                 scalar,
                 dc,
+                offset,
+                gather: None,
+            }
+        }
+        // TLD4 with a handle in a constant buffer: NAK `OpTld4`, lines 3037
+        // to 3093: the fields of TEX, with the offset mode in 76..78 (1
+        // AOFFI, 2 per pixel) and the component in 87..89.
+        0xb63 => {
+            let dst0 = dst(word);
+            let srcs = [gpr(word, 24), gpr(word, 32)];
+            let handle = TexHandle {
+                offset: (word.field(40, 54) * 4) as u16,
+                cbuf: word.field(54, 59) as u8,
+            };
+            let scalar = word.bit(60);
+            let dim = match word.field(61, 64) {
+                1 => TexDim::D2,
+                3 => TexDim::Cube,
+                5 => TexDim::D2Array,
+                7 => TexDim::CubeArray,
+                other => return Err(format!("TLD4 texture dimension {other}")),
+            };
+            let dst1 = gpr(word, 64);
+            let mask = word.field(72, 76) as u8;
+            let offset = match word.field(76, 78) {
+                0 => false,
+                1 => true,
+                other => return Err(format!("TLD4 offset mode {other}")),
+            };
+            let dc = word.bit(78);
+            if !pred_dst(word, 81, false).is_discard() {
+                return Err("TLD4 sparse predicate".into());
+            }
+            word.ignore(84, 87);
+            let component = word.field(87, 89) as u8;
+            word.ignore(90, 91);
+            Op::Tex {
+                dsts: [dst0, dst1],
+                srcs,
+                handle,
+                dim,
+                mask,
+                lod: LodMode::Zero,
+                scalar,
+                dc,
+                offset,
+                gather: Some(component),
             }
         }
         // TXQ with a handle in a constant buffer: NAK `OpTxq`, lines 3202
@@ -1843,7 +1943,9 @@ mod tests {
                 mask: 0xf,
                 lod: LodMode::Auto,
                 scalar: true,
-                dc: false
+                dc: false,
+                offset: false,
+                gather: None
             }
         );
     }

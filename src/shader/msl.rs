@@ -35,6 +35,8 @@ const MAX_TEXTURES: usize = 16;
 
 /// Attribute addresses (Mesa NAK `nak_private.h`, `enum nak_attr`).
 const ATTR_POINT_SIZE: u16 = 0x06c;
+/// The output attribute of a per-primitive hint (Lichii lower_to_maxwell.h).
+const ATTR_PRIMITIVE_HINT: u16 = 0x05c;
 const ATTR_POSITION: u16 = 0x070;
 const ATTR_GENERIC: u16 = 0x080;
 const ATTR_GENERIC_END: u16 = 0x280;
@@ -188,6 +190,16 @@ struct Texture {
 struct Varying {
     interpolation: Interpolation,
     centroid: bool,
+}
+
+/// The modes of a TEX or TLD4.
+#[derive(Clone, Copy)]
+struct TexMode {
+    lod: LodMode,
+    scalar: bool,
+    dc: bool,
+    offset: bool,
+    gather: Option<u8>,
 }
 
 struct Emitter<'a> {
@@ -618,6 +630,7 @@ impl<'a> Emitter<'a> {
                 signed,
                 op,
                 acc,
+                low,
             } => {
                 let (a, b) = (self.int(a)?, self.int(b)?);
                 let (a, b) = if *signed {
@@ -625,7 +638,14 @@ impl<'a> Emitter<'a> {
                 } else {
                     (a, b)
                 };
-                out.push(format!("bool c = {};", int_cmp(*cmp, &a, &b)));
+                let compare = int_cmp(*cmp, &a, &b);
+                let compare = match low {
+                    Some(low) if !matches!(cmp, IntCmp::False | IntCmp::True) => {
+                        format!("(({a}) == ({b}) ? {} : {compare})", self.pred(*low))
+                    }
+                    _ => compare,
+                };
+                out.push(format!("bool c = {compare};"));
                 out.push(format!("bool acc = {};", self.pred(*acc)));
                 if let Some(d) = self.pred_dst(dsts[0]) {
                     out.push(format!("{d} = {};", bool_op(*op, "c", "acc")));
@@ -804,7 +824,14 @@ impl<'a> Emitter<'a> {
                     return Err("AST with an index register".into());
                 }
                 for i in 0..*comps {
-                    let target = self.output_attr(addr + u16::from(i) * 4)?;
+                    let addr = addr + u16::from(i) * 4;
+                    // a[0x5c] holds a per-primitive hint such as the shading
+                    // rate, which nothing reads back; Lichii drops a store
+                    // to it (lower_to_maxwell.h), and so does Smac.
+                    if addr == ATTR_PRIMITIVE_HINT {
+                        continue;
+                    }
+                    let target = self.output_attr(addr)?;
                     let v = self.reg(src.plus(i));
                     out.push(format!("{target} = smac_f({v});"));
                 }
@@ -831,8 +858,22 @@ impl<'a> Emitter<'a> {
                 lod,
                 scalar,
                 dc,
+                offset,
+                gather,
             } => self.tex(
-                &mut out, *dsts, *srcs, *handle, *dim, *mask, *lod, *scalar, *dc,
+                &mut out,
+                *dsts,
+                *srcs,
+                *handle,
+                *dim,
+                *mask,
+                TexMode {
+                    lod: *lod,
+                    scalar: *scalar,
+                    dc: *dc,
+                    offset: *offset,
+                    gather: *gather,
+                },
             )?,
             Op::Txq {
                 dsts,
@@ -1085,18 +1126,24 @@ impl<'a> Emitter<'a> {
         handle: TexHandle,
         dim: TexDim,
         mask: u8,
-        lod: LodMode,
-        scalar: bool,
-        dc: bool,
+        mode: TexMode,
     ) -> Result<(), String> {
+        let TexMode {
+            lod,
+            scalar,
+            dc,
+            offset,
+            gather,
+        } = mode;
         // The operands (Mesa NAK `nak_nir_lower_tex.c`, `lower_tex`): the
         // first register vector holds the array index and the coordinates,
         // the second the level of detail or bias and the depth reference.
         // In the scalar form (`try_scalarize_tex`) the whole list is split:
         // the first half, rounded up, in the first vector.
         let first_count = usize::from(dim.is_array()) + dim.coords();
-        let second_count =
-            usize::from(matches!(lod, LodMode::Bias | LodMode::Lod)) + usize::from(dc);
+        let second_count = usize::from(matches!(lod, LodMode::Bias | LodMode::Lod))
+            + usize::from(offset)
+            + usize::from(dc);
         let total = first_count + second_count;
         let (in_first, in_second) = if scalar {
             if total > 4 {
@@ -1123,6 +1170,29 @@ impl<'a> Emitter<'a> {
             LodMode::Bias | LodMode::Lod => Some(format!("smac_f({})", names.remove(0))),
             _ => None,
         };
+        // The packed offsets: 4 signed bits a coordinate, or 8 for TLD4.
+        let offset = if offset {
+            if matches!(dim, TexDim::Cube | TexDim::CubeArray) {
+                return Err("TEX offsets of a cube texture".into());
+            }
+            let packed = names.remove(0);
+            let bits = if gather.is_some() { 8 } else { 4 };
+            let parts: Vec<String> = (0..dim.coords())
+                .map(|i| {
+                    format!(
+                        "(int({packed} << {}) >> {})",
+                        32 - bits * (i + 1),
+                        32 - bits
+                    )
+                })
+                .collect();
+            Some(match parts.len() {
+                1 => parts[0].clone(),
+                n => format!("int{n}({})", parts.join(", ")),
+            })
+        } else {
+            None
+        };
         let reference = dc.then(|| format!("smac_f({})", names.remove(0)));
         let slot = self.texture(handle, Some(dim), dc)?;
         let coord = match coords.len() {
@@ -1135,6 +1205,23 @@ impl<'a> Emitter<'a> {
         }
         if let Some(reference) = reference {
             args.push(reference);
+        }
+        if let Some(component) = gather {
+            // Metal gather: the offset, then the component (not for the
+            // depth compare form).
+            args.extend(offset);
+            let call = if dc {
+                format!("t{slot}.gather_compare({})", args.join(", "))
+            } else {
+                let component = ["x", "y", "z", "w"][usize::from(component)];
+                format!(
+                    "t{slot}.gather({}, component::{component})",
+                    args.join(", ")
+                )
+            };
+            out.push(format!("float4 t = {call};"));
+            self.write_tex(out, dsts, mask);
+            return Ok(());
         }
         let vertex = self.stage == Stage::Vertex;
         let one_d = matches!(dim, TexDim::D1 | TexDim::D1Array);
@@ -1151,6 +1238,8 @@ impl<'a> Emitter<'a> {
             (LodMode::Bias, Some(b)) => args.push(format!("bias({b})")),
             _ => unreachable!("levels come with their modes"),
         }
+        // Metal takes the offset after the level options.
+        args.extend(offset);
         let call = if dc {
             if mask != 1 {
                 return Err(format!("TEX.DC with the component mask {mask:#x}"));
@@ -1163,6 +1252,12 @@ impl<'a> Emitter<'a> {
             format!("t{slot}.sample({})", args.join(", "))
         };
         out.push(format!("float4 t = {call};"));
+        self.write_tex(out, dsts, mask);
+        Ok(())
+    }
+
+    /// Writes the components of the texture result `t` of `mask`.
+    fn write_tex(&mut self, out: &mut Vec<String>, dsts: [Reg; 2], mask: u8) {
         // The components in the mask go, packed, to the first destination
         // pair and then to the second (Mesa NAK `from_nir.rs`, texture
         // destinations: "On Volta and later, the destination is split in
@@ -1176,7 +1271,6 @@ impl<'a> Emitter<'a> {
                 next += 1;
             }
         }
-        Ok(())
     }
 
     /// Writes the statements of `lines` under the guard `guard`.

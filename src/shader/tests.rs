@@ -207,6 +207,60 @@ fn pixel_texture() -> Vec<u8> {
     )
 }
 
+/// A pixel shader with TLD4 of component 1 and TEX, both with offsets;
+/// LDG without a uniform base (0x381), ULDC with a uniform index (0xabb)
+/// and ISETP.EX.
+fn pixel_gather() -> Vec<u8> {
+    let header = HeaderBuilder::new(5)
+        .field(192, 4, 0b1010) // generic input 0: xy perspective
+        .field(576, 4, 0xf); // color target 0
+    let r = |i: u8| u64::from(i);
+    program(
+        header,
+        &[
+            ipa(6, 0x7c),
+            ipa(4, 0x80),
+            ipa(5, 0x84),
+            mov_imm(7, 0x0000_0201),
+            // TLD4 R0, R2, R4, R7, c[2][0x60], 2D, component 1, AOFFI.
+            tex_2d([0, 2], [4, 7], 0x60, 0xf)
+                .set(0, 12, 0xb63)
+                .bit(60, false)
+                .set(76, 78, 1)
+                .set(87, 89, 1),
+            // TEX R8, R10, R4, R7, c[2][0x60], 2D, AOFFI.
+            tex_2d([8, 10], [4, 7], 0x60, 0xf)
+                .bit(60, false)
+                .bit(76, true),
+            // LDG.E R12, [R4.64+0x8].
+            Builder::new(0x381)
+                .set(16, 24, r(12))
+                .set(24, 32, r(4))
+                .set(40, 64, 8)
+                .bit(72, true)
+                .set(73, 76, 4)
+                .set(81, 84, 7),
+            // ULDC UR6, c[0x3][UR4+0x10].
+            Builder::new(0xabb)
+                .set(16, 22, 6)
+                .set(24, 30, 4)
+                .set(38, 54, 0x10)
+                .set(54, 59, 3)
+                .set(73, 76, 4)
+                .bit(91, true),
+            // ISETP.LT.U32.EX P1, PT, R4, R5, PT, P0.
+            alu(0x00c, 1, 0, 4)
+                .set(32, 40, r(5))
+                .set(68, 71, 0)
+                .bit(72, true)
+                .set(76, 79, 1)
+                .set(81, 84, 1)
+                .set(84, 87, 7)
+                .set(87, 90, 7),
+        ],
+    )
+}
+
 /// A vertex shader with a loop: R0 counts from 0 while 8 > R0.
 fn vertex_loop() -> Vec<u8> {
     let header = HeaderBuilder::new(1).field(428, 4, 0xf);
@@ -556,6 +610,20 @@ fn ipa_of_an_unmapped_input_is_an_error() {
 }
 
 #[test]
+fn gathers_offsets_and_the_new_memory_forms() {
+    let t = translated(Stage::Pixel, &pixel_gather());
+    for text in [
+        "t0.gather(s0, float2(smac_f(r4), smac_f(r5)), int2((int(r7 << 24) >> 24), (int(r7 << 16) >> 24)), component::y)",
+        "t0.sample(s0, float2(smac_f(r4), smac_f(r5)), int2((int(r7 << 28) >> 28), (int(r7 << 24) >> 28)))",
+        "smac_load_global(smac_global, address + 0ul)",
+        "cb3[(address >> 2) + 0u]",
+        "bool c = ((r4) == (r5) ? p0 : (r4 < r5));",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+}
+
+#[test]
 fn uniform_registers_are_declared() {
     let t = translated(Stage::Vertex, &vertex_memory());
     assert!(t.msl.contains("uint u4 = 0u, u5 = 0u;"), "{}", t.msl);
@@ -639,6 +707,7 @@ fn generated_msl_compiles_with_the_metal_compiler() {
         (Stage::Vertex, vertex_loop()),
         (Stage::Vertex, vertex_memory()),
         (Stage::Pixel, pixel_many_operations()),
+        (Stage::Pixel, pixel_gather()),
     ] {
         let t = translated(stage, &program);
         if let Err(error) = compile_msl(&t.msl) {
