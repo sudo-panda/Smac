@@ -104,6 +104,7 @@ pub mod nsd;
 pub mod prepo;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ssl;
+pub mod texture_header;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod handle_table;
