@@ -37,6 +37,40 @@ pub struct Graphics {
     pub gpu_mappings: GpuMappings,
     pub native: NativeObjects,
     pub channels: crate::null_gpu::Channels,
+    pub slot_waits: SlotWaits,
+}
+
+/// A request of SyncptSession 201: signal `event` once the sync point
+/// `syncpoint` reaches `value`.
+#[derive(Clone, Copy, Debug)]
+struct SlotWait {
+    event: EventId,
+    syncpoint: u32,
+    value: u32,
+}
+
+/// The requests of SyncptSession 201 that wait, which the GPU task checks.
+#[derive(Clone, Default)]
+pub struct SlotWaits(Arc<Mutex<Vec<SlotWait>>>);
+
+impl SlotWaits {
+    fn lock(&self) -> MutexGuard<'_, Vec<SlotWait>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Takes the requests whose sync points reached their values, and gives
+    /// their events.
+    fn take_reached(&self, syncpoints: &SyncPoints) -> Vec<EventId> {
+        let mut reached = Vec::new();
+        self.lock().retain(|wait| {
+            let done = syncpoints.reached(wait.syncpoint, wait.value);
+            if done {
+                reached.push(wait.event);
+            }
+            !done
+        });
+        reached
+    }
 }
 
 /// The period of the GPU task, which runs the work of the channels that
@@ -51,7 +85,11 @@ impl Graphics {
         Box::new(move |context: &mut TaskContext<'_>| {
             graphics
                 .channels
-                .pump_all(&graphics.gpu_mappings, context, &graphics.syncpoints)
+                .pump_all(&graphics.gpu_mappings, context, &graphics.syncpoints)?;
+            for event in graphics.slot_waits.take_reached(&graphics.syncpoints) {
+                context.signal_event(event);
+            }
+            Ok(())
         })
     }
 }
@@ -383,7 +421,10 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 202",
             "a sync point session",
-            Box::new(SyncptSession),
+            Box::new(SyncptSession {
+                graphics: self.graphics.clone(),
+                events: BTreeMap::new(),
+            }),
         )
     }
 
@@ -971,6 +1012,17 @@ fn give_session(
     })
 }
 
+/// Input word `index` of a TIPC request of `call` without buffers: TIPC
+/// word `index + 2` in Lichii's numbering.
+fn tipc_word(call: &str, request: &Request, index: usize) -> Result<u32, Error> {
+    request
+        .bytes::<4>(index * 4)
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| {
+            Error::Unsupported(format!("{call} with {} bytes of input", request.data.len()))
+        })
+}
+
 /// The handshake of the TIPC sessions of the Switch 2 graphics (command 0):
 /// a u64 token, which the reply gives back. Lichii says that newer SDKs
 /// send it first and stop unless the reply has the token (nx2_gsv.h,
@@ -988,7 +1040,11 @@ fn handshake(context: &mut dyn Context, request: &Request, session: &str) -> Res
 /// The TIPC session of the sync points of the GPU, from GraphicsSupervisor
 /// 202. Its commands have no public documentation; Lichii describes them
 /// (nx2_gsv.h, INx2SyncptSession).
-pub struct SyncptSession;
+pub struct SyncptSession {
+    graphics: Graphics,
+    /// The event of each slot, which its first use creates.
+    events: BTreeMap<u32, EventId>,
+}
 
 /// The number of sync points that Lichii gives (GetCount, "returning 32").
 const SYNCPT_COUNT: u32 = 32;
@@ -1006,6 +1062,93 @@ impl SyncptSession {
             "SyncptSession 1",
             SYNCPT_COUNT.to_le_bytes().to_vec(),
         )
+    }
+
+    /// The event of `slot`.
+    fn slot_event(&mut self, context: &mut dyn Context, slot: u32) -> EventId {
+        *self
+            .events
+            .entry(slot)
+            .or_insert_with(|| context.create_event())
+    }
+
+    /// Command 22 (GetSlotEvent in Lichii, a guess): takes a u32 slot, and
+    /// gives a copy handle to the event of the slot, which NVN waits for
+    /// (nx2_gsv.h, INx2SyncptSession; Eglantine gives the same).
+    fn command_22(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let slot = tipc_word("SyncptSession 22", request, 0)?;
+        let event = self.slot_event(context, slot);
+        context.warn(
+            "SyncptSession 22 has no public documentation of its arguments and output; Smac \
+             gives the event of the slot, as Lichii and Eglantine do"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// Command 201 (RequestSlotEvent in Lichii, a guess): takes a u32
+    /// slot, a u32 counter (the bitwise NOT of a sync point), a u64 value
+    /// and a u32 mode. It clears the event of the slot, and the GPU task
+    /// signals it once the sync point reaches the low 32 bits of the value,
+    /// as Lichii and Eglantine do for both modes (nx2_gsv.h,
+    /// RequestSlotEvent). A sync point that Smac does not have signals it
+    /// at once, as in both.
+    fn command_201(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "SyncptSession 201";
+        let slot = tipc_word(CALL, request, 0)?;
+        let syncpoint = !tipc_word(CALL, request, 1)?;
+        let value = tipc_word(CALL, request, 2)?;
+        let event = self.slot_event(context, slot);
+        context.warn(format!(
+            "{CALL} has no public documentation of its arguments and output; Smac signals the \
+             event of the slot when the sync point reaches the value, as Lichii and Eglantine do"
+        ));
+        let mut waits = self.graphics.slot_waits.lock();
+        waits.retain(|wait| wait.event != event);
+        context.clear_event(event);
+        if syncpoint as usize >= SYNCPOINT_COUNT
+            || self.graphics.syncpoints.reached(syncpoint, value)
+        {
+            context.signal_event(event);
+        } else {
+            waits.push(SlotWait {
+                event,
+                syncpoint,
+                value,
+            });
+        }
+        Ok(Reply::default())
+    }
+
+    /// Command 202 (CancelSlotEvent in Lichii, a guess): takes a u32 slot,
+    /// ends its request, and signals its event, as Lichii and Eglantine do:
+    /// the SDK waits for the event after a cancel (nx2_gsv.h,
+    /// CancelSlotEvent).
+    fn command_202(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "SyncptSession 202";
+        let slot = tipc_word(CALL, request, 0)?;
+        let event = self.slot_event(context, slot);
+        context.warn(format!(
+            "{CALL} has no public documentation of its arguments and output; Smac ends the \
+             request of the slot and signals its event, as Lichii and Eglantine do"
+        ));
+        self.graphics
+            .slot_waits
+            .lock()
+            .retain(|wait| wait.event != event);
+        context.signal_event(event);
+        Ok(Reply::default())
     }
 
     /// Command 21: Lichii gives its zeroed reply, for "firmware commands
@@ -1032,6 +1175,21 @@ impl Service for SyncptSession {
             id: 21,
             name: "Unknown21",
             handler: SyncptSession::command_21,
+        },
+        Command {
+            id: 22,
+            name: "GetSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_22,
+        },
+        Command {
+            id: 201,
+            name: "RequestSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_201,
+        },
+        Command {
+            id: 202,
+            name: "CancelSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_202,
         },
     ];
     const TIPC: bool = true;
@@ -3082,6 +3240,57 @@ mod tests {
             "VideoSession"
         );
         assert_eq!(context.warnings.len(), 7);
+    }
+
+    /// A slot has one event. A request clears it, and the GPU task
+    /// signals it once the sync point reaches the value; a sync point that
+    /// Smac does not have signals it at once. A cancel ends the request and
+    /// signals the event.
+    #[test]
+    fn slot_events_follow_their_sync_points() {
+        let mut context = TestContext::default();
+        let graphics = Graphics::default();
+        let mut session = SyncptSession {
+            graphics: graphics.clone(),
+            events: BTreeMap::new(),
+        };
+        let call =
+            |session: &mut SyncptSession, context: &mut TestContext, words: &[u32], command| {
+                let request = Request {
+                    data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                    ..tipc(command)
+                };
+                Session::invoke(session, context, &request).unwrap()
+            };
+        for _ in 0..2 {
+            let reply = call(&mut session, &mut context, &[4], 22);
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        }
+        context.events[0] = true;
+        graphics.syncpoints.submit(5, 3);
+        call(&mut session, &mut context, &[4, !5, 3, 0, 0], 201);
+        assert_eq!(context.events, [false]);
+        graphics.syncpoints.complete(5, 2);
+        assert!(
+            graphics
+                .slot_waits
+                .take_reached(&graphics.syncpoints)
+                .is_empty()
+        );
+        graphics.syncpoints.complete(5, 1);
+        assert_eq!(
+            graphics.slot_waits.take_reached(&graphics.syncpoints),
+            [EventId(0)]
+        );
+        call(&mut session, &mut context, &[4, !0xffff, 3, 0, 0], 201);
+        assert_eq!(context.events, [true]);
+        graphics.syncpoints.submit(6, 3);
+        call(&mut session, &mut context, &[4, !6, 3, 0, 0], 201);
+        assert_eq!(context.events, [false]);
+        call(&mut session, &mut context, &[4], 202);
+        assert_eq!(context.events, [true]);
+        assert!(graphics.slot_waits.lock().is_empty());
+        assert_eq!(context.warnings.len(), 6);
     }
 
     /// The second session shares the events of the IDs.
