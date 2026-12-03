@@ -24,7 +24,8 @@ use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 /// The parts of the kernel that the graphics sessions share: the nvmap
 /// objects and the sync points of nvdrv, the events of the vertical sync,
 /// the sync point server and the native objects of the graphics
-/// supervisor, and the mappings of GPU addresses.
+/// supervisor, the mappings of GPU addresses, and the channels of the null
+/// GPU.
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub nvmap: Nvmap,
@@ -33,6 +34,24 @@ pub struct Graphics {
     pub syncpt_server: SyncptServer,
     pub gpu_mappings: GpuMappings,
     pub native: NativeObjects,
+    pub channels: crate::null_gpu::Channels,
+}
+
+/// The period of the GPU task, which runs the work of the channels that
+/// wait (null_gpu.rs, Channel): the period of the sync point server.
+pub const GPU_PERIOD: Duration = SYNCPT_POLL_PERIOD;
+
+impl Graphics {
+    /// The task that runs the work of the channels that wait for acquires
+    /// that the CPU releases.
+    pub fn gpu_task(&self) -> Task {
+        let graphics = self.clone();
+        Box::new(move |context: &mut TaskContext<'_>| {
+            graphics
+                .channels
+                .pump_all(&graphics.gpu_mappings, context, &graphics.syncpoints)
+        })
+    }
 }
 
 /// The native objects of the graphics supervisor, which its vi2 sessions

@@ -22,10 +22,13 @@
 //! the null GPU does none of that, so memory that they write keeps its old
 //! bytes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
 use crate::hv::Error;
+use crate::syncpoint::SyncPoints;
 
 /// The guest memory of the null GPU, at guest virtual addresses, and its
 /// warnings.
@@ -115,9 +118,53 @@ struct Pending {
     done: u32,
 }
 
+/// An acquire that does not hold: the channel waits at its word.
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    method: &'static str,
+    address: u64,
+    value: u64,
+    payload: u64,
+}
+
+impl Block {
+    fn describe(&self) -> String {
+        format!(
+            "GPU {} acquire at {:#x}, which holds {:#x}, for {:#x}",
+            self.method, self.address, self.value, self.payload
+        )
+    }
+}
+
+/// Submitted work of a channel, in the order that it runs.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    /// A GPFIFO entry: the GPU address and the length in words of its
+    /// pushbuffer, and the number of its words that ran.
+    Entry {
+        address: u64,
+        length: u32,
+        done: u32,
+    },
+    /// A wait until the sync point `id` reaches `value`.
+    Wait { id: u32, value: u32 },
+    /// The increment of the sync point `id` by `amount`, when the work
+    /// before it is done.
+    Increment { id: u32, amount: u32 },
+}
+
+/// The time that a channel waits before Smac writes a warning about it.
+const LONG_WAIT: Duration = Duration::from_secs(2);
+
 /// The state of the null GPU for one channel: the method header that waits
-/// for arguments, the class of each subchannel and the values of the
-/// methods.
+/// for arguments, the class of each subchannel, the values of the methods,
+/// and the work that waits to run.
+///
+/// Switch 2 programs gate their command buffers with acquires that the CPU
+/// releases after it wrote them (Lichii NX2_NOTES.md row 50). So a channel
+/// whose acquire does not hold stops at the word of the acquire, and runs
+/// it again when it resumes; it reads the rest of the pushbuffer again
+/// then, as the CPU may have changed it.
 #[derive(Debug, Default)]
 pub struct Channel {
     pending: Option<Pending>,
@@ -126,17 +173,60 @@ pub struct Channel {
     host: HashMap<u32, u32>,
     /// The value of each engine method, by subchannel and method.
     engine: HashMap<(usize, u32), u32>,
+    queue: VecDeque<Work>,
+    /// The acquire that the last word that ran waits for, if it does not
+    /// hold.
+    blocked: Option<Block>,
+    /// When the channel began to wait, and whether it wrote its warning.
+    waits_since: Option<(Instant, bool)>,
+}
+
+/// The channels of the null GPU, by the sync point of each channel, which
+/// the nvdrv sessions and the GPU task share.
+#[derive(Clone, Debug, Default)]
+pub struct Channels(Arc<Mutex<BTreeMap<u32, Channel>>>);
+
+impl Channels {
+    /// Runs `change` on the channel of the sync point `id`, a new channel
+    /// if it has none.
+    pub fn with<R>(&self, id: u32, change: impl FnOnce(&mut Channel) -> R) -> R {
+        change(self.lock().entry(id).or_default())
+    }
+
+    /// Removes the channel of the sync point `id`, with its work.
+    pub fn remove(&self, id: u32) {
+        self.lock().remove(&id);
+    }
+
+    /// Runs the work of the channels until none of them can go on: work of
+    /// one channel can release what another one waits for.
+    pub fn pump_all(
+        &self,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+        syncpoints: &SyncPoints,
+    ) -> Result<(), Error> {
+        let mut channels = self.lock();
+        loop {
+            let mut ran = false;
+            for channel in channels.values_mut().filter(|channel| !channel.is_idle()) {
+                ran |= channel.pump(mappings, memory, syncpoints)?;
+            }
+            if !ran {
+                return Ok(());
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Channel>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 impl Channel {
-    /// Runs the GPFIFO `entries`, 8 bytes each, whose pushbuffers are at
-    /// GPU addresses of `mappings` in `memory`.
-    pub fn run(
-        &mut self,
-        entries: &[u8],
-        mappings: &GpuMappings,
-        memory: &mut dyn GpuMemory,
-    ) -> Result<(), Error> {
+    /// Queues the GPFIFO `entries`, 8 bytes each. NOP control entries do
+    /// nothing; other control entries give an error.
+    pub fn queue_entries(&mut self, entries: &[u8]) -> Result<(), Error> {
         for entry in entries.as_chunks::<8>().0 {
             let entry0 = u32::from_le_bytes(entry[0..4].try_into().unwrap());
             let entry1 = u32::from_le_bytes(entry[4..8].try_into().unwrap());
@@ -154,12 +244,138 @@ impl Channel {
             }
             // GP_ENTRY0_GET 31:2 and GP_ENTRY1_GET_HI 7:0.
             let address = u64::from(entry0 & !3) | u64::from(entry1 & 0xff) << 32;
-            let words = read_gpu(mappings, memory, address, length as usize * 4)?;
-            for word in words.as_chunks::<4>().0 {
-                if self.push(u32::from_le_bytes(*word), mappings, memory)? == Segment::End {
-                    break;
+            self.queue.push_back(Work::Entry {
+                address,
+                length,
+                done: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Queues a wait until the sync point `id` reaches `value`.
+    pub fn queue_wait(&mut self, id: u32, value: u32) {
+        self.queue.push_back(Work::Wait { id, value });
+    }
+
+    /// Queues the increment of the sync point `id` by `amount`.
+    pub fn queue_increment(&mut self, id: u32, amount: u32) {
+        self.queue.push_back(Work::Increment { id, amount });
+    }
+
+    /// True if the channel has no work that waits.
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Runs the queued work until it is done, or until an acquire or a
+    /// wait does not hold, and gives true if some work ran. Pushbuffers are
+    /// at GPU addresses of `mappings` in `memory`. A channel that waits
+    /// longer than `LONG_WAIT` writes a warning once.
+    pub fn pump(
+        &mut self,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+        syncpoints: &SyncPoints,
+    ) -> Result<bool, Error> {
+        let mut ran = false;
+        while let Some(&work) = self.queue.front() {
+            match work {
+                Work::Entry {
+                    address,
+                    length,
+                    done,
+                } => {
+                    let start = address + u64::from(done) * 4;
+                    let words = read_gpu(mappings, memory, start, (length - done) as usize * 4)?;
+                    for (index, word) in words.as_chunks::<4>().0.iter().enumerate() {
+                        let pending = self.pending;
+                        self.blocked = None;
+                        let segment = self.push(u32::from_le_bytes(*word), mappings, memory)?;
+                        if let Some(block) = self.blocked {
+                            // The word runs again when the channel resumes.
+                            self.pending = pending;
+                            self.queue[0] = Work::Entry {
+                                address,
+                                length,
+                                done: done + index as u32,
+                            };
+                            self.note_wait(memory, &block.describe());
+                            return Ok(ran || index > 0);
+                        }
+                        if segment == Segment::End {
+                            break;
+                        }
+                    }
                 }
+                Work::Wait { id, value } => {
+                    if !syncpoints.reached(id, value) {
+                        let what = format!("GPU wait for the sync point {id} to reach {value}");
+                        self.note_wait(memory, &what);
+                        return Ok(ran);
+                    }
+                }
+                Work::Increment { id, amount } => syncpoints.complete(id, amount),
             }
+            self.queue.pop_front();
+            self.waits_since = None;
+            ran = true;
+        }
+        Ok(ran)
+    }
+
+    /// Notes that the channel waits for `what`, with a warning once when
+    /// it waited longer than `LONG_WAIT`.
+    fn note_wait(&mut self, memory: &mut dyn GpuMemory, what: &str) {
+        let now = Instant::now();
+        let (since, warned) = self.waits_since.get_or_insert((now, false));
+        if !*warned && now.duration_since(*since) >= LONG_WAIT {
+            *warned = true;
+            memory.warn(format!(
+                "{what}: the channel waits for more than {} s",
+                LONG_WAIT.as_secs()
+            ));
+        }
+    }
+
+    /// Notes the acquire of `method` at `address`, which reads `value`, for
+    /// `payload`: if it does not hold, the channel waits at its word.
+    fn acquire(
+        &mut self,
+        holds: bool,
+        method: &'static str,
+        address: u64,
+        value: u64,
+        payload: u64,
+    ) {
+        if !holds {
+            self.blocked = Some(Block {
+                method,
+                address,
+                value,
+                payload,
+            });
+        }
+    }
+
+    /// Runs the GPFIFO `entries` at once, for the tests: an acquire that
+    /// does not hold is an error, as no other work can change it there.
+    #[cfg(test)]
+    pub fn run(
+        &mut self,
+        entries: &[u8],
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        self.queue_entries(entries)?;
+        let syncpoints = SyncPoints::default();
+        self.pump(mappings, memory, &syncpoints)?;
+        if !self.queue.is_empty() {
+            let block = self.blocked.map(|block| block.describe());
+            return Err(Error::Unsupported(format!(
+                "{}: no work changes it",
+                block.unwrap_or_else(|| "GPU wait".to_string())
+            )));
         }
         Ok(())
     }
@@ -301,7 +517,7 @@ impl Channel {
     /// bytes), with the address from SEMAPHOREA (OFFSET_UPPER 7:0) and
     /// SEMAPHOREB (OFFSET_LOWER 31:2), and the payload of SEMAPHOREC.
     fn host_semaphore(
-        &self,
+        &mut self,
         operation: u32,
         mappings: &GpuMappings,
         memory: &mut dyn GpuMemory,
@@ -332,7 +548,8 @@ impl Channel {
                     4 => value >= payload,
                     _ => value & payload != 0,
                 };
-                acquired(holds, "SEMAPHORED", address, value.into(), payload.into())
+                self.acquire(holds, "SEMAPHORED", address, value.into(), payload.into());
+                Ok(())
             }
             _ => Err(Error::Unsupported(format!(
                 "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases of 4 bytes and \
@@ -347,7 +564,7 @@ impl Channel {
     /// address from SEM_ADDR_HI (7:0) and SEM_ADDR_LO (31:2), and the
     /// payload from SEM_PAYLOAD_LO and SEM_PAYLOAD_HI.
     fn sem_execute(
-        &self,
+        &mut self,
         execute: u32,
         mappings: &GpuMappings,
         memory: &mut dyn GpuMemory,
@@ -389,7 +606,8 @@ impl Channel {
                     // size of the payload, is not 0.
                     _ => !(value | payload) & size_mask(size) != 0,
                 };
-                acquired(holds, "SEM_EXECUTE", address, value, payload)
+                self.acquire(holds, "SEM_EXECUTE", address, value, payload);
+                Ok(())
             }
             _ => Err(Error::Unsupported(format!(
                 "GPU SEM_EXECUTE {execute:#x} at {address:#x}: only releases without a \
@@ -404,7 +622,7 @@ impl Channel {
     /// 1 one word), with the address from _A (OFFSET_UPPER 7:0) and _B, and
     /// the payload of _C.
     fn report_semaphore(
-        &self,
+        &mut self,
         subchannel: usize,
         operation: u32,
         mappings: &GpuMappings,
@@ -427,13 +645,14 @@ impl Channel {
                 } else {
                     value == payload
                 };
-                acquired(
+                self.acquire(
                     holds,
                     "SET_REPORT_SEMAPHORE_D",
                     address,
                     value.into(),
                     payload.into(),
-                )
+                );
+                Ok(())
             }
             _ => Err(Error::Unsupported(format!(
                 "GPU SET_REPORT_SEMAPHORE_D {operation:#x} of class {class:#x} at \
@@ -541,25 +760,6 @@ fn size_mask(size: usize) -> u64 {
         u64::MAX
     } else {
         (1 << (size * 8)) - 1
-    }
-}
-
-/// Ok if the acquire holds. The work of the null GPU completes when it is
-/// submitted, so an acquire that does not hold would wait for ever.
-fn acquired(
-    holds: bool,
-    method: &str,
-    address: u64,
-    value: u64,
-    payload: u64,
-) -> Result<(), Error> {
-    if holds {
-        Ok(())
-    } else {
-        Err(Error::Unsupported(format!(
-            "GPU {method} acquire at {address:#x}, which holds {value:#x}, for {payload:#x}: \
-             no work changes it"
-        )))
     }
 }
 
@@ -837,6 +1037,77 @@ mod tests {
         channel.run(&entry(0, 1), &mappings, &mut memory).unwrap();
         channel.run(&entry(4, 1), &mappings, &mut memory).unwrap();
         assert_eq!(channel.host_value(SEMAPHORE_C), 11);
+    }
+
+    /// A channel waits at an acquire that does not hold, and resumes at
+    /// the same word when the CPU releases it. It reads the words after it
+    /// again, and its sync point grows when its work is done.
+    #[test]
+    fn a_channel_waits_for_the_cpu() {
+        // ACQUIRE 1 at GPU 0x1_0000_1000, then a release of 7 at
+        // 0x1_0000_1004.
+        let words = [
+            header(1, 6, SEMAPHORE_A, 4),
+            1,
+            0x1000,
+            1,
+            0x0000_0001,
+            header(1, 6, SEMAPHORE_A, 4),
+            1,
+            0x1004,
+            7,
+            0x0110_0002,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let syncpoints = SyncPoints::default();
+        let id = syncpoints.allocate().unwrap();
+        let mut channel = Channel::default();
+        channel.queue_entries(&entry).unwrap();
+        channel.queue_increment(id, 2);
+        syncpoints.submit(id, 2);
+        assert!(channel.pump(&mappings, &mut memory, &syncpoints).unwrap());
+        assert!(!channel.is_idle());
+        assert_eq!((u32_at(&memory, 0x1004), syncpoints.value(id)), (0, 0));
+        // Nothing changed: the channel still waits.
+        assert!(!channel.pump(&mappings, &mut memory, &syncpoints).unwrap());
+        // The CPU changes the payload of the release, and then releases the
+        // acquire.
+        memory.0[8 * 4..9 * 4].copy_from_slice(&9_u32.to_le_bytes());
+        memory.0[0x1000..0x1004].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(channel.pump(&mappings, &mut memory, &syncpoints).unwrap());
+        assert!(channel.is_idle());
+        assert_eq!((u32_at(&memory, 0x1004), syncpoints.value(id)), (9, 2));
+    }
+
+    /// A fence wait of one channel ends when the work of the channel of the
+    /// fence is done.
+    #[test]
+    fn a_fence_waits_for_another_channel() {
+        let (mappings, mut memory, entry) = setup(&[0]);
+        let syncpoints = SyncPoints::default();
+        let (first, second) = (
+            syncpoints.allocate().unwrap(),
+            syncpoints.allocate().unwrap(),
+        );
+        let channels = Channels::default();
+        let fence = syncpoints.submit(second, 1);
+        channels.with(first, |channel| {
+            channel.queue_wait(second, fence);
+            channel.queue_increment(first, 1);
+        });
+        syncpoints.submit(first, 1);
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!(syncpoints.value(first), 0);
+        channels.with(second, |channel| {
+            channel.queue_entries(&entry).unwrap();
+            channel.queue_increment(second, 1);
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!((syncpoints.value(first), syncpoints.value(second)), (1, 1));
     }
 
     #[test]
