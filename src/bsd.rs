@@ -17,7 +17,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::hv::Error;
-use crate::ipc::{Reply, Request};
+use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
 use crate::service::{Command, Context, Service, undocumented};
 
@@ -35,6 +35,16 @@ const EMFILE: u32 = 24;
 
 /// The number of file descriptors of a process (Eden bsd.h, MAX_FD).
 const MAX_FD: usize = 128;
+
+/// The PollEvents POLLIN, POLLOUT and POLLNVAL (Eden sockets.h,
+/// PollEvents).
+const POLLIN: u16 = 1;
+const POLLOUT: u16 = 4;
+const POLLNVAL: u16 = 0x20;
+
+/// The largest counter of an eventfd (Lichii sockets/bsd.cpp,
+/// EventFdState::MAX_COUNTER).
+const EVENT_FD_MAX: u64 = 0xffff_ffff_ffff_fffe;
 
 /// The EventFdFlags: EFD_SEMAPHORE and EFD_NONBLOCK (Lichii
 /// sockets/bsd.cpp, EventFdState).
@@ -191,6 +201,66 @@ impl<const N: usize> Client<N> {
         Ok(open(&self.sockets, Descriptor::EventFd { counter, flags }))
     }
 
+    /// Poll (6): takes an s32 count of PollFDs (an s32 fd, a u16 events
+    /// and a u16 revents) and an s32 timeout in milliseconds, the PollFDs in
+    /// an input buffer (type 0x21), and writes them with their revents to
+    /// an output buffer (type 0x22). Gives the s32 count of PollFDs with
+    /// revents, or -1 and errno 0 for a count that is not positive, and a
+    /// u32 errno (Switchbrew Sockets_services; Eden bsd.cpp, PollImpl).
+    /// Sockets of Smac can always send and never receive. An eventfd can be
+    /// read while its counter is not 0, and written while it is below its
+    /// largest value. A file descriptor that is not open gives POLLNVAL.
+    /// Smac cannot keep a request waiting, so a poll that would wait
+    /// gives 0 at once, as if its timeout passed.
+    fn poll(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let Some(count) = request.bytes::<4>(0).map(i32::from_le_bytes) else {
+            return Err(Error::Unsupported(format!(
+                "bsd Poll with {} bytes of input",
+                request.data.len()
+            )));
+        };
+        if count <= 0 {
+            return Ok(result(-1, 0));
+        }
+        let size = count as usize * 8;
+        let input = auto_select(&request.sends, &request.pointers, 0);
+        let output = auto_select(&request.receives, &request.receive_list, 0);
+        let (Some(input), Some(output)) = (input, output) else {
+            return Err(Error::Unsupported("bsd Poll without its buffers".into()));
+        };
+        if input.size < size as u64 || output.size < size as u64 {
+            return Err(Error::Unsupported(format!(
+                "bsd Poll of {count} PollFDs with buffers of {:#x} and {:#x} bytes",
+                input.size, output.size
+            )));
+        }
+        let mut fds = vec![0; size];
+        context.read(input.address, &mut fds)?;
+        let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ready = 0;
+        for fd in fds.as_chunks_mut::<8>().0 {
+            let number = i32::from_le_bytes(fd[0..4].try_into().unwrap());
+            let events = u16::from_le_bytes([fd[4], fd[5]]);
+            let descriptor = usize::try_from(number)
+                .ok()
+                .and_then(|number| sockets.get(number).copied().flatten());
+            let revents = match descriptor {
+                None => POLLNVAL,
+                Some(Descriptor::Socket { .. }) => events & POLLOUT,
+                Some(Descriptor::EventFd { counter, .. }) => {
+                    let readable = if counter > 0 { POLLIN } else { 0 };
+                    let writable = if counter < EVENT_FD_MAX { POLLOUT } else { 0 };
+                    events & (readable | writable)
+                }
+            };
+            fd[6..8].copy_from_slice(&revents.to_le_bytes());
+            ready += i32::from(revents != 0);
+        }
+        drop(sockets);
+        context.write(output.address, &fds)?;
+        Ok(result(ready, 0))
+    }
+
     /// Close (26): takes an s32 file descriptor, and gives an s32 of 0 and
     /// errno 0, or -1 and EBADF for a file descriptor that is not open
     /// (Switchbrew Sockets_services; Eden bsd.cpp, CloseImpl).
@@ -243,6 +313,11 @@ impl<const N: usize> Service for Client<N> {
             handler: Self::socket,
         },
         Command {
+            id: 6,
+            name: "Poll",
+            handler: Self::poll,
+        },
+        Command {
             id: 26,
             name: "Close",
             handler: Self::close,
@@ -263,6 +338,7 @@ impl<const N: usize> Service for Client<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::Buffer;
     use crate::service::Session;
     use crate::service::testing::TestContext;
 
@@ -404,5 +480,59 @@ mod tests {
                 flags: 5
             })
         ));
+    }
+
+    /// Poll gives each PollFD its revents: a socket can send and not
+    /// receive, an eventfd can be read while its counter is not 0, and a
+    /// file descriptor that is not open gives POLLNVAL. A count that is
+    /// not positive gives -1.
+    #[test]
+    fn poll_gives_the_revents_of_each_file_descriptor() {
+        let mut user = client::<1>();
+        let mut context = TestContext::default();
+        user.invoke(&mut context, &request(2, words(&[2, 2, 0])))
+            .unwrap();
+        for counter in [0u64, 3] {
+            let mut data = words(&[0, 0]);
+            data.extend(counter.to_le_bytes());
+            user.invoke(&mut context, &request(31, data)).unwrap();
+        }
+        let both = u32::from(POLLIN | POLLOUT);
+        let fds = words(&[0, both, 1, both, 2, u32::from(POLLIN), 7, u32::from(POLLIN)]);
+        let mut context = TestContext {
+            regions: vec![(0x1000, fds), (0x8000, vec![0xaa; 0x20])],
+            ..TestContext::default()
+        };
+        let poll = Request {
+            sends: vec![Buffer {
+                address: 0x1000,
+                size: 0x20,
+            }],
+            receives: vec![Buffer {
+                address: 0x8000,
+                size: 0x20,
+            }],
+            ..request(6, words(&[4, 0]))
+        };
+        let reply = user.invoke(&mut context, &poll).unwrap();
+        assert_eq!(reply.data, words(&[4, 0]));
+        let revents = |events: u16, revents: u16| u32::from(events) | u32::from(revents) << 16;
+        assert_eq!(
+            context.regions[1].1,
+            words(&[
+                0,
+                revents(POLLIN | POLLOUT, POLLOUT),
+                1,
+                revents(POLLIN | POLLOUT, POLLOUT),
+                2,
+                revents(POLLIN, POLLIN),
+                7,
+                revents(POLLIN, POLLNVAL),
+            ])
+        );
+        let reply = user
+            .invoke(&mut context, &request(6, words(&[0, 0])))
+            .unwrap();
+        assert_eq!(reply.data, words(&[u32::MAX, 0]));
     }
 }
