@@ -2719,6 +2719,10 @@ impl Vi2Session {
         let Some(gpu) = crate::metal_gpu::metal_gpu() else {
             return Ok(());
         };
+        // The draws of the frame go to the GPU at its present.
+        gpu.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .flush();
         self.frames += 1;
         let every = std::env::var("SMAC_FRAME_EVERY")
             .ok()

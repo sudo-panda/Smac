@@ -28,7 +28,8 @@
 //! dependence count is 0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
@@ -336,6 +337,9 @@ pub struct Channel {
     /// True after DRAW_INDEX_BUFFER: the draw at END is indexed (Eden
     /// DrawManager, draw_indexed).
     indexed: bool,
+    /// The ID of the ZPASS_PIXEL_CNT sample counter of the channel, made on
+    /// first use.
+    sample_counter: OnceLock<u64>,
     /// The instance of the draw at END: BEGIN INSTANCE_ID (27:26) FIRST
     /// sets it to 0, SUBSEQUENT adds 1, and UNCHANGED keeps it (clc797.h).
     instance: u32,
@@ -364,6 +368,17 @@ const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
 /// SET_BACK_STENCIL_FUNC_REF (MASK and FUNC_MASK follow),
 /// SET_Z_CLEAR_VALUE and SET_STENCIL_CLEAR_VALUE.
 const ZT_A: u32 = 0xfe0 / 4;
+/// SET_SCISSOR_ENABLE(0) of AMPERE_B (clc797.h), in words:
+/// SET_SCISSOR_HORIZONTAL(0) (XMIN 15:0, XMAX 31:16) and
+/// SET_SCISSOR_VERTICAL(0) (YMIN 15:0, YMAX 31:16) follow.
+const SCISSOR_ENABLE: u32 = 0xe00 / 4;
+/// SET_ZPASS_PIXEL_COUNT (ENABLE 0:0) and CLEAR_REPORT_VALUE (TYPE 4:0, 1
+/// ZPASS_PIXEL_CNT) of AMPERE_B (clc797.h), in words, and the REPORT
+/// values of SET_REPORT_SEMAPHORE_D that give the passed samples.
+const ZPASS_PIXEL_COUNT: u32 = 0x1514 / 4;
+const CLEAR_REPORT_VALUE: u32 = 0x1530 / 4;
+const REPORT_ZPASS_PIXEL_CNT: u32 = 0x02;
+const REPORT_ZPASS_PIXEL_CNT64: u32 = 0x15;
 const ZT_SIZE_A: u32 = 0x1228 / 4;
 const ZT_SELECT: u32 = 0x1538 / 4;
 const DEPTH_TEST: u32 = 0x12cc / 4;
@@ -862,6 +877,28 @@ impl Channel {
         }
     }
 
+    /// The ID of the sample counter of the channel.
+    fn sample_counter(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .sample_counter
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The samples that passed the tests since the counter was cleared:
+    /// those that the Metal GPU counts, or 0 for the null GPU, which draws
+    /// no pixels.
+    fn passed_samples(&self) -> u64 {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            return gpu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .samples(self.sample_counter());
+        }
+        0
+    }
+
     /// The depth target of `subchannel`, if SET_ZT_SELECT TARGET_COUNT is
     /// 1: SET_ZT_A/B (address), SET_ZT_FORMAT and SET_ZT_SIZE_A/B
     /// (clc797.h).
@@ -1035,8 +1072,19 @@ impl Channel {
                 }
             })
             .collect();
+        let scissor = (value(SCISSOR_ENABLE) & 1 == 1).then(|| {
+            let (horizontal, vertical) = (value(SCISSOR_ENABLE + 1), value(SCISSOR_ENABLE + 2));
+            [
+                horizontal & 0xffff,
+                horizontal >> 16,
+                vertical & 0xffff,
+                vertical >> 16,
+            ]
+        });
         Ok(DrawState {
             depth: self.depth_state(subchannel),
+            sample_counter: (value(ZPASS_PIXEL_COUNT) & 1 == 1).then(|| self.sample_counter()),
+            scissor,
             topology: value(BEGIN) & 0xffff,
             blends,
             blend_constant: [0, 1, 2, 3].map(|i| float(BLEND_CONST_RED + i)),
@@ -1065,18 +1113,15 @@ impl Channel {
     fn metal_clear(&self, subchannel: usize, value: u32, color: [u32; 4]) -> Result<(), Error> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            // R_ENABLE 2:2 to A_ENABLE 5:5, and MRT_SELECT 9:6.
             let channels = value >> 2 & 0xf;
-            if !matches!(channels, 0 | 0xf) {
-                return Err(Error::Unsupported(format!(
-                    "GPU CLEAR_SURFACE {value:#x}: the Metal GPU clears all four color channels \
-                     or none"
-                )));
-            }
             let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
             let failed = |error| Error::Unsupported(format!("GPU CLEAR_SURFACE: {error}"));
-            if channels == 0xf {
-                let desc = self.color_target(subchannel, value >> 6 & 0xf);
-                gpu.clear(desc, color).map_err(failed)?;
+            let desc = self.color_target(subchannel, value >> 6 & 0xf);
+            match channels {
+                0 => {}
+                0xf => gpu.clear(desc, color).map_err(failed)?,
+                _ => gpu.clear_masked(desc, color, channels).map_err(failed)?,
             }
             // Z_ENABLE 0:0 and STENCIL_ENABLE 1:1.
             if value & 3 != 0
@@ -1208,6 +1253,17 @@ impl Channel {
             (AMPERE_B, END) => {
                 self.metal_draw(subchannel, mappings, memory);
                 self.indexed = false;
+                Ok(())
+            }
+            (AMPERE_B, CLEAR_REPORT_VALUE) => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if value & 0x1f == 1
+                    && let Some(gpu) = crate::metal_gpu::metal_gpu()
+                {
+                    gpu.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reset_samples(self.sample_counter());
+                }
                 Ok(())
             }
             (AMPERE_B, CLEAR_SURFACE) => {
@@ -1669,12 +1725,28 @@ impl Channel {
         let report = operation >> 23 & 0x1f;
         match operation & 3 {
             // RELEASE and REPORT_ONLY write the same report: one word, or
-            // four words of the payload as a u64 and the GPU timestamp
-            // (Eden and Lichii, Maxwell3D::StampQueryResult).
-            0 | 2 if !reduction && report == 0 => {
-                let mut bytes = payload.to_le_bytes().to_vec();
+            // four words of the value as a u64 and the GPU timestamp (Eden
+            // and Lichii, Maxwell3D::StampQueryResult). The value is the
+            // payload, or the passed samples for ZPASS_PIXEL_CNT and
+            // ZPASS_PIXEL_CNT64.
+            0 | 2
+                if !reduction
+                    && matches!(
+                        report,
+                        0 | REPORT_ZPASS_PIXEL_CNT | REPORT_ZPASS_PIXEL_CNT64
+                    ) =>
+            {
+                let value = if report == 0 {
+                    u64::from(payload)
+                } else {
+                    self.passed_samples()
+                };
+                let mut bytes = if one_word {
+                    (value as u32).to_le_bytes().to_vec()
+                } else {
+                    value.to_le_bytes().to_vec()
+                };
                 if !one_word {
-                    bytes.extend_from_slice(&0u32.to_le_bytes());
                     bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
                 }
                 release(mappings, memory, address, &bytes)
@@ -2617,6 +2689,29 @@ mod tests {
         assert_eq!(memory.0[0x1008..0x1010], 614_400_000u64.to_le_bytes());
         // REPORT 1 (a counter) in bits 27:23.
         assert!(report(0x0080_f012).is_err());
+    }
+
+    /// A report semaphore of ZPASS_PIXEL_CNT writes the passed samples,
+    /// which the null GPU, drawing no pixels, counts as 0.
+    #[test]
+    fn a_sample_count_report_of_the_null_gpu_is_0() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CLEAR_REPORT_VALUE, 1),
+            1,
+            header(1, 0, REPORT_SEMAPHORE_A, 4),
+            1,
+            0x1000,
+            7,
+            // RELEASE of REPORT ZPASS_PIXEL_CNT (27:23), one word.
+            0x1000_0000 | REPORT_ZPASS_PIXEL_CNT << 23,
+        ]);
+        memory.0[0x1000..0x1004].copy_from_slice(&[0xff; 4]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 0);
     }
 
     /// Immediate data, non-increasing, increase-once and old headers give

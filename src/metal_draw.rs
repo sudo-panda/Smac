@@ -19,14 +19,13 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLColorWriteMask, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDataType, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLIndexType,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLColorWriteMask, MTLCompareFunction,
+    MTLDataType, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction,
+    MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPipelineColorAttachmentDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLStencilDescriptor, MTLStencilOperation,
-    MTLStoreAction, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLStencilDescriptor,
+    MTLStencilOperation, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
     MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
 };
 
@@ -130,6 +129,12 @@ pub struct DrawState {
     pub blends: Vec<Blend>,
     /// The depth target and its tests, if SET_ZT_SELECT selects one.
     pub depth: Option<DepthState>,
+    /// The sample counter that counts the passed samples of the draw, if
+    /// SET_ZPASS_PIXEL_COUNT enables counting (clc797.h).
+    pub sample_counter: Option<u64>,
+    /// Scissor 0, if it is enabled: XMIN, XMAX, YMIN and YMAX in pixels
+    /// (XMAX and YMAX are not in the rectangle).
+    pub scissor: Option<[u32; 4]>,
     /// SET_BLEND_CONST_RED, _GREEN, _BLUE and _ALPHA.
     pub blend_constant: [f32; 4],
     /// Viewport 0: SET_VIEWPORT_SCALE_X/Y/Z and _OFFSET_X/Y/Z.
@@ -162,6 +167,9 @@ pub(crate) struct DrawCaches {
     programs: HashMap<(u64, u64), Result<std::rc::Rc<Program>, String>>,
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     depth_states: HashMap<DepthKey, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// The addresses of the targets that the textures of the draw being
+    /// made read.
+    sampled_targets: Vec<u64>,
     textures: HashMap<(u64, [u32; 8]), Texture>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// The warnings of skipped draws, each once.
@@ -357,47 +365,25 @@ impl MetalGpu {
             )?,
         ];
         let sampler = self.sampler()?;
-        let targets: Vec<_> = state
-            .targets
-            .iter()
-            .map(|&desc| self.target_texture(desc))
-            .collect::<Result<_, _>>()?;
-
-        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-        for (index, texture) in targets.iter().enumerate() {
-            // SAFETY: Metal has 8 color attachments; SET_CT_SELECT has 8.
-            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
-            attachment.setTexture(Some(texture));
-            attachment.setLoadAction(MTLLoadAction::Load);
-            attachment.setStoreAction(MTLStoreAction::Store);
-        }
         let depth_state = match &state.depth {
-            Some(depth) => {
-                let texture = self.target_texture(depth.target)?;
-                let format = depth.target.pixel_format()?;
-                if crate::metal_gpu::has_depth(format) {
-                    let attachment = pass.depthAttachment();
-                    attachment.setTexture(Some(&texture));
-                    attachment.setLoadAction(MTLLoadAction::Load);
-                    attachment.setStoreAction(MTLStoreAction::Store);
-                }
-                if crate::metal_gpu::has_stencil(format) {
-                    let attachment = pass.stencilAttachment();
-                    attachment.setTexture(Some(&texture));
-                    attachment.setLoadAction(MTLLoadAction::Load);
-                    attachment.setStoreAction(MTLStoreAction::Store);
-                }
-                Some(self.depth_stencil_state(depth)?)
-            }
+            Some(depth) => Some(self.depth_stencil_state(depth)?),
             None => None,
         };
-        let buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error("no command buffer"))?;
-        let encoder = buffer
-            .renderCommandEncoderWithDescriptor(&pass)
-            .ok_or_else(|| error("no render command encoder"))?;
+        // A draw that reads a target of the open pass needs a new pass:
+        // Metal does not order a read of an attachment after the draws of
+        // its own pass.
+        let depth_target = state.depth.map(|depth| depth.target);
+        let sampled = std::mem::take(&mut self.draw_caches.sampled_targets);
+        if sampled.iter().any(|&address| {
+            state
+                .targets
+                .iter()
+                .chain(&depth_target)
+                .any(|target| target.address == address)
+        }) {
+            self.end_pass();
+        }
+        let encoder = self.render_pass(&state.targets, depth_target, state.sample_counter)?;
         encoder.setRenderPipelineState(&pipeline);
         if let Some(depth_state) = &depth_state {
             encoder.setDepthStencilState(Some(depth_state));
@@ -426,6 +412,36 @@ impl MetalGpu {
         });
         let [red, green, blue, alpha] = state.blend_constant;
         encoder.setBlendColorRed_green_blue_alpha(red, green, blue, alpha);
+        if let Some([x_min, x_max, y_min, y_max]) = state.scissor {
+            // Metal needs the rectangle inside the targets.
+            let (width, height) = state
+                .targets
+                .iter()
+                .chain(state.depth.as_ref().map(|depth| &depth.target))
+                .fold((u32::MAX, u32::MAX), |(w, h), target| {
+                    (w.min(target.width), h.min(target.height))
+                });
+            let (x0, x1) = (x_min.min(width), x_max.min(width));
+            let (y0, y1) = (y_min.min(height), y_max.min(height));
+            if x1 <= x0 || y1 <= y0 {
+                return Ok(());
+            }
+            encoder.setScissorRect(MTLScissorRect {
+                x: x0 as usize,
+                y: y0 as usize,
+                width: (x1 - x0) as usize,
+                height: (y1 - y0) as usize,
+            });
+        } else {
+            // The pass keeps the rectangle of its last draw.
+            let target = state.targets[0];
+            encoder.setScissorRect(MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: target.width as usize,
+                height: target.height as usize,
+            });
+        }
         let mut keep = Vec::new();
         for (stage, program, constant_buffers) in [
             (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
@@ -576,9 +592,7 @@ impl MetalGpu {
                 keep.push(data);
             }
         }
-        encoder.endEncoding();
-        buffer.commit();
-        drop(keep);
+        self.end_draw(keep);
         Ok(())
     }
 
@@ -913,7 +927,10 @@ impl MetalGpu {
     ) -> Result<Texture, RenderError> {
         let header = TextureHeader::decode(words).map_err(error)?;
         let texture = match self.target_at(header.address) {
-            Some(texture) => texture,
+            Some(texture) => {
+                self.draw_caches.sampled_targets.push(header.address);
+                texture
+            }
             None => self.uploaded_texture(&header, words, read)?,
         };
         texture_view(&texture, &header, array)
@@ -1375,6 +1392,15 @@ mod tests {
         blend: Blend,
         depth: Option<DepthState>,
     ) -> Vec<u8> {
+        draw(gpu, rgba, |state| {
+            state.blends = vec![blend];
+            state.depth = depth;
+        })
+    }
+
+    /// Draws as `draw_color` does, with opaque writes, no depth target, and
+    /// the state that `edit` changes.
+    fn draw(gpu: &mut MetalGpu, rgba: [f32; 4], edit: impl FnOnce(&mut DrawState)) -> Vec<u8> {
         // The vertex program at 0x1000, the pixel program at 0x2000, and
         // three vertices of a position and an attribute at 0x3000.
         let mut memory = vec![0_u8; 0x4000];
@@ -1423,8 +1449,10 @@ mod tests {
             attributes,
             streams,
             texture_headers: 0,
-            blends: vec![blend],
-            depth,
+            blends: vec![OPAQUE],
+            depth: None,
+            scissor: None,
+            sample_counter: None,
             blend_constant: [0.0; 4],
         };
         let mut read = |address: u64, bytes: &mut [u8]| {
@@ -1437,6 +1465,8 @@ mod tests {
                 None => false,
             }
         };
+        let mut state = state;
+        edit(&mut state);
         gpu.draw(&state, &mut read).unwrap();
         let (width, height, pixels) = gpu.read_rgba(target.address).unwrap().unwrap();
         assert_eq!((width, height), (8, 4));
@@ -1526,6 +1556,38 @@ mod tests {
             let pixels = draw_color(&mut gpu, [0.0, 1.0, 0.0, 1.0], OPAQUE, Some(less));
             assert_eq!(one_color(&pixels), expected, "depth {clear}");
         }
+    }
+
+    /// A scissor of the left half keeps the right half red; a masked clear
+    /// of green on red gives yellow; a draw with a sample counter counts
+    /// the samples that passed, and a reset sets the count to 0.
+    #[test]
+    fn scissors_masked_clears_and_sample_counts() {
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+        gpu.clear(TARGET, red).unwrap();
+        let pixels = draw(&mut gpu, [0.0, 1.0, 0.0, 1.0], |state| {
+            state.scissor = Some([0, 4, 0, 4]);
+            state.sample_counter = Some(7);
+        });
+        for (i, pixel) in pixels.chunks(4).enumerate() {
+            let expected = if i % 8 < 4 {
+                [0, 0xff, 0, 0xff]
+            } else {
+                [0xff, 0, 0, 0xff]
+            };
+            assert_eq!(pixel, expected, "pixel {i}");
+        }
+        assert_eq!(gpu.samples(7), 16);
+        gpu.reset_samples(7);
+        assert_eq!(gpu.samples(7), 0);
+        let green = [0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits);
+        gpu.clear(TARGET, red).unwrap();
+        gpu.clear_masked(TARGET, green, 0b0010).unwrap();
+        let (_, _, pixels) = gpu.read_rgba(TARGET.address).unwrap().unwrap();
+        assert_eq!(one_color(&pixels), [0xff, 0xff, 0, 0xff]);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and

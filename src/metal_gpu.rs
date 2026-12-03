@@ -20,16 +20,48 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage, MTLVisibilityResultMode,
 };
 
 use crate::renderer::{RenderError, read_texture};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+pub(crate) type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
+
+/// The number of draws after which a batch goes to the GPU without a
+/// present, so that the GPU starts on long frames.
+const FLUSH_DRAWS: u32 = 512;
+
+/// The number of draws that count passed samples in one render pass: the
+/// u64 slots of its visibility result buffer.
+const VISIBILITY_SLOTS: usize = 256;
+
+/// The render pass that is open: its color and depth targets, its
+/// encoder, and its visibility result buffer with the next free slot, if
+/// it has one.
+struct Pass {
+    targets: Vec<TargetDesc>,
+    depth: Option<TargetDesc>,
+    encoder: Encoder,
+    visibility: Option<(Buffer, usize)>,
+}
+
+/// The commands that have not gone to the GPU: one command buffer, the
+/// render pass that is open in it, and the buffers that the commands read.
+#[derive(Default)]
+struct Batch {
+    buffer: Option<CommandBuffer>,
+    pass: Option<Pass>,
+    keep: Vec<Buffer>,
+    draws: u32,
+}
 
 /// The renderer of the run, if `SMAC_METAL_GPU=1` turns it on and a Metal
 /// device exists.
@@ -157,14 +189,39 @@ fragment float4 copy_fragment(Vertex in [[stage_in]], texture2d<float> source [[
     constexpr sampler nearest(filter::nearest);
     return source.sample(nearest, in.uv);
 }
+
+// A triangle over the whole target in one color, for clears of some
+// channels.
+vertex float4 clear_vertex(uint id [[vertex_id]]) {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * 2 - 1, 0, 1);
+}
+
+fragment float4 clear_fragment(constant float4& color [[buffer(0)]]) {
+    return color;
+}
 "#;
 
 pub struct MetalGpu {
     pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     copy: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    /// The pipelines of clears of some channels, by pixel format and
+    /// channel mask.
+    masked_clears: HashMap<(usize, u32), Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     targets: HashMap<u64, Target>,
     pub(crate) draw_caches: crate::metal_draw::DrawCaches,
+    batch: Batch,
+    /// The batches on the GPU, with the buffers that they read, until they
+    /// complete.
+    in_flight: Vec<(CommandBuffer, Vec<Buffer>)>,
+    /// The passed samples of each sample counter since its reset, without
+    /// those of `pending_samples`.
+    samples: HashMap<u64, u64>,
+    /// The visibility result slots of draws whose samples are not in
+    /// `samples` yet: the buffer, the slot and the counter.
+    pending_samples: Vec<(Buffer, usize, u64)>,
 }
 
 // SAFETY: Metal devices, command queues, pipeline states and textures can
@@ -205,8 +262,14 @@ impl MetalGpu {
             device,
             queue,
             copy,
+            library,
+            masked_clears: HashMap::new(),
             targets: HashMap::new(),
             draw_caches: Default::default(),
+            batch: Batch::default(),
+            in_flight: Vec::new(),
+            samples: HashMap::new(),
+            pending_samples: Vec::new(),
         })
     }
 
@@ -308,11 +371,6 @@ impl MetalGpu {
         Ok(texture)
     }
 
-    /// The texture of the color target `desc`, for a draw.
-    pub(crate) fn target_texture(&mut self, desc: TargetDesc) -> Result<Texture, RenderError> {
-        self.target(desc)
-    }
-
     /// The texture of the color target `desc`: the texture at its address,
     /// or a new one if the address has none, or one of another size or
     /// format.
@@ -334,6 +392,193 @@ impl MetalGpu {
         Ok(texture)
     }
 
+    /// The command buffer of the batch.
+    fn command_buffer(&mut self) -> Result<CommandBuffer, RenderError> {
+        if let Some(buffer) = &self.batch.buffer {
+            return Ok(buffer.clone());
+        }
+        let buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| error("no command buffer"))?;
+        self.batch.buffer = Some(buffer.clone());
+        Ok(buffer)
+    }
+
+    /// Ends the render pass of the batch, if one is open.
+    pub(crate) fn end_pass(&mut self) {
+        if let Some(pass) = self.batch.pass.take() {
+            pass.encoder.endEncoding();
+        }
+    }
+
+    /// The render encoder of a pass with the color targets `targets` and
+    /// the depth target `depth`: the open pass if it has these targets, or
+    /// a new one that loads and stores them. If `counter` is given, the
+    /// next draw counts its passed samples for that sample counter.
+    pub(crate) fn render_pass(
+        &mut self,
+        targets: &[TargetDesc],
+        depth: Option<TargetDesc>,
+        counter: Option<u64>,
+    ) -> Result<Encoder, RenderError> {
+        let reuse = self.batch.pass.as_ref().is_some_and(|pass| {
+            pass.targets == targets
+                && pass.depth == depth
+                && (counter.is_none()
+                    || pass
+                        .visibility
+                        .as_ref()
+                        .is_some_and(|(_, next)| *next < VISIBILITY_SLOTS))
+        });
+        if !reuse {
+            self.open_pass(targets, depth, counter.is_some())?;
+        }
+        let pass = self.batch.pass.as_mut().expect("a pass is open");
+        if let Some(counter) = counter {
+            let (buffer, next) = pass.visibility.as_mut().expect("the pass counts");
+            pass.encoder
+                .setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *next * 8);
+            self.pending_samples.push((buffer.clone(), *next, counter));
+            *next += 1;
+        } else if pass.visibility.is_some() {
+            pass.encoder
+                .setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
+        }
+        Ok(pass.encoder.clone())
+    }
+
+    /// Opens a pass with the color targets `targets` and the depth target
+    /// `depth`, which load and store, and with a visibility result buffer
+    /// if `counts`.
+    fn open_pass(
+        &mut self,
+        targets: &[TargetDesc],
+        depth: Option<TargetDesc>,
+        counts: bool,
+    ) -> Result<(), RenderError> {
+        self.end_pass();
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        for (index, &desc) in targets.iter().enumerate() {
+            let texture = self.target(desc)?;
+            // SAFETY: Metal has 8 color attachments; SET_CT_SELECT has 8.
+            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+            attachment.setTexture(Some(&texture));
+            attachment.setLoadAction(MTLLoadAction::Load);
+            attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        if let Some(desc) = depth {
+            let texture = self.target(desc)?;
+            let format = desc.pixel_format()?;
+            if has_depth(format) {
+                let attachment = pass.depthAttachment();
+                attachment.setTexture(Some(&texture));
+                attachment.setLoadAction(MTLLoadAction::Load);
+                attachment.setStoreAction(MTLStoreAction::Store);
+            }
+            if has_stencil(format) {
+                let attachment = pass.stencilAttachment();
+                attachment.setTexture(Some(&texture));
+                attachment.setLoadAction(MTLLoadAction::Load);
+                attachment.setStoreAction(MTLStoreAction::Store);
+            }
+        }
+        let visibility = if counts {
+            let buffer = self
+                .device
+                .newBufferWithLength_options(
+                    VISIBILITY_SLOTS * 8,
+                    MTLResourceOptions::StorageModeShared,
+                )
+                .ok_or_else(|| error("no visibility result buffer"))?;
+            pass.setVisibilityResultBuffer(Some(&buffer));
+            Some((buffer, 0))
+        } else {
+            None
+        };
+        let encoder = self
+            .command_buffer()?
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        self.batch.pass = Some(Pass {
+            targets: targets.to_vec(),
+            depth,
+            encoder,
+            visibility,
+        });
+        Ok(())
+    }
+
+    /// The samples that passed the tests in the draws of sample counter
+    /// `counter` since its reset (the ZPASS_PIXEL_CNT reports of clc797.h).
+    /// It waits for the GPU.
+    pub fn samples(&mut self, counter: u64) -> u64 {
+        self.flush();
+        if let Some((buffer, _)) = self.in_flight.last() {
+            buffer.waitUntilCompleted();
+        }
+        let mut total = self.samples.get(&counter).copied().unwrap_or(0);
+        self.pending_samples.retain(|(buffer, slot, owner)| {
+            if *owner != counter {
+                return true;
+            }
+            // SAFETY: the GPU has completed the pass of the shared buffer,
+            // which has VISIBILITY_SLOTS u64s.
+            let value = unsafe { *buffer.contents().cast::<u64>().as_ptr().add(*slot) };
+            total += value;
+            false
+        });
+        self.samples.insert(counter, total);
+        total
+    }
+
+    /// Sets sample counter `counter` to 0 (CLEAR_REPORT_VALUE with TYPE
+    /// ZPASS_PIXEL_CNT): the draws before it no longer count.
+    pub fn reset_samples(&mut self, counter: u64) {
+        self.pending_samples
+            .retain(|(_, _, owner)| *owner != counter);
+        self.samples.insert(counter, 0);
+    }
+
+    /// Ends a draw of the batch: keeps `buffers` until the GPU has run
+    /// the batch, and sends the batch after `FLUSH_DRAWS` draws.
+    pub(crate) fn end_draw(&mut self, buffers: Vec<Buffer>) {
+        self.batch.keep.extend(buffers);
+        self.batch.draws += 1;
+        if self.batch.draws >= FLUSH_DRAWS {
+            self.flush();
+        }
+    }
+
+    /// Sends the batch to the GPU.
+    pub fn flush(&mut self) {
+        self.end_pass();
+        if let Some(buffer) = self.batch.buffer.take() {
+            buffer.commit();
+            self.in_flight
+                .push((buffer, std::mem::take(&mut self.batch.keep)));
+        }
+        self.batch.draws = 0;
+        self.in_flight.retain(|(buffer, _)| {
+            !matches!(
+                buffer.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+    }
+
+    /// Runs a pass that only loads or clears the attachments of `pass`, in
+    /// the batch.
+    fn run_clear_pass(&mut self, pass: &MTLRenderPassDescriptor) -> Result<(), RenderError> {
+        self.end_pass();
+        let encoder = self
+            .command_buffer()?
+            .renderCommandEncoderWithDescriptor(pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        encoder.endEncoding();
+        Ok(())
+    }
+
     /// Clears the color target `desc` to `color`, the four u32s of
     /// SET_COLOR_CLEAR_VALUE, which hold floats for the float and
     /// normalized formats that Smac has.
@@ -352,15 +597,85 @@ impl MetalGpu {
             alpha,
         });
         attachment.setStoreAction(MTLStoreAction::Store);
-        let buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error("no command buffer"))?;
-        let encoder = buffer
+        self.run_clear_pass(&pass)
+    }
+
+    /// Clears the channels of `mask` (CLEAR_SURFACE R_ENABLE to A_ENABLE in
+    /// bits 0 to 3) of the color target `desc` to `color`, as `clear`
+    /// does, with a draw whose write mask keeps the other channels.
+    pub fn clear_masked(
+        &mut self,
+        desc: TargetDesc,
+        color: [u32; 4],
+        mask: u32,
+    ) -> Result<(), RenderError> {
+        let texture = self.target(desc)?;
+        let format = desc.pixel_format()?;
+        let pipeline = match self.masked_clears.get(&(format.0, mask)) {
+            Some(pipeline) => pipeline.clone(),
+            None => {
+                let function = |name: &str| {
+                    self.library
+                        .newFunctionWithName(&NSString::from_str(name))
+                        .ok_or_else(|| error(format!("no shader {name}")))
+                };
+                let descriptor = MTLRenderPipelineDescriptor::new();
+                let (vertex, fragment) = (function("clear_vertex")?, function("clear_fragment")?);
+                descriptor.setVertexFunction(Some(&vertex));
+                descriptor.setFragmentFunction(Some(&fragment));
+                // SAFETY: index 0 is within the 8 color attachments.
+                let attachment =
+                    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+                attachment.setPixelFormat(format);
+                let mut write = MTLColorWriteMask::None;
+                for (bit, channel) in [
+                    MTLColorWriteMask::Red,
+                    MTLColorWriteMask::Green,
+                    MTLColorWriteMask::Blue,
+                    MTLColorWriteMask::Alpha,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if mask >> bit & 1 == 1 {
+                        write |= channel;
+                    }
+                }
+                attachment.setWriteMask(write);
+                let pipeline = self
+                    .device
+                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .map_err(|e| {
+                        error(format!("the clear pipeline: {}", e.localizedDescription()))
+                    })?;
+                self.masked_clears
+                    .insert((format.0, mask), pipeline.clone());
+                pipeline
+            }
+        };
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        // SAFETY: index 0 is within the 8 color attachments of a pass.
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(&texture));
+        attachment.setLoadAction(MTLLoadAction::Load);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        self.end_pass();
+        let encoder = self
+            .command_buffer()?
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| error("no render command encoder"))?;
+        encoder.setRenderPipelineState(&pipeline);
+        let color = color.map(f32::from_bits);
+        // SAFETY: 16 bytes, the float4 of `clear_fragment`.
+        unsafe {
+            encoder.setFragmentBytes_length_atIndex(
+                std::ptr::NonNull::from(&color).cast(),
+                std::mem::size_of_val(&color),
+                0,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
         encoder.endEncoding();
-        buffer.commit();
         Ok(())
     }
 
@@ -398,16 +713,7 @@ impl MetalGpu {
             attachment.setClearStencil(stencil.unwrap_or(0));
             attachment.setStoreAction(MTLStoreAction::Store);
         }
-        let buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error("no command buffer"))?;
-        let encoder = buffer
-            .renderCommandEncoderWithDescriptor(&pass)
-            .ok_or_else(|| error("no render command encoder"))?;
-        encoder.endEncoding();
-        buffer.commit();
-        Ok(())
+        self.run_clear_pass(&pass)
     }
 
     /// The pixels of the color target at `address` as RGBA8 rows, with its
@@ -419,8 +725,11 @@ impl MetalGpu {
         if target.desc.depth {
             return Err(error(format!("a read of the depth target at {address:#x}")));
         }
-        let (width, height) = (target.desc.width, target.desc.height);
-        let source = target.texture.clone();
+        let target_texture = target.texture.clone();
+        let target_desc = target.desc;
+        self.flush();
+        let (width, height) = (target_desc.width, target_desc.height);
+        let source = target_texture;
         let copy = self.new_texture(
             MTLPixelFormat::RGBA8Unorm,
             width,
@@ -486,5 +795,12 @@ mod tests {
             assert_eq!(pixel[2..], [0, 0xff]);
         }
         assert!(gpu.read_rgba(0x2_0000_0000).unwrap().is_none());
+        // A clear of green and alpha keeps red and blue.
+        let color = [0.0f32, 1.0, 1.0, 0.0].map(f32::to_bits);
+        gpu.clear_masked(desc, color, /* mask= */ 0b1010).unwrap();
+        let (_, _, pixels) = gpu.read_rgba(desc.address).unwrap().unwrap();
+        for pixel in pixels.chunks(4) {
+            assert_eq!(pixel, [0xff, 0xff, 0, 0]);
+        }
     }
 }
