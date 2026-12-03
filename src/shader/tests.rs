@@ -283,6 +283,14 @@ fn pixel_gather() -> Vec<u8> {
                 .set(0, 12, 0xb66)
                 .bit(60, false)
                 .set(87, 90, 1),
+            // SHFL.BFLY PT, R30, R4, 0x1, 0x1c03 (a quad swap).
+            Builder::new(0xf89)
+                .set(16, 24, r(30))
+                .set(24, 32, r(4))
+                .set(40, 53, 0x1c03)
+                .set(53, 58, 1)
+                .set(58, 60, 3)
+                .set(81, 84, 7),
             // IMAD.X R28, R4, R5, ~R6, P0.
             alu(0x024, 1, 28, 4)
                 .set(32, 40, r(5))
@@ -674,6 +682,8 @@ fn gathers_offsets_and_the_new_memory_forms() {
         "float4 t = t1.sample(s1, float2(smac_f(r4), smac_f(r5)));",
         "float4 t = t0.read(uint2(r4, r5), 0u);",
         "r28 = (r4 * r5 + ~r6 + (p0 ? 1u : 0u));",
+        "uint v = quad_shuffle(r4, ushort(ok ? j : lane));",
+        "uint smac_quad_lane [[thread_index_in_quadgroup]]",
     ] {
         assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
     }

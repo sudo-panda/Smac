@@ -218,6 +218,10 @@ struct Emitter<'a> {
     attributes: BTreeSet<u8>,
     vertex_id: bool,
     instance_id: bool,
+    /// Whether the pixel function reads its lane in the SIMD group or in
+    /// the quad.
+    simd_lane: bool,
+    quad_lane: bool,
     varyings_out: BTreeSet<u8>,
     point_size: bool,
     varyings_in: BTreeMap<u8, Varying>,
@@ -255,6 +259,8 @@ impl<'a> Emitter<'a> {
             attributes: BTreeSet::new(),
             vertex_id: false,
             instance_id: false,
+            simd_lane: false,
+            quad_lane: false,
             varyings_out: BTreeSet::new(),
             point_size: header.point_size_out,
             varyings_in: BTreeMap::new(),
@@ -676,6 +682,62 @@ impl<'a> Emitter<'a> {
                 if let Some(d) = self.pred_dst(dsts[1]) {
                     out.push(format!("{d} = {};", bool_op(*op, "!c", "acc")));
                 }
+            }
+            Op::Shfl {
+                dst,
+                src,
+                lane,
+                c,
+                mode,
+                in_bounds,
+            } => {
+                if self.stage != Stage::Pixel {
+                    return Err("SHFL outside the pixel stage".into());
+                }
+                // A segment of at most a quad (segment mask 28..31 with all
+                // of bits 2..4) reads the quad, where Metal keeps the
+                // helper lanes; others read the SIMD group.
+                let quad = matches!(c.operand, Operand::Imm(c) if (c >> 8) & 0x1c == 0x1c);
+                let (id, shuffle) = if quad {
+                    self.quad_lane = true;
+                    ("smac_quad_lane", "quad_shuffle")
+                } else {
+                    self.simd_lane = true;
+                    ("smac_simd_lane", "simd_shuffle")
+                };
+                let (b, c) = (self.int(lane)?, self.int(c)?);
+                let src = self.reg(*src);
+                out.push(format!("uint lane = {id};"));
+                out.push(format!(
+                    "uint clamp = {c} & 0x1fu, segment = ({c} >> 8) & 0x1fu;"
+                ));
+                out.push("uint low = lane & segment, high = low | (clamp & ~segment);".into());
+                // The source lane and its bounds, as PTX shfl defines them.
+                let (j, ok) = match mode {
+                    0 => (format!("low | ({b} & ~segment)"), "j <= high"),
+                    1 => (format!("lane - {b}"), "int(j) >= int(high)"),
+                    2 => (format!("lane + {b}"), "j <= high"),
+                    _ => (format!("lane ^ {b}"), "j <= high"),
+                };
+                out.push(format!("uint j = {j};"));
+                out.push(format!("bool ok = {ok};"));
+                out.push(format!("uint v = {shuffle}({src}, ushort(ok ? j : lane));"));
+                self.assign(&mut out, *dst, "v".into());
+                if let Some(p) = self.pred_dst(*in_bounds) {
+                    out.push(format!("{p} = ok;"));
+                }
+            }
+            Op::S2r { dst, index } => {
+                // NAK_SV_LANE_ID 0: the lane in the SIMD group, which only
+                // pixel functions have in Metal.
+                let v = match index {
+                    0 if self.stage == Stage::Pixel => {
+                        self.simd_lane = true;
+                        "smac_simd_lane".to_string()
+                    }
+                    other => return Err(format!("S2R of special register {other:#x}")),
+                };
+                self.assign(&mut out, *dst, v);
             }
             Op::Plop3 { dsts, srcs, luts } => {
                 let [a, b, c] = srcs.map(|p| self.pred(p));
@@ -1774,6 +1836,12 @@ fn finish(mut e: Emitter<'_>, body: String, dispatch: bool, code: &Code) -> Tran
         }
     } else {
         params.push("SmacFragmentIn in [[stage_in]]".into());
+        if e.simd_lane {
+            params.push("uint smac_simd_lane [[thread_index_in_simdgroup]]".into());
+        }
+        if e.quad_lane {
+            params.push("uint smac_quad_lane [[thread_index_in_quadgroup]]".into());
+        }
     }
     let constant_buffers: Vec<u32> = e.cbufs.iter().map(|&i| u32::from(i)).collect();
     for (slot, index) in e.cbufs.iter().enumerate() {

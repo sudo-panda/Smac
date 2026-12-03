@@ -419,6 +419,22 @@ pub enum Op {
         acc: Pred,
         low: Option<Pred>,
     },
+    /// SHFL: `src` from the lane that `mode` (0 IDX, 1 UP, 2 DOWN, 3 BFLY)
+    /// picks with `lane` and the clamp and segment mask `c`;
+    /// `in_bounds` is whether that lane is in the segment.
+    Shfl {
+        dst: Reg,
+        src: Reg,
+        lane: Src,
+        c: Src,
+        mode: u8,
+        in_bounds: Pred,
+    },
+    /// S2R: the special register `index` (NAK `nak_private.h`, NAK_SV_*).
+    S2r {
+        dst: Reg,
+        index: u8,
+    },
     /// PLOP3: each destination is its lookup table of the three sources
     /// (bit index a * 4 + b * 2 + c, as LOP3).
     Plop3 {
@@ -1291,6 +1307,40 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
             word.ignore(16, 105);
             Op::Nop
         }
+        // SHFL: NAK `OpShfl`, lines 2562 to 2620: the lane at 53..58
+        // (0x989, 0xf89) or a register at 32..40 (0x389, 0x589), the mask
+        // at 40..53 (0x589, 0xf89) or a register at 64..72 (0x389, 0x989),
+        // the mode at 58..60 and the in-bounds predicate at 81..84.
+        0x389 | 0x589 | 0x989 | 0xf89 => {
+            let dst = dst(word);
+            let src = gpr(word, 24);
+            let register = |word: &mut Word, start: u32| Src::plain(Operand::Reg(gpr(word, start)));
+            let lane = if matches!(opcode, 0x989 | 0xf89) {
+                Src::plain(Operand::Imm(word.field(53, 58) as u32))
+            } else {
+                register(word, 32)
+            };
+            let c = if matches!(opcode, 0x589 | 0xf89) {
+                Src::plain(Operand::Imm(word.field(40, 53) as u32))
+            } else {
+                register(word, 64)
+            };
+            let mode = word.field(58, 60) as u8;
+            let in_bounds = pred_dst(word, 81, false);
+            Op::Shfl {
+                dst,
+                src,
+                lane,
+                c,
+                mode,
+                in_bounds,
+            }
+        }
+        // S2R: NAK `OpS2R`, lines 4408 to 4423 (the register at 72..80).
+        0x919 => Op::S2r {
+            dst: dst(word),
+            index: word.field(72, 80) as u8,
+        },
         // PLOP3: NAK `OpPLop3`, lines 2640 to 2690: sources at 87..90,
         // 77..80 and 68..71 (a uniform predicate if bit 67), the tables at
         // 64..67 with 72..77 and at 16..24, destinations at 81 and 84.
