@@ -13,7 +13,7 @@
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::RESULT_SUCCESS;
-use crate::service::{Command, Context, Service};
+use crate::service::{Command, Context, Service, undocumented};
 
 /// The names of the services: `Client<N>` is `NAMES[N]`.
 pub const NAMES: [&str; 2] = ["bsd:s", "bsd:u"];
@@ -40,6 +40,14 @@ impl<const N: usize> Client<N> {
     fn start_monitoring(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
+
+    /// Command 36 ([18.0.0+]): Switchbrew gives no name and no arguments.
+    /// Lichii and Eglantine call it RegisterClientSwitch2: 16 bytes of input
+    /// and the PID, and an s32 errno of 0, as RegisterClient gives
+    /// (sockets/bsd.cpp).
+    fn unknown_36(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "bsd 36", 0i32.to_le_bytes().to_vec())
+    }
 }
 
 impl<const N: usize> Service for Client<N> {
@@ -54,6 +62,11 @@ impl<const N: usize> Service for Client<N> {
             id: 1,
             name: "StartMonitoring",
             handler: Self::start_monitoring,
+        },
+        Command {
+            id: 36,
+            name: "36",
+            handler: Self::unknown_36,
         },
     ];
 }
@@ -71,6 +84,19 @@ mod tests {
             data,
             ..Request::default()
         }
+    }
+
+    /// Command 36 gives the errno 0 with a warning, as Lichii and
+    /// Eglantine answer it.
+    #[test]
+    fn command_36_gives_errno_0_with_a_warning() {
+        let mut context = TestContext::default();
+        let reply = Client::<1>
+            .invoke(&mut context, &request(36, vec![0; 0x10]))
+            .unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, 0i32.to_le_bytes());
+        assert_eq!(context.warnings.len(), 1);
     }
 
     /// RegisterClient gives the errno 0; StartMonitoring gives success;
