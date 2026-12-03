@@ -14,12 +14,16 @@
 //! sockets exist but send and receive nothing. The errno values are those
 //! of Linux, as in Eden (sockets.h, Errno) and Ryujinx (LinuxError.cs).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::event::EventId;
 
 use crate::hv::Error;
 use crate::ipc::{Reply, Request, auto_select};
 use crate::kernel::RESULT_SUCCESS;
-use crate::service::{Command, Context, Service, undocumented};
+use crate::service::{Command, Context, Deferral, Service, undocumented};
 
 /// The names of the services: `Client<N>` is `NAMES[N]`.
 pub const NAMES: [&str; 2] = ["bsd:s", "bsd:u"];
@@ -29,6 +33,10 @@ const ENOTCONN: u32 = 107;
 
 /// The Linux errno EBADF (Eden sockets.h, Errno::BADF).
 const EBADF: u32 = 9;
+
+/// The Linux errnos EAGAIN and EINVAL (Eden sockets.h, Errno).
+const EAGAIN: u32 = 11;
+const EINVAL: u32 = 22;
 
 /// The Linux errno EMFILE (Eden sockets.h, Errno::MFILE).
 const EMFILE: u32 = 24;
@@ -73,9 +81,14 @@ const PROTOCOLS: [u32; 3] = [0, 6, 17];
 enum Descriptor {
     /// A socket, with no host socket.
     Socket { kind: u32, protocol: u32 },
-    /// An eventfd: its counter and its EventFdFlags (1 semaphore, 4
-    /// nonblocking; Lichii sockets/bsd.cpp, EventFdState).
-    EventFd { counter: u64, flags: u32 },
+    /// An eventfd: its counter, its EventFdFlags (1 semaphore, 4
+    /// nonblocking; Lichii sockets/bsd.cpp, EventFdState), and the event
+    /// that each change of the counter signals, for the requests that wait.
+    EventFd {
+        counter: u64,
+        flags: u32,
+        event: EventId,
+    },
 }
 
 /// The file descriptors of the process, which all sessions share: slot
@@ -105,9 +118,11 @@ pub fn register(registry: &mut crate::service::Registry) {
     let system = sockets.clone();
     registry.register_with(move || Client::<0> {
         sockets: system.clone(),
+        poll_deadlines: BTreeMap::new(),
     });
     registry.register_with(move || Client::<1> {
         sockets: sockets.clone(),
+        poll_deadlines: BTreeMap::new(),
     });
 }
 
@@ -124,6 +139,9 @@ fn result(value: i32, errno: u32) -> Reply {
 /// One of the services of `NAMES` (IClient).
 pub struct Client<const N: usize> {
     sockets: Sockets,
+    /// The deadline of the Poll that each thread waits in, none for a poll
+    /// without a timeout.
+    poll_deadlines: BTreeMap<u64, Option<Instant>>,
 }
 
 impl<const N: usize> Client<N> {
@@ -198,7 +216,15 @@ impl<const N: usize> Client<N> {
                  does"
             ));
         }
-        Ok(open(&self.sockets, Descriptor::EventFd { counter, flags }))
+        let event = context.create_event();
+        Ok(open(
+            &self.sockets,
+            Descriptor::EventFd {
+                counter,
+                flags,
+                event,
+            },
+        ))
     }
 
     /// Poll (6): takes an s32 count of PollFDs (an s32 fd, a u16 events
@@ -210,9 +236,12 @@ impl<const N: usize> Client<N> {
     /// Sockets of Smac can always send and never receive. An eventfd can be
     /// read while its counter is not 0, and written while it is below its
     /// largest value. A file descriptor that is not open gives POLLNVAL.
-    /// Smac cannot keep a request waiting, so a poll that would wait
-    /// gives 0 at once, as if its timeout passed.
+    /// A poll with no PollFD ready waits until an eventfd that it polls
+    /// changes or its timeout passes; a negative timeout waits with no
+    /// limit.
     fn poll(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let now = Instant::now();
+        let timeout = request.bytes::<4>(4).map(i32::from_le_bytes).unwrap_or(0);
         let Some(count) = request.bytes::<4>(0).map(i32::from_le_bytes) else {
             return Err(Error::Unsupported(format!(
                 "bsd Poll with {} bytes of input",
@@ -238,6 +267,7 @@ impl<const N: usize> Client<N> {
         context.read(input.address, &mut fds)?;
         let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ready = 0;
+        let mut wake_events = Vec::new();
         for fd in fds.as_chunks_mut::<8>().0 {
             let number = i32::from_le_bytes(fd[0..4].try_into().unwrap());
             let events = u16::from_le_bytes([fd[4], fd[5]]);
@@ -247,7 +277,8 @@ impl<const N: usize> Client<N> {
             let revents = match descriptor {
                 None => POLLNVAL,
                 Some(Descriptor::Socket { .. }) => events & POLLOUT,
-                Some(Descriptor::EventFd { counter, .. }) => {
+                Some(Descriptor::EventFd { counter, event, .. }) => {
+                    wake_events.push(event);
                     let readable = if counter > 0 { POLLIN } else { 0 };
                     let writable = if counter < EVENT_FD_MAX { POLLOUT } else { 0 };
                     events & (readable | writable)
@@ -257,8 +288,129 @@ impl<const N: usize> Client<N> {
             ready += i32::from(revents != 0);
         }
         drop(sockets);
+        let thread = context.thread();
+        if ready == 0 && timeout != 0 {
+            let deadline = *self.poll_deadlines.entry(thread).or_insert_with(|| {
+                (timeout > 0).then(|| now + Duration::from_millis(timeout as u64))
+            });
+            if deadline.is_none_or(|deadline| now < deadline) {
+                for &event in &wake_events {
+                    context.clear_event(event);
+                }
+                context.defer(Deferral {
+                    until: deadline,
+                    events: wake_events,
+                })?;
+                return Ok(Reply::default());
+            }
+        }
+        self.poll_deadlines.remove(&thread);
         context.write(output.address, &fds)?;
         Ok(result(ready, 0))
+    }
+
+    /// Write (24): takes an s32 file descriptor and the bytes in an input
+    /// buffer (type 0x21), and gives the s32 count of bytes written and a
+    /// u32 errno (Switchbrew Sockets_services; Eden bsd.cpp, Write). An
+    /// eventfd adds the u64 of the bytes to its counter, as Lichii does
+    /// (EventFdState::Write): EINVAL for fewer than 8 bytes or the largest
+    /// u64, EAGAIN for a counter that would pass its largest value.
+    fn write(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let fd = request.bytes::<4>(0).map(i32::from_le_bytes);
+        let buffer = auto_select(&request.sends, &request.pointers, 0);
+        let (Some(fd), Some(buffer)) = (fd, buffer) else {
+            return Err(Error::Unsupported(
+                "bsd Write without its fd or buffer".into(),
+            ));
+        };
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(descriptor) = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| sockets.get_mut(fd))
+            .and_then(Option::as_mut)
+        else {
+            return Ok(result(-1, EBADF));
+        };
+        let Descriptor::EventFd { counter, event, .. } = descriptor else {
+            return Err(Error::Unsupported(format!(
+                "bsd Write to the socket {fd}: Smac sends nothing"
+            )));
+        };
+        if buffer.size < 8 {
+            return Ok(result(-1, EINVAL));
+        }
+        let mut bytes = [0; 8];
+        context.read(buffer.address, &mut bytes)?;
+        let value = u64::from_le_bytes(bytes);
+        if value == u64::MAX {
+            return Ok(result(-1, EINVAL));
+        }
+        if value > EVENT_FD_MAX - *counter {
+            return Ok(result(-1, EAGAIN));
+        }
+        *counter += value;
+        context.signal_event(*event);
+        Ok(result(8, 0))
+    }
+
+    /// Read (25): takes an s32 file descriptor, writes the bytes read to an
+    /// output buffer (type 0x22), and gives the s32 count of bytes and a u32
+    /// errno (Switchbrew Sockets_services; Eden bsd.cpp, Read). An eventfd
+    /// gives its counter as a u64 and clears it, or gives 1 and takes 1 in
+    /// semaphore mode; at 0 it gives EAGAIN if it is nonblocking, else the
+    /// read waits for a write (Lichii EventFdState::Read).
+    fn read(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let fd = request.bytes::<4>(0).map(i32::from_le_bytes);
+        let buffer = auto_select(&request.receives, &request.receive_list, 0);
+        let (Some(fd), Some(buffer)) = (fd, buffer) else {
+            return Err(Error::Unsupported(
+                "bsd Read without its fd or buffer".into(),
+            ));
+        };
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(descriptor) = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| sockets.get_mut(fd))
+            .and_then(Option::as_mut)
+        else {
+            return Ok(result(-1, EBADF));
+        };
+        let Descriptor::EventFd {
+            counter,
+            flags,
+            event,
+        } = descriptor
+        else {
+            return Err(Error::Unsupported(format!(
+                "bsd Read from the socket {fd}: Smac receives nothing"
+            )));
+        };
+        if buffer.size < 8 {
+            return Ok(result(-1, EINVAL));
+        }
+        if *counter == 0 {
+            if *flags & EFD_NONBLOCK != 0 {
+                return Ok(result(-1, EAGAIN));
+            }
+            let event = *event;
+            drop(sockets);
+            context.clear_event(event);
+            context.defer(Deferral {
+                until: None,
+                events: vec![event],
+            })?;
+            return Ok(Reply::default());
+        }
+        let value = if *flags & EFD_SEMAPHORE != 0 {
+            1
+        } else {
+            *counter
+        };
+        *counter -= value;
+        context.signal_event(*event);
+        drop(sockets);
+        context.write(buffer.address, &value.to_le_bytes())?;
+        Ok(result(8, 0))
     }
 
     /// Close (26): takes an s32 file descriptor, and gives an s32 of 0 and
@@ -318,6 +470,16 @@ impl<const N: usize> Service for Client<N> {
             handler: Self::poll,
         },
         Command {
+            id: 24,
+            name: "Write",
+            handler: Self::write,
+        },
+        Command {
+            id: 25,
+            name: "Read",
+            handler: Self::read,
+        },
+        Command {
             id: 26,
             name: "Close",
             handler: Self::close,
@@ -345,6 +507,7 @@ mod tests {
     fn client<const N: usize>() -> Client<N> {
         Client {
             sockets: Sockets::default(),
+            poll_deadlines: BTreeMap::new(),
         }
     }
 
@@ -405,6 +568,7 @@ mod tests {
         let mut system = client::<0>();
         let mut user = Client::<1> {
             sockets: system.sockets.clone(),
+            poll_deadlines: BTreeMap::new(),
         };
         let reply = system
             .invoke(&mut context, &request(2, words(&[2, 2, 17])))
@@ -477,7 +641,8 @@ mod tests {
             sockets[0],
             Some(Descriptor::EventFd {
                 counter: 5,
-                flags: 5
+                flags: 5,
+                ..
             })
         ));
     }
@@ -534,5 +699,152 @@ mod tests {
             .invoke(&mut context, &request(6, words(&[0, 0])))
             .unwrap();
         assert_eq!(reply.data, words(&[u32::MAX, 0]));
+    }
+
+    /// A request with the file descriptor `fd` and a buffer of 8 bytes at
+    /// 0x1000, as input for Write and as output for Read.
+    fn io(command: u32, fd: u32) -> Request {
+        let buffer = vec![Buffer {
+            address: 0x1000,
+            size: 8,
+        }];
+        Request {
+            sends: if command == 24 {
+                buffer.clone()
+            } else {
+                Vec::new()
+            },
+            receives: if command == 25 { buffer } else { Vec::new() },
+            ..request(command, words(&[fd]))
+        }
+    }
+
+    /// A client with an eventfd of `flags` and the counter 0 at file
+    /// descriptor 0, and a socket at file descriptor 1.
+    fn event_fd(flags: u32, context: &mut TestContext) -> Client<1> {
+        let mut user = client::<1>();
+        let mut data = words(&[flags, 0]);
+        data.extend(0u64.to_le_bytes());
+        user.invoke(context, &request(31, data)).unwrap();
+        user.invoke(context, &request(2, words(&[2, 2, 0])))
+            .unwrap();
+        user
+    }
+
+    /// Write adds the u64 to the counter and signals the event; Read gives
+    /// the counter and clears it, or gives 1 in semaphore mode. A
+    /// nonblocking eventfd at 0 gives EAGAIN.
+    #[test]
+    fn an_event_fd_counts_writes() {
+        for (flags, reads) in [
+            (EFD_NONBLOCK, [3, 0]),
+            (EFD_NONBLOCK | EFD_SEMAPHORE, [1, 1]),
+        ] {
+            let mut context = TestContext {
+                regions: vec![(0x1000, 3u64.to_le_bytes().to_vec())],
+                ..TestContext::default()
+            };
+            let mut user = event_fd(flags, &mut context);
+            let reply = user.invoke(&mut context, &io(24, 0)).unwrap();
+            assert_eq!(reply.data, words(&[8, 0]));
+            assert_eq!(context.events, [true]);
+            for read in reads {
+                let reply = user.invoke(&mut context, &io(25, 0)).unwrap();
+                if read == 0 {
+                    assert_eq!(reply.data, words(&[u32::MAX, EAGAIN]));
+                } else {
+                    assert_eq!(reply.data, words(&[8, 0]));
+                    assert_eq!(context.regions[0].1, (read as u64).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// The largest u64 gives EINVAL, and a counter that would pass its
+    /// largest value gives EAGAIN. A closed file descriptor gives EBADF,
+    /// and a socket gives an error that says Smac sends and receives
+    /// nothing.
+    #[test]
+    fn event_fd_writes_check_the_value() {
+        let mut context = TestContext {
+            regions: vec![(0x1000, u64::MAX.to_le_bytes().to_vec())],
+            ..TestContext::default()
+        };
+        let mut user = event_fd(0, &mut context);
+        let reply = user.invoke(&mut context, &io(24, 0)).unwrap();
+        assert_eq!(reply.data, words(&[u32::MAX, EINVAL]));
+        context.regions[0].1 = EVENT_FD_MAX.to_le_bytes().to_vec();
+        user.invoke(&mut context, &io(24, 0)).unwrap();
+        context.regions[0].1 = 1u64.to_le_bytes().to_vec();
+        let reply = user.invoke(&mut context, &io(24, 0)).unwrap();
+        assert_eq!(reply.data, words(&[u32::MAX, EAGAIN]));
+        let reply = user.invoke(&mut context, &io(24, 5)).unwrap();
+        assert_eq!(reply.data, words(&[u32::MAX, EBADF]));
+        assert!(user.invoke(&mut context, &io(24, 1)).is_err());
+        assert!(user.invoke(&mut context, &io(25, 1)).is_err());
+    }
+
+    /// A read of a blocking eventfd at 0 waits for its event, which it
+    /// clears first.
+    #[test]
+    fn a_blocking_read_waits_for_a_write() {
+        let mut context = TestContext {
+            regions: vec![(0x1000, vec![0; 8])],
+            ..TestContext::default()
+        };
+        let mut user = event_fd(0, &mut context);
+        context.events[0] = true;
+        user.invoke(&mut context, &io(25, 0)).unwrap();
+        assert_eq!(context.events, [false]);
+        assert_eq!(
+            context.deferrals,
+            [Deferral {
+                until: None,
+                events: vec![EventId(0)],
+            }]
+        );
+    }
+
+    /// A poll with no PollFD ready waits for the events of its eventfds,
+    /// until its timeout or with no limit for a negative timeout. A poll
+    /// with the timeout 0 does not wait.
+    #[test]
+    fn a_poll_with_nothing_ready_waits() {
+        for (timeout, waits) in [(-1i32, Some(false)), (10, Some(true)), (0, None)] {
+            let mut context = TestContext {
+                regions: vec![
+                    (0x1000, words(&[0, u32::from(POLLIN)])),
+                    (0x8000, vec![0; 8]),
+                ],
+                ..TestContext::default()
+            };
+            let mut user = event_fd(0, &mut context);
+            let poll = Request {
+                sends: vec![Buffer {
+                    address: 0x1000,
+                    size: 8,
+                }],
+                receives: vec![Buffer {
+                    address: 0x8000,
+                    size: 8,
+                }],
+                ..request(6, words(&[1, timeout as u32]))
+            };
+            let start = Instant::now();
+            user.invoke(&mut context, &poll).unwrap();
+            match waits {
+                Some(timed) => {
+                    let [deferral] = &context.deferrals[..] else {
+                        panic!("{:?}", context.deferrals);
+                    };
+                    assert_eq!(deferral.events, [EventId(0)]);
+                    assert_eq!(deferral.until.is_some(), timed);
+                    if let Some(until) = deferral.until {
+                        assert!(until >= start + Duration::from_millis(10));
+                    }
+                }
+                None => assert!(context.deferrals.is_empty()),
+            }
+        }
     }
 }

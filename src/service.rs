@@ -331,6 +331,8 @@ pub(crate) mod testing {
         pub transfer_memories: BTreeMap<u32, (u64, u64)>,
         /// The handles of the transfer memories that the service keeps.
         pub kept_transfer_memories: Vec<u32>,
+        /// The deferrals of the requests that waited, in order.
+        pub deferrals: Vec<super::Deferral>,
     }
 
     /// The handle that `TestContext` gives for event `id`.
@@ -375,6 +377,11 @@ pub(crate) mod testing {
     impl Context for TestContext {
         fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
             Ok(None)
+        }
+
+        fn defer(&mut self, deferral: super::Deferral) -> Result<(), Error> {
+            self.deferrals.push(deferral);
+            Ok(())
         }
 
         fn output_object(&mut self, object: Box<dyn Session>) {
