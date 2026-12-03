@@ -957,6 +957,8 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::nifm::StaticService<1>>();
         registry.register::<crate::nifm::StaticService<2>>();
         crate::bsd::register(&mut registry);
+        registry.register::<crate::nsd::Manager<0>>();
+        registry.register::<crate::nsd::Manager<1>>();
         registry.register::<crate::ssl::SslService<0>>();
         registry.register::<crate::ssl::SslService<1>>();
         let graphics = crate::gsv::Graphics::default();
