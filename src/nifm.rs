@@ -18,7 +18,9 @@ use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::RESULT_SUCCESS;
-use crate::service::{Command, Context, Service, undocumented};
+use crate::service::{
+    Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented, undocumented_from,
+};
 
 /// The names of the services: `StaticService<N>` is `NAMES[N]`.
 pub const NAMES: [&str; 3] = ["nifm:a", "nifm:s", "nifm:u"];
@@ -129,6 +131,17 @@ fn write_receive_list(
 pub struct GeneralService;
 
 impl GeneralService {
+    /// Command 101: Switchbrew gives no name and no arguments. Lichii gives
+    /// StubReplyZeroed, 128 zero bytes (nifm.cpp, Unknown101).
+    fn unknown_101(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented_from(
+            context,
+            "IGeneralService 101",
+            vec![0; STUB_REPLY_ZEROED_SIZE],
+            "Lichii",
+        )
+    }
+
     /// GetClientId (1): writes the ClientId to an output buffer of type
     /// 0x1A (Switchbrew; libnx nifm.c, nifmGetClientId). Eden gives the
     /// value as raw output instead (nifm.cpp); Ryujinx writes it to the
@@ -249,6 +262,11 @@ impl GeneralService {
 impl Service for GeneralService {
     const NAME: &'static str = "IGeneralService";
     const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 101,
+            name: "101",
+            handler: GeneralService::unknown_101,
+        },
         Command {
             id: 1,
             name: "GetClientId",
@@ -510,6 +528,22 @@ mod tests {
             assert_eq!(StaticService::<0>.service_name(), "nifm:a");
             assert_eq!(StaticService::<1>.service_name(), "nifm:s");
         }
+    }
+
+    /// Command 101 gives the zeros of Lichii, and a warning that names
+    /// Lichii alone.
+    #[test]
+    fn command_101_gives_zeros_with_a_warning() {
+        let mut context = TestContext::default();
+        let reply = Session::invoke(&mut GeneralService, &mut context, &request(101)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, vec![0; STUB_REPLY_ZEROED_SIZE]);
+        assert_eq!(context.warnings.len(), 1);
+        assert!(
+            context.warnings[0].ends_with("as Lichii does"),
+            "{}",
+            context.warnings[0]
+        );
     }
 
     #[test]

@@ -103,6 +103,22 @@ impl<S: Service> Session for S {
 /// warning (the exception for undocumented Switch 2 calls in the rules of
 /// Smac).
 pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    undocumented_from(context, call, data, "Lichii and Eglantine")
+}
+
+/// As `undocumented`, for a value that only `sources` give, for example
+/// "Lichii".
+pub fn undocumented_from(
+    context: &mut dyn Context,
+    call: &str,
+    data: Vec<u8>,
+    sources: &str,
+) -> Result<Reply, Error> {
+    let do_ = if sources.contains(" and ") {
+        "do"
+    } else {
+        "does"
+    };
     let value = if data.is_empty() {
         "no output".to_string()
     } else if data.iter().all(|&byte| byte == 0) {
@@ -113,7 +129,7 @@ pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Res
     };
     context.warn(format!(
         "{call} has no public documentation of its arguments and output; Smac gives {value}, \
-         as Lichii and Eglantine do"
+         as {sources} {do_}"
     ));
     Ok(Reply {
         data,
