@@ -93,11 +93,15 @@ pub mod ectx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod pctl;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod bsd;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nifm;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nsd;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod prepo;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ssl;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
