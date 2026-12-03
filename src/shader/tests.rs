@@ -1,0 +1,496 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tests of the translation of small programs that the tests build from
+//! documented fields. Each builder names the NAK function
+//! (`src/nouveau/compiler/nak/sm70_encode.rs`) that writes the fields.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use super::decode::{RZ, URZ};
+use super::sph::tests::HeaderBuilder;
+use super::word::tests::Builder;
+use super::*;
+
+/// An ALU word (`encode_alu_base`): opcode in 0..9, form in 9..12,
+/// destination in 16..24, slot A in 24..32.
+fn alu(op9: u16, form: u16, dst: u8, a: u8) -> Builder {
+    Builder::new(op9 | (form << 9))
+        .set(16, 24, u64::from(dst))
+        .set(24, 32, u64::from(a))
+}
+
+/// MOV dst, imm (`OpMov`: form 4, lane mask 0xf in 72..76).
+fn mov_imm(dst: u8, value: u32) -> Builder {
+    alu(0x002, 4, dst, 0)
+        .set(32, 64, u64::from(value))
+        .set(72, 76, 0xf)
+}
+
+/// FMUL dst, a, b (`OpFMul`: scale 4 in 84..87, rounding in 78..80).
+fn fmul(dst: u8, a: u8, b: u8, rz: bool) -> Builder {
+    alu(0x020, 1, dst, a)
+        .set(32, 40, u64::from(b))
+        .set(78, 80, if rz { 3 } else { 0 })
+        .set(84, 87, 4)
+}
+
+/// FFMA dst, a, c[index][offset], c (`OpFFma`, form 5: the constant buffer
+/// in slot B as the second source, `set_src_cb`).
+fn ffma_cbuf(dst: u8, a: u8, index: u8, offset: u16, c: u8) -> Builder {
+    alu(0x023, 5, dst, a)
+        .set(38, 54, u64::from(offset))
+        .set(54, 59, u64::from(index))
+        .set(64, 72, u64::from(c))
+}
+
+/// MUFU.RCP dst, src (`OpMuFu`: operation 4 in 74..80).
+fn rcp(dst: u8, src: u8) -> Builder {
+    alu(0x108, 1, dst, 0)
+        .set(32, 40, u64::from(src))
+        .set(74, 80, 4)
+}
+
+/// ISETP.GT.U32.AND p, PT, a, b, PT (`OpISetP`).
+fn isetp_gt(p: u8, a: u8, b: u8) -> Builder {
+    alu(0x00c, 1, 0, a)
+        .set(32, 40, u64::from(b))
+        .set(68, 71, 7)
+        .set(76, 79, 4)
+        .set(81, 84, u64::from(p))
+        .set(84, 87, 7)
+        .set(87, 90, 7)
+}
+
+/// IADD3 dst, a, b, RZ (`OpIAdd3`: carry inputs !PT).
+fn iadd3(dst: u8, a: u8, b: u8) -> Builder {
+    alu(0x010, 1, dst, a)
+        .set(32, 40, u64::from(b))
+        .set(64, 72, u64::from(RZ))
+        .set(87, 91, 0xf)
+        .set(77, 81, 0xf)
+        .set(81, 87, 0x3f)
+}
+
+/// ALD dst, a[addr] with `comps` components (`OpALd`).
+fn ald(dst: u8, addr: u16, comps: u8) -> Builder {
+    Builder::new(0x321)
+        .set(16, 24, u64::from(dst))
+        .set(24, 32, u64::from(RZ))
+        .set(32, 40, u64::from(RZ))
+        .set(40, 50, u64::from(addr))
+        .set(74, 76, u64::from(comps - 1))
+}
+
+/// AST a[addr], src with `comps` components (`OpASt`).
+fn ast(src: u8, addr: u16, comps: u8) -> Builder {
+    Builder::new(0x322)
+        .set(24, 32, u64::from(RZ))
+        .set(32, 40, u64::from(src))
+        .set(40, 50, u64::from(addr))
+        .set(64, 72, u64::from(RZ))
+        .set(74, 76, u64::from(comps - 1))
+}
+
+/// IPA dst, a[addr] (`OpIpa`).
+fn ipa(dst: u8, addr: u16) -> Builder {
+    Builder::new(0x326)
+        .set(16, 24, u64::from(dst))
+        .set(32, 40, u64::from(RZ))
+        .set(64, 72, u64::from(addr >> 2))
+        .set(81, 84, 7)
+}
+
+/// TEX.SCR dst0, dst1, a, b, c[2][handle], 2D, mask (`OpTex`).
+fn tex_2d(dsts: [u8; 2], srcs: [u8; 2], handle: u16, mask: u8) -> Builder {
+    Builder::new(0xb60)
+        .set(16, 24, u64::from(dsts[0]))
+        .set(24, 32, u64::from(srcs[0]))
+        .set(32, 40, u64::from(srcs[1]))
+        .set(40, 54, u64::from(handle / 4))
+        .set(54, 59, 2)
+        .bit(60, true)
+        .set(61, 64, 1)
+        .set(64, 72, u64::from(dsts[1]))
+        .set(72, 76, u64::from(mask))
+        .set(81, 84, 7)
+}
+
+/// LDG.E.CONSTANT dst, [RZ.64+ur.64+offset] (`OpLd`).
+fn ldg(dst: u8, ur: u8, offset: u32) -> Builder {
+    Builder::new(0x981)
+        .set(16, 24, u64::from(dst))
+        .set(24, 32, u64::from(RZ))
+        .bit(90, true)
+        .set(32, 38, u64::from(ur))
+        .bit(72, true)
+        .set(40, 64, u64::from(offset))
+        .set(73, 76, 4)
+        .set(77, 81, 4)
+        .set(81, 84, 7)
+        .bit(91, true)
+}
+
+/// ULDC.64 udst, c[index][offset] (`OpLdc`, uniform).
+fn uldc64(dst: u8, index: u8, offset: u16) -> Builder {
+    Builder::new(0xab9)
+        .set(16, 22, u64::from(dst))
+        .set(38, 54, u64::from(offset))
+        .set(54, 59, u64::from(index))
+        .set(73, 76, 5)
+}
+
+/// BRA to the program offset `target` from the instruction at `offset`
+/// (`OpBra`, `get_rel_offset`).
+fn bra(offset: u32, target: u32) -> Builder {
+    let words = (i64::from(target) - i64::from(offset) - 16) / 4;
+    Builder::new(0x947)
+        .set(34, 82, (words as u64) & ((1 << 48) - 1))
+        .set(87, 90, 7)
+}
+
+fn exit() -> Builder {
+    Builder::new(0x94d).set(87, 90, 7)
+}
+
+/// A program: the header, the instructions, EXIT and the branch to itself.
+fn program(header: HeaderBuilder, instrs: &[Builder]) -> Vec<u8> {
+    let mut bytes = header.bytes();
+    for instr in instrs.iter().chain([&exit()]) {
+        bytes.extend_from_slice(&instr.bytes());
+    }
+    let end = bytes.len() as u32;
+    bytes.extend_from_slice(&bra(end, end).bytes());
+    bytes
+}
+
+/// A vertex shader that copies attribute 0 to the position and attribute
+/// 1 to varying 0.
+fn vertex_passthrough() -> Vec<u8> {
+    let header = HeaderBuilder::new(1)
+        .field(192, 4, 0xf) // generic input 0
+        .field(196, 4, 0xf) // generic input 1
+        .field(428, 4, 0xf) // position
+        .field(432, 4, 0xf); // generic output 0
+    program(
+        header,
+        &[
+            ald(0, 0x80, 4),
+            ald(4, 0x90, 4),
+            ast(0, 0x70, 4),
+            ast(4, 0x80, 4),
+        ],
+    )
+}
+
+/// A pixel shader that samples a texture at a perspective-interpolated
+/// coordinate, as a compiler for SM70 and later does (Mesa NAK
+/// `nak_nir_lower_fs_inputs.c`): IPA of the position w, MUFU.RCP, IPA of
+/// the input, FMUL.RZ.
+fn pixel_texture() -> Vec<u8> {
+    let header = HeaderBuilder::new(5)
+        .field(192, 4, 0b1010) // generic input 0: xy perspective
+        .field(576, 4, 0xf); // color target 0
+    program(
+        header,
+        &[
+            ipa(6, 0x7c),
+            ipa(1, 0x80),
+            ipa(5, 0x84),
+            rcp(6, 6),
+            fmul(4, 6, 1, true),
+            fmul(5, 6, 5, true),
+            tex_2d([0, 2], [4, 5], 0x60, 0xf),
+        ],
+    )
+}
+
+/// A vertex shader with a loop: R0 counts from 0 while 8 > R0.
+fn vertex_loop() -> Vec<u8> {
+    let header = HeaderBuilder::new(1).field(428, 4, 0xf);
+    // 0x80 MOV R0, 0; 0x90 MOV R1, 1; 0xa0 MOV R2, 8; 0xb0 IADD3 R0, R0,
+    // R1, RZ; 0xc0 ISETP.GT P0, R2, R0; 0xd0 @P0 BRA 0xb0; 0xe0 AST.
+    program(
+        header,
+        &[
+            mov_imm(0, 0),
+            mov_imm(1, 1),
+            mov_imm(2, 8),
+            iadd3(0, 0, 1),
+            isetp_gt(0, 2, 0),
+            bra(0xd0, 0xb0).set(12, 15, 0),
+            ast(0, 0x70, 4),
+        ],
+    )
+}
+
+/// A vertex shader that reads a constant buffer and global memory.
+fn vertex_memory() -> Vec<u8> {
+    let header = HeaderBuilder::new(1).field(428, 4, 0xf);
+    program(
+        header,
+        &[
+            uldc64(4, 0, 0x40),
+            ldg(0, 4, 0x10),
+            ffma_cbuf(1, 0, 3, 0x20, 0),
+            mov_imm(2, 0),
+            mov_imm(3, 0x3f80_0000),
+            ast(0, 0x70, 4),
+        ],
+    )
+}
+
+fn translated(stage: Stage, program: &[u8]) -> Translation {
+    translate(stage, program).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn vertex_passthrough_reads_attributes_and_writes_outputs() {
+    let t = translated(Stage::Vertex, &vertex_passthrough());
+    assert_eq!(t.entry, "smac_main");
+    assert_eq!(t.inputs, [Input::Attribute(0), Input::Attribute(1)]);
+    assert_eq!(t.outputs, [Output::Position, Output::Varying(0)]);
+    assert!(t.constant_buffers.is_empty());
+    assert!(t.textures.is_empty());
+    for text in [
+        "float4 a0 [[attribute(0)]];",
+        "float4 a1 [[attribute(1)]];",
+        "float4 v0 [[user(locn0)]];",
+        "vertex SmacVertexOut smac_main(SmacVertexIn in [[stage_in]]",
+        "r0 = smac_u(in.a0[0]);",
+        "r7 = smac_u(in.a1[3]);",
+        "out.position[0] = smac_f(r0);",
+        "out.v0[3] = smac_f(r7);",
+        "return smac_vertex_end(out);",
+        "out.position.z = (out.position.z + out.position.w) * 0.5f;",
+        "out.smac_inv_w = 1.0f / out.position.w;",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+    // Straight code has no dispatcher.
+    assert!(!t.msl.contains("switch"), "{}", t.msl);
+}
+
+#[test]
+fn pixel_texture_interpolates_and_samples() {
+    let t = translated(Stage::Pixel, &pixel_texture());
+    assert_eq!(
+        t.inputs,
+        [Input::Varying {
+            location: 0,
+            interpolation: Interpolation::Perspective,
+            centroid: false
+        }]
+    );
+    assert_eq!(t.outputs, [Output::Color(0)]);
+    assert_eq!(
+        t.textures,
+        [TextureBinding {
+            slot: 0,
+            cbuf: 2,
+            offset: 0x60,
+            kind: TextureKind::D2
+        }]
+    );
+    for text in [
+        "float4 v0 [[user(locn0), center_perspective]];",
+        "float smac_inv_w [[user(smac_inv_w), center_no_perspective]];",
+        "r6 = smac_u(in.smac_inv_w);",
+        "r1 = smac_u(in.v0[0] * in.smac_inv_w);",
+        "r6 = smac_u((1.0f / smac_f(r6)));",
+        "r4 = smac_u(smac_fmul_rz(a, b));",
+        "texture2d<float> t0 [[texture(0)]]",
+        "sampler s0 [[sampler(0)]]",
+        "float4 t = t0.sample(s0, float2(smac_f(r4), smac_f(r5)));",
+        "r3 = smac_u(t.w);",
+        "out.c0 = float4(smac_f(r0), smac_f(r1), smac_f(r2), smac_f(r3));",
+        "float4 c0 [[color(0)]];",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+}
+
+#[test]
+fn loop_uses_the_dispatcher() {
+    let t = translated(Stage::Vertex, &vertex_loop());
+    for text in [
+        "uint smac_pc = 0x80u;",
+        "switch (smac_pc)",
+        "case 0xb0u: {",
+        "r0 = uint(ulong(r0) + ulong(r1) + ulong(0u));",
+        "bool c = (r2 > r0);",
+        "p0 = (c && acc);",
+        "if (p0) {",
+        "smac_pc = 0xb0u; continue;",
+        "smac_pc = 0xe0u; continue;",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+}
+
+#[test]
+fn memory_bindings() {
+    let t = translated(Stage::Vertex, &vertex_memory());
+    assert_eq!(t.constant_buffers, [0, 3]);
+    assert_eq!(t.global_memory_buffer, Some(2));
+    assert_eq!(t.buffer_slots, 3);
+    for text in [
+        "constant uint* cb0 [[buffer(0)]]",
+        "constant uint* cb3 [[buffer(1)]]",
+        "constant ulong4* smac_global [[buffer(2)]]",
+        "uint w0 = cb0[(address >> 2) + 0u];",
+        "smac_load_global(smac_global, address + 0ul)",
+        "float b = smac_f(cb3[8]);",
+    ] {
+        assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
+    }
+}
+
+#[test]
+fn unsupported_instruction_names_opcode_and_offset() {
+    let header = HeaderBuilder::new(1).field(428, 4, 0xf);
+    // 0x80 MOV, 0x90 an opcode that the decoder does not know.
+    let bytes = program(header, &[mov_imm(0, 0), Builder::new(0x3e0)]);
+    let error = translate(Stage::Vertex, &bytes).unwrap_err();
+    assert_eq!(
+        error,
+        ShaderError::Unsupported {
+            offset: 0x90,
+            opcode: 0x3e0,
+            what: "unknown opcode".into()
+        }
+    );
+}
+
+#[test]
+fn stage_must_match_the_header() {
+    let error = translate(Stage::Pixel, &vertex_passthrough()).unwrap_err();
+    assert!(matches!(error, ShaderError::Header(_)), "{error}");
+}
+
+#[test]
+fn ipa_of_an_unmapped_input_is_an_error() {
+    let header = HeaderBuilder::new(5).field(576, 4, 0xf);
+    let error = translate(Stage::Pixel, &program(header, &[ipa(0, 0x90)])).unwrap_err();
+    assert!(error.to_string().contains("does not map"), "{error}");
+}
+
+#[test]
+fn uniform_registers_are_declared() {
+    let t = translated(Stage::Vertex, &vertex_memory());
+    assert!(t.msl.contains("uint u4 = 0u, u5 = 0u;"), "{}", t.msl);
+    // URZ reads as zero and is never declared.
+    assert!(!t.msl.contains(&format!("u{URZ} ")), "{}", t.msl);
+}
+
+/// Whether the Metal compiler runs on this machine.
+fn metal_compiler() -> bool {
+    Command::new("xcrun")
+        .args(["-sdk", "macosx", "metal", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Compiles MSL source with the Metal compiler; gives its error output on
+/// failure.
+fn compile_msl(source: &str) -> Result<(), String> {
+    let mut child = Command::new("xcrun")
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-c",
+            "-x",
+            "metal",
+            "-fno-fast-math",
+            "-o",
+            "/dev/null",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(source.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+#[test]
+fn generated_msl_compiles_with_the_metal_compiler() {
+    if !metal_compiler() {
+        eprintln!("skipped: `xcrun -sdk macosx metal` is not available");
+        return;
+    }
+    for (stage, program) in [
+        (Stage::Vertex, vertex_passthrough()),
+        (Stage::Pixel, pixel_texture()),
+        (Stage::Vertex, vertex_loop()),
+        (Stage::Vertex, vertex_memory()),
+    ] {
+        let t = translated(stage, &program);
+        if let Err(error) = compile_msl(&t.msl) {
+            panic!("{error}\n{}", t.msl);
+        }
+    }
+}
+
+/// A development aid: translates every program in the folder that
+/// `SMAC_SHADER_DIR` names (files `stage1-*.bin` are vertex programs,
+/// `stage5-*.bin` pixel programs, as `SMAC_GPU_CAPTURE` saves them) and
+/// prints the result. With `SMAC_SHADER_OUT`, it writes the MSL of each
+/// program there and compiles it with the Metal compiler. Run it with
+/// `cargo test --lib translate_folder -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs SMAC_SHADER_DIR"]
+fn translate_folder() {
+    let folder = std::env::var("SMAC_SHADER_DIR").expect("SMAC_SHADER_DIR");
+    let out = std::env::var("SMAC_SHADER_OUT").ok();
+    let mut paths: Vec<_> = std::fs::read_dir(folder)
+        .expect("a folder")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    paths.sort();
+    let (mut programs, mut translated, mut compiled) = (0, 0, 0);
+    for path in &paths {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let stage = if name.starts_with("stage1-") {
+            Stage::Vertex
+        } else if name.starts_with("stage5-") {
+            Stage::Pixel
+        } else {
+            continue;
+        };
+        programs += 1;
+        let bytes = std::fs::read(path).expect("a program");
+        match translate(stage, &bytes) {
+            Ok(t) => {
+                translated += 1;
+                if let Some(out) = &out {
+                    let file = std::path::Path::new(out).join(format!("{name}.metal"));
+                    std::fs::write(&file, &t.msl).expect("written");
+                    match compile_msl(&t.msl) {
+                        Ok(()) => compiled += 1,
+                        Err(error) => println!("{name}: the Metal compiler fails:\n{error}"),
+                    }
+                }
+            }
+            Err(error) => println!("{name}: {error}"),
+        }
+    }
+    println!("{translated} of {programs} programs translate; {compiled} compile");
+}
