@@ -180,6 +180,11 @@ pub fn emulate(
     kernel.set_debug_sink(|text| println!("{text}"));
     kernel.set_warning_sink(|text| eprintln!("smac: warning: {text}"));
     setup(&mut kernel)?;
+    if let Some(script) = std::env::var_os("SMAC_INPUT_SCRIPT") {
+        let steps = input_script(&script.to_string_lossy())?;
+        let input = kernel.hid_input();
+        std::thread::spawn(move || play_input_script(&input, &steps));
+    }
     let (kernel, result) = cores::run(&process, kernel, limit);
     // SMAC_THREAD_REPORT=1 writes a report of the threads at the end.
     if std::env::var_os("SMAC_THREAD_REPORT").is_some_and(|value| value == "1") {
@@ -190,6 +195,43 @@ pub fn emulate(
     // The kernel has the sink of the screen.
     drop(kernel);
     Ok(result?)
+}
+
+/// The steps of an input script for development (`SMAC_INPUT_SCRIPT`):
+/// steps apart by commas, each a time in seconds after the start, a colon,
+/// and the buttons of player 1 from then, by their names in profiles,
+/// apart by `+`, or nothing to release them. For example
+/// `5:plus,5.2:,9:a+b,9.2:`.
+fn input_script(script: &str) -> Result<Vec<(Duration, u64)>, BoxError> {
+    script
+        .split(',')
+        .map(|step| {
+            let (time, buttons) = step
+                .split_once(':')
+                .ok_or_else(|| format!("SMAC_INPUT_SCRIPT step {step:?} has no colon"))?;
+            let time = Duration::try_from_secs_f64(time.trim().parse::<f64>()?)?;
+            let mut bits = 0;
+            for name in buttons.split('+').filter(|name| !name.is_empty()) {
+                let bit = crate::mapping::button_bit(name.trim())
+                    .ok_or_else(|| format!("SMAC_INPUT_SCRIPT has the unknown button {name:?}"))?;
+                bits |= 1 << bit;
+            }
+            Ok((time, bits))
+        })
+        .collect()
+}
+
+/// Sets the buttons of player 1 at the times of `steps`.
+fn play_input_script(input: &hid::Input, steps: &[(Duration, u64)]) {
+    let start = std::time::Instant::now();
+    for &(time, buttons) in steps {
+        if let Some(wait) = time.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let mut state = input.get(0);
+        state.buttons = buttons;
+        input.set(0, state);
+    }
 }
 
 /// A run of a program on a thread of its own, for a window.
@@ -259,6 +301,27 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input script gives the buttons of each step at its time; an
+    /// empty step releases them. A step without a colon or with an unknown
+    /// button is an error that names it.
+    #[test]
+    fn an_input_script_gives_buttons_at_times() {
+        let bit = |name| 1_u64 << crate::mapping::button_bit(name).unwrap();
+        let steps = input_script("5:plus, 5.2:,9:a+b").unwrap();
+        assert_eq!(
+            steps,
+            [
+                (Duration::from_secs(5), bit("plus")),
+                (Duration::from_millis(5200), 0),
+                (Duration::from_secs(9), bit("a") | bit("b")),
+            ]
+        );
+        let error = input_script("5:plus,6").unwrap_err().to_string();
+        assert!(error.contains("\"6\" has no colon"), "{error}");
+        let error = input_script("5:jump").unwrap_err().to_string();
+        assert!(error.contains("unknown button \"jump\""), "{error}");
+    }
 
     /// The amiibo of the input config loads from the amiibo folder, with
     /// the keys of the data folder if it has them; a missing dump or bad

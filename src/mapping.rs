@@ -78,6 +78,15 @@ const BUTTONS: [(Button, &str, u32); 20] = [
     (Button::RightSr, "right_sr", 27),
 ];
 
+/// The HidNpadButton bit of the button named `name` in profiles, for
+/// example "plus".
+pub fn button_bit(name: &str) -> Option<u32> {
+    BUTTONS
+        .iter()
+        .find(|(_, button, _)| *button == name)
+        .map(|&(_, _, bit)| bit)
+}
+
 /// The inputs of the controller: the buttons, then the directions of the
 /// left and the right stick.
 pub fn targets() -> Vec<Target> {
