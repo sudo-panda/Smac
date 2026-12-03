@@ -671,6 +671,25 @@ impl GraphicsSupervisor {
         self.bind_native_memory("GraphicsSupervisor 423", context, request)
     }
 
+    /// Command 112 (DestroyNativeMemory in Lichii and Eglantine): takes the
+    /// u32 ID of a native memory (command 111) and forgets it (nx2_gsv.h,
+    /// DestroyNativeMemory, which also unmaps the decoder images in it; the
+    /// null GPU maps none).
+    fn command_112(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 112";
+        let id = tipc_word(CALL, request, 0)?;
+        if self.graphics.native.lock().memories.remove(&id).is_none() {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown native memory {id}"
+            )));
+        }
+        undocumented(context, CALL, Vec::new())
+    }
+
     /// Command 114 (BindNativeMemory in Lichii, CreateNativeMemoryBlock in
     /// Eglantine): as command 423, without the GPU accessible memory
     /// (nx2_gsv.h, BindNativeMemory).
@@ -1035,6 +1054,11 @@ impl Service for GraphicsSupervisor {
             id: 101,
             name: "Unknown101",
             handler: GraphicsSupervisor::no_output,
+        },
+        Command {
+            id: 112,
+            name: "DestroyNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_112,
         },
         Command {
             id: 114,
@@ -4565,6 +4589,14 @@ mod tests {
             error.to_string(),
             "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
         );
+        // Command 112 destroys memory 2, once.
+        let destroy = Request {
+            data: 2_u32.to_le_bytes().to_vec(),
+            ..tipc(112)
+        };
+        Session::invoke(&mut supervisor, &mut context, &destroy).unwrap();
+        assert!(!supervisor.graphics.native.lock().memories.contains_key(&2));
+        assert!(Session::invoke(&mut supervisor, &mut context, &destroy).is_err());
         // Command 114 binds memory 1 with the input of 423 without its last
         // 12 bytes.
         let mut bind_114 = bind(1);
