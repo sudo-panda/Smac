@@ -528,14 +528,18 @@ fn unsupported_instruction_names_opcode_and_offset() {
     // 0x80 MOV, 0x90 an opcode that the decoder does not know.
     let bytes = program(header, &[mov_imm(0, 0), Builder::new(0x3e0)]);
     let error = translate(Stage::Vertex, &bytes).unwrap_err();
-    assert_eq!(
-        error,
-        ShaderError::Unsupported {
-            offset: 0x90,
-            opcode: 0x3e0,
-            what: "unknown opcode".into()
-        }
-    );
+    let ShaderError::Unsupported {
+        offset,
+        opcode,
+        what,
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((offset, opcode), (0x90, 0x3e0));
+    // The low bits of the instruction hold the opcode.
+    assert!(what.starts_with("unknown opcode, instruction "), "{what}");
+    assert!(what.ends_with("3e0"), "{what}");
 }
 
 #[test]

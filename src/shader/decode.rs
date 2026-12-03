@@ -1525,7 +1525,11 @@ pub fn decode(bytes: [u8; 16], offset: u32) -> Result<Instr, ShaderError> {
             let op9 = opcode & 0x1ff;
             let form = (opcode >> 9) as u8;
             let Some(uniform) = alu_kind(op9) else {
-                return Err(error("unknown opcode".into()));
+                // The 128 bits help to find the instruction in a reference.
+                return Err(error(format!(
+                    "unknown opcode, instruction {:032x}",
+                    u128::from_le_bytes(bytes)
+                )));
             };
             decode_alu(&mut word, op9, &Alu { form, uniform }).map_err(error)?
         }
@@ -1866,14 +1870,16 @@ mod tests {
     #[test]
     fn unknown_opcode_names_opcode_and_offset() {
         let error = decode(Builder::new(0x3e0).bytes(), 0x1230).unwrap_err();
-        assert_eq!(
-            error,
-            ShaderError::Unsupported {
-                offset: 0x1230,
-                opcode: 0x3e0,
-                what: "unknown opcode".into()
-            }
-        );
+        let ShaderError::Unsupported {
+            offset,
+            opcode,
+            ref what,
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!((offset, opcode), (0x1230, 0x3e0));
+        assert!(what.starts_with("unknown opcode, instruction "), "{what}");
         let text = error.to_string();
         assert!(text.contains("0x3e0"), "{text}");
         assert!(text.contains("0x1230"), "{text}");
