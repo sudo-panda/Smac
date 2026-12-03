@@ -22,6 +22,8 @@ pub const PROGRAM_BYTES: usize = 0x10000;
 pub struct Capture {
     folder: PathBuf,
     seen: Mutex<HashSet<(u32, u64)>>,
+    /// The render targets of draws and clears so far.
+    targets: Mutex<HashSet<String>>,
     draws: AtomicU64,
 }
 
@@ -35,6 +37,7 @@ pub fn capture() -> Option<&'static Capture> {
             Some(Capture {
                 folder,
                 seen: Mutex::new(HashSet::new()),
+                targets: Mutex::new(HashSet::new()),
                 draws: AtomicU64::new(0),
             })
         })
@@ -47,6 +50,16 @@ impl Capture {
         let draws = self.draws.fetch_add(1, Ordering::Relaxed) + 1;
         if draws.is_multiple_of(10000) {
             eprintln!("smac: capture: {draws} draws");
+        }
+    }
+
+    /// Writes a line for a render target (or a clear) that is new: `what`
+    /// describes it.
+    pub fn target(&self, what: String) {
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        if targets.len() < 256 && !targets.contains(&what) {
+            eprintln!("smac: capture: {what}");
+            targets.insert(what);
         }
     }
 
@@ -92,6 +105,7 @@ mod tests {
             folder: folder.clone(),
             seen: Mutex::new(HashSet::new()),
             draws: AtomicU64::new(0),
+            targets: Mutex::new(HashSet::new()),
         };
         let mapped = |at: u64, bytes: &mut [u8]| {
             bytes.fill((at >> 12) as u8);
@@ -103,5 +117,21 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(bytes.len(), 0x2000);
         assert_eq!((bytes[0], bytes[0x1fff]), (1, 2));
+    }
+
+    /// A target description gives one line, however often it comes.
+    #[test]
+    fn a_target_is_noted_once() {
+        let capture = Capture {
+            folder: PathBuf::new(),
+            seen: Mutex::new(HashSet::new()),
+            draws: AtomicU64::new(0),
+            targets: Mutex::new(HashSet::new()),
+        };
+        for _ in 0..2 {
+            capture.target("draw: 1 color targets".to_string());
+        }
+        capture.target("clear: 1 color targets".to_string());
+        assert_eq!(capture.targets.lock().unwrap().len(), 2);
     }
 }
