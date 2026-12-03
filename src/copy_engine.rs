@@ -12,6 +12,8 @@
 //! nouveau_copy_rect). Block-linear surfaces use the GOBs of the Switch 2
 //! (crate::tiling).
 
+use std::ops::Range;
+
 use crate::tiling::{GOB_HEIGHT, GOB_SIZE, GOB_WIDTH, gob_offset};
 
 /// The memory that a copy reads and writes, by GPU address.
@@ -115,18 +117,15 @@ impl Remap {
 }
 
 impl Surface {
-    /// The runs of contiguous bytes of `length` bytes at byte `x` of row
-    /// `y` of the copy: each as (offset in the line, GPU address, length).
-    fn runs(&self, element: usize, x: usize, y: u32, length: usize) -> Vec<(usize, u64, usize)> {
-        let Some(layout) = self.block_linear else {
-            let start = self.address + u64::from(y) * u64::from(self.pitch) + x as u64;
-            return vec![(0, start, length)];
-        };
+    /// For a block-linear surface: the start of the row of blocks of `row`
+    /// in the slice of the copy, from the address, and the bytes of a row
+    /// of blocks.
+    fn block_row(&self, element: usize, row: usize) -> Option<(usize, usize)> {
+        let layout = self.block_linear?;
         // A block is 1 GOB wide, 2^height GOBs high and 2^depth slices of
         // GOBs deep; in it the GOBs go down Y, then on in Z. Blocks go
         // along X, then down Y, then on in Z (Mesa nil/tiling.rs).
-        let width = layout.width as usize * element;
-        let gobs_in_row = width.div_ceil(GOB_WIDTH);
+        let gobs_in_row = (layout.width as usize * element).div_ceil(GOB_WIDTH);
         let (height_log2, depth_log2) = (layout.block_height_log2, layout.block_depth_log2);
         let block_bytes = GOB_SIZE << (height_log2 + depth_log2);
         let block_height = GOB_HEIGHT << height_log2;
@@ -134,48 +133,126 @@ impl Surface {
         let z = layout.layer as usize;
         let slice = (z >> depth_log2) * gobs_in_row * blocks_high * block_bytes
             + ((z & ((1 << depth_log2) - 1)) << height_log2) * GOB_SIZE;
+        let row_bytes = gobs_in_row * block_bytes;
+        Some((slice + row / block_height * row_bytes, row_bytes))
+    }
+
+    /// The runs of contiguous bytes of the `length` bytes of row `y` of the
+    /// copy: each as (offset in the line, offset from the address, length).
+    fn runs(&self, element: usize, y: u32, length: usize) -> Vec<(usize, u64, usize)> {
+        let Some(layout) = self.block_linear else {
+            return vec![(0, u64::from(y) * u64::from(self.pitch), length)];
+        };
+        let block_height = GOB_HEIGHT << layout.block_height_log2;
+        let block_bytes = GOB_SIZE << (layout.block_height_log2 + layout.block_depth_log2);
         let row = (layout.origin_y + y) as usize;
-        let (block_row, gob_in_block) = (row / block_height, row % block_height / GOB_HEIGHT);
-        let row_start = slice + block_row * gobs_in_row * block_bytes + gob_in_block * GOB_SIZE;
+        let (block_row, _) = self
+            .block_row(element, row)
+            .expect("a block-linear surface");
+        let row_start = block_row + row % block_height / GOB_HEIGHT * GOB_SIZE;
         let mut runs = Vec::new();
         let mut done = 0;
         while done < length {
-            let column = layout.origin_x as usize * element + x + done;
+            let column = layout.origin_x as usize * element + done;
             let piece = (16 - column % 16).min(length - done);
             let offset = row_start
                 + column / GOB_WIDTH * block_bytes
                 + gob_offset(column % GOB_WIDTH, row % GOB_HEIGHT, true);
-            runs.push((done, self.address + offset as u64, piece));
+            runs.push((done, offset as u64, piece));
             done += piece;
         }
         runs
     }
+}
 
-    fn read_line(
-        &self,
-        memory: &mut dyn Memory,
+/// A surface of a copy. A block-linear one keeps the bytes of the rows of
+/// blocks that the copy touches, from one read, and writes them back once.
+struct Side {
+    surface: Surface,
+    element: usize,
+    /// The offset of the bytes from the address, and the bytes.
+    blocks: Option<(u64, Vec<u8>)>,
+}
+
+impl Side {
+    /// The side of `surface` for `lines` lines of `length` bytes.
+    fn new(
+        surface: Surface,
         element: usize,
-        y: u32,
-        line: &mut [u8],
-    ) -> Result<(), String> {
-        for (at, address, length) in self.runs(element, 0, y, line.len()) {
-            memory.read(address, &mut line[at..at + length])?;
+        lines: u32,
+        length: usize,
+        memory: &mut dyn Memory,
+    ) -> Result<Side, String> {
+        // The bytes from the first to the last that the runs of the lines
+        // touch: the address may point into a block (for example to a
+        // slice of a 3D surface), so whole rows of blocks can pass the end
+        // of its memory.
+        let blocks = match surface.block_linear {
+            Some(_) if lines > 0 && length > 0 => {
+                let (mut start, mut end) = (u64::MAX, 0);
+                for y in 0..lines {
+                    for (_, offset, run) in surface.runs(element, y, length) {
+                        start = start.min(offset);
+                        end = end.max(offset + run as u64);
+                    }
+                }
+                let mut bytes = vec![0; (end - start) as usize];
+                memory.read(surface.address + start, &mut bytes)?;
+                Some((start, bytes))
+            }
+            _ => None,
+        };
+        Ok(Side {
+            surface,
+            element,
+            blocks,
+        })
+    }
+
+    fn read_line(&self, memory: &mut dyn Memory, y: u32, line: &mut [u8]) -> Result<(), String> {
+        for (at, offset, length) in self.surface.runs(self.element, y, line.len()) {
+            match &self.blocks {
+                Some((start, bytes)) => {
+                    let range = local(*start, bytes.len(), offset, length)?;
+                    line[at..at + length].copy_from_slice(&bytes[range]);
+                }
+                None => memory.read(self.surface.address + offset, &mut line[at..at + length])?,
+            }
         }
         Ok(())
     }
 
-    fn write_line(
-        &self,
-        memory: &mut dyn Memory,
-        element: usize,
-        y: u32,
-        line: &[u8],
-    ) -> Result<(), String> {
-        for (at, address, length) in self.runs(element, 0, y, line.len()) {
-            memory.write(address, &line[at..at + length])?;
+    fn write_line(&mut self, memory: &mut dyn Memory, y: u32, line: &[u8]) -> Result<(), String> {
+        for (at, offset, length) in self.surface.runs(self.element, y, line.len()) {
+            match &mut self.blocks {
+                Some((start, bytes)) => {
+                    let range = local(*start, bytes.len(), offset, length)?;
+                    bytes[range].copy_from_slice(&line[at..at + length]);
+                }
+                None => memory.write(self.surface.address + offset, &line[at..at + length])?,
+            }
         }
         Ok(())
     }
+
+    /// Writes back the bytes of a block-linear destination.
+    fn finish(self, memory: &mut dyn Memory) -> Result<(), String> {
+        match self.blocks {
+            Some((start, bytes)) => memory.write(self.surface.address + start, &bytes),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The range in the bytes of a `Side` (`size` bytes from `start`) of a
+/// run of `length` bytes at `offset` from the address.
+fn local(start: u64, size: usize, offset: u64, length: usize) -> Result<Range<usize>, String> {
+    let at = offset
+        .checked_sub(start)
+        .map(|at| at as usize)
+        .filter(|&at| at + length <= size)
+        .ok_or("a block-linear copy past the rows of its surface")?;
+    Ok(at..at + length)
 }
 
 /// Runs `copy` on `memory`.
@@ -188,26 +265,47 @@ pub fn run(copy: &Copy, memory: &mut dyn Memory) -> Result<(), String> {
         None => (1, 1),
     };
     let elements = copy.line_length as usize;
+    let reads_source = copy.remap.is_none_or(|remap| remap.reads_source());
+    let src = if reads_source {
+        Some(Side::new(
+            copy.src,
+            src_element,
+            copy.lines,
+            elements * src_element,
+            memory,
+        )?)
+    } else {
+        None
+    };
+    let mut dst = Side::new(
+        copy.dst,
+        dst_element,
+        copy.lines,
+        elements * dst_element,
+        memory,
+    )?;
     let mut src_line = vec![0; elements * src_element];
     let mut dst_line = vec![0; elements * dst_element];
     for y in 0..copy.lines {
         match copy.remap {
             None => {
-                copy.src.read_line(memory, 1, y, &mut dst_line)?;
+                if let Some(src) = &src {
+                    src.read_line(memory, y, &mut dst_line)?;
+                }
             }
             Some(remap) => {
-                if remap.reads_source() {
-                    copy.src.read_line(memory, src_element, y, &mut src_line)?;
+                if let Some(src) = &src {
+                    src.read_line(memory, y, &mut src_line)?;
                 }
                 if remap.keeps_destination() {
-                    copy.dst.read_line(memory, dst_element, y, &mut dst_line)?;
+                    dst.read_line(memory, y, &mut dst_line)?;
                 }
                 remap.apply(&src_line, &mut dst_line);
             }
         }
-        copy.dst.write_line(memory, dst_element, y, &dst_line)?;
+        dst.write_line(memory, y, &dst_line)?;
     }
-    Ok(())
+    dst.finish(memory)
 }
 
 #[cfg(test)]
@@ -358,6 +456,40 @@ mod tests {
                 "GOB {gob}"
             );
         }
+    }
+
+    #[test]
+    fn a_copy_to_a_slice_by_address_touches_only_its_gobs() {
+        // Slice 1 of a 64 by 8 by 2 surface in blocks of 2 slices, chosen
+        // by an address one GOB into the block, at the end of the memory.
+        let mut memory = Flat(vec![0; 0x10000]);
+        memory.0[..512].fill(7);
+        let copy = Copy {
+            src: Surface {
+                address: 0x10000,
+                pitch: 64,
+                block_linear: None,
+            },
+            dst: Surface {
+                address: 0x20000 - 512,
+                pitch: 0,
+                block_linear: Some(BlockLinear {
+                    width: 64,
+                    height: 8,
+                    depth: 2,
+                    layer: 0,
+                    block_height_log2: 0,
+                    block_depth_log2: 1,
+                    origin_x: 0,
+                    origin_y: 0,
+                }),
+            },
+            line_length: 64,
+            lines: 8,
+            remap: None,
+        };
+        run(&copy, &mut memory).unwrap();
+        assert!(memory.0[0x10000 - 512..].iter().all(|&byte| byte == 7));
     }
 
     #[test]
