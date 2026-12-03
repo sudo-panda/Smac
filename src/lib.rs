@@ -129,6 +129,8 @@ pub mod vi;
 pub mod compositor;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod metal_gpu;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod renderer;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

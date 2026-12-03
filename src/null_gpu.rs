@@ -28,7 +28,7 @@
 //! dependence count is 0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
@@ -777,6 +777,45 @@ impl Channel {
         Ok(Segment::Goes)
     }
 
+    /// The color target `target` of `subchannel` (SET_COLOR_TARGET_A to
+    /// FORMAT, clc797.h).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn color_target(&self, subchannel: usize, target: u32) -> crate::metal_gpu::TargetDesc {
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let base = (0x800 + target * 0x40) / 4;
+        crate::metal_gpu::TargetDesc {
+            address: u64::from(value(base) & 0xff) << 32 | u64::from(value(base + 1)),
+            width: value(base + 2) & 0xfff_ffff,
+            height: value(base + 3) & 0x1_ffff,
+            format: value(base + 4) & 0xff,
+        }
+    }
+
+    /// CLEAR_SURFACE with the Metal GPU (metal_gpu.rs): R, G, B and A
+    /// ENABLE at 5:2 and MRT_SELECT at 9:6 (clc797.h). Depth and stencil
+    /// clears, and clears of some of the channels, give an error.
+    fn metal_clear(&self, subchannel: usize, value: u32, color: [u32; 4]) -> Result<(), Error> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            let channels = value >> 2 & 0xf;
+            if value & 3 != 0 || !matches!(channels, 0 | 0xf) {
+                return Err(Error::Unsupported(format!(
+                    "GPU CLEAR_SURFACE {value:#x}: the Metal GPU clears all four color channels \
+                     and no depth or stencil"
+                )));
+            }
+            if channels == 0xf {
+                let desc = self.color_target(subchannel, value >> 6 & 0xf);
+                gpu.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear(desc, color)
+                    .map_err(|error| Error::Unsupported(format!("GPU CLEAR_SURFACE: {error}")))?;
+            }
+        }
+        let _ = (subchannel, value, color);
+        Ok(())
+    }
+
     /// A description of the color targets of `subchannel`, for the capture:
     /// SET_CT_SELECT (TARGET_COUNT 3:0) and, for each target,
     /// SET_COLOR_TARGET_A/B (address), WIDTH, HEIGHT and FORMAT (clc797.h).
@@ -881,16 +920,15 @@ impl Channel {
                 Ok(())
             }
             (AMPERE_B, CLEAR_SURFACE) => {
+                let color =
+                    [0, 1, 2, 3].map(|i| self.engine_value(subchannel, COLOR_CLEAR_VALUE + i));
                 if let Some(capture) = crate::gpu_capture::capture() {
-                    let color: Vec<u32> = (0..4)
-                        .map(|i| self.engine_value(subchannel, COLOR_CLEAR_VALUE + i))
-                        .collect();
                     capture.target(format!(
                         "{} with {value:#x} color {color:x?}",
                         self.color_targets(subchannel, "clear")
                     ));
                 }
-                Ok(())
+                self.metal_clear(subchannel, value, color)
             }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
@@ -2898,6 +2936,29 @@ mod tests {
             channel.color_targets(0, "draw"),
             "draw: 2 color targets; 0x100002000 1280x720 format 0xd5; 0x200000000 1280x720 \
              format 0xd5"
+        );
+    }
+
+    /// A clear draws into the color target of MRT_SELECT: its address,
+    /// width, height and format from SET_COLOR_TARGET_*.
+    #[test]
+    fn a_color_target_comes_from_its_methods() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, (0x800 + 0x40) / 4, 5),
+            1,
+            0x2000,
+            640,
+            480,
+            0xd5,
+        ]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let desc = channel.color_target(0, 1);
+        assert_eq!(
+            (desc.address, desc.width, desc.height, desc.format),
+            (0x1_0000_2000, 640, 480, 0xd5)
         );
     }
 

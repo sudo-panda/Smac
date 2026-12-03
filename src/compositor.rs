@@ -100,6 +100,19 @@ fn block_linear_size(pitch: usize, height: usize, block_height_log2: u32) -> Opt
 }
 
 impl Frame {
+    /// A frame of `pixels`, RGBA rows of `width` by `height`.
+    pub fn from_rgba(number: u64, width: u32, height: u32, pixels: Vec<u8>) -> Frame {
+        Frame {
+            number,
+            width,
+            height,
+            layout: Layout::Pitch {
+                pitch: width as usize * 4,
+            },
+            bytes: pixels,
+        }
+    }
+
     /// The pixels in RGBA order, row by row, 4 bytes each.
     /// The size of the frame is not 0 (`copy_frame` checks it).
     pub fn rgba(&self) -> Vec<u8> {
@@ -155,7 +168,7 @@ impl Screen {
             .is_some()
     }
 
-    fn send(&self, frame: Frame) {
+    pub fn send(&self, frame: Frame) {
         if let Some(sink) = self
             .sink
             .lock()

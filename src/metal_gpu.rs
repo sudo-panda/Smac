@@ -1,0 +1,309 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The Metal renderer of the GPU. `SMAC_METAL_GPU=1` turns it on; without
+//! it the null GPU draws nothing.
+//!
+//! Each color target of the guest is a Metal texture, which a cache keeps
+//! by its GPU address. Clears of the 3D engine clear the texture. A present
+//! reads the texture of the presented image back as RGBA8 pixels.
+//!
+//! The textures do not live in guest memory: what the guest GPU writes
+//! stays in the textures, and what the CPU writes to a target does not
+//! reach them.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+};
+
+use crate::renderer::{RenderError, read_texture};
+
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+/// The renderer of the run, if `SMAC_METAL_GPU=1` turns it on and a Metal
+/// device exists.
+pub fn metal_gpu() -> Option<&'static Mutex<MetalGpu>> {
+    static GPU: OnceLock<Option<Mutex<MetalGpu>>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        if std::env::var_os("SMAC_METAL_GPU").is_none_or(|value| value != "1") {
+            return None;
+        }
+        match MetalGpu::new() {
+            Ok(gpu) => Some(Mutex::new(gpu)),
+            Err(error) => {
+                eprintln!("smac: the Metal GPU does not start: {error}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// The Metal pixel format of a color target format of the 3D engine
+/// (clc797.h, SET_COLOR_TARGET_FORMAT_V), for the formats that Smac has.
+pub fn color_format(format: u32) -> Option<MTLPixelFormat> {
+    Some(match format {
+        0xc0 => MTLPixelFormat::RGBA32Float,
+        0xca => MTLPixelFormat::RGBA16Float,
+        0xd5 => MTLPixelFormat::RGBA8Unorm,
+        0xd6 => MTLPixelFormat::RGBA8Unorm_sRGB,
+        0xcf => MTLPixelFormat::BGRA8Unorm,
+        0xe0 => MTLPixelFormat::RG11B10Float,
+        0xe5 => MTLPixelFormat::R32Float,
+        0xea => MTLPixelFormat::RG8Unorm,
+        0xee => MTLPixelFormat::R16Unorm,
+        0xf3 => MTLPixelFormat::R8Unorm,
+        _ => return None,
+    })
+}
+
+/// A color target of the 3D engine: its GPU address, its size in pixels and
+/// its format (SET_COLOR_TARGET_A to FORMAT, clc797.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetDesc {
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+}
+
+struct Target {
+    desc: TargetDesc,
+    texture: Texture,
+}
+
+/// A copy of a texture into an RGBA8 texture, for reads: a triangle strip
+/// over the target that samples the source.
+const COPY_SHADERS: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex Vertex copy_vertex(uint id [[vertex_id]]) {
+    float2 uv = float2(id & 1, id >> 1);
+    return Vertex { float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv };
+}
+
+fragment float4 copy_fragment(Vertex in [[stage_in]], texture2d<float> source [[texture(0)]]) {
+    constexpr sampler nearest(filter::nearest);
+    return source.sample(nearest, in.uv);
+}
+"#;
+
+pub struct MetalGpu {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    copy: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    targets: HashMap<u64, Target>,
+}
+
+// SAFETY: Metal devices, command queues, pipeline states and textures can
+// be used from any thread (Apple: Metal Programming Guide, "Thread Safety";
+// command buffers and encoders, which are not, never leave a call). The
+// mutex of `metal_gpu` lets one thread at a time use the renderer.
+unsafe impl Send for MetalGpu {}
+
+fn error(what: impl Into<String>) -> RenderError {
+    RenderError::new(what)
+}
+
+impl MetalGpu {
+    pub fn new() -> Result<MetalGpu, RenderError> {
+        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| error("no Metal device"))?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| error("no command queue"))?;
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(COPY_SHADERS), None)
+            .map_err(|e| error(format!("the copy shaders: {}", e.localizedDescription())))?;
+        let function = |name: &str| {
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| error(format!("no shader {name}")))
+        };
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        let (vertex, fragment) = (function("copy_vertex")?, function("copy_fragment")?);
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        // SAFETY: index 0 is within the 8 color attachments of a pipeline.
+        unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let copy = device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .map_err(|e| error(format!("the copy pipeline: {}", e.localizedDescription())))?;
+        Ok(MetalGpu {
+            device,
+            queue,
+            copy,
+            targets: HashMap::new(),
+        })
+    }
+
+    fn new_texture(
+        &self,
+        format: MTLPixelFormat,
+        width: u32,
+        height: u32,
+        storage: MTLStorageMode,
+    ) -> Result<Texture, RenderError> {
+        // SAFETY: a 2D texture descriptor of a valid size and format.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format,
+                width as usize,
+                height as usize,
+                /* mipmapped= */ false,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(storage);
+        self.device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| error(format!("no {width} by {height} texture")))
+    }
+
+    /// The texture of the color target `desc`: the texture at its address,
+    /// or a new one if the address has none, or one of another size or
+    /// format.
+    fn target(&mut self, desc: TargetDesc) -> Result<Texture, RenderError> {
+        if let Some(target) = self.targets.get(&desc.address)
+            && target.desc == desc
+        {
+            return Ok(target.texture.clone());
+        }
+        let format = color_format(desc.format).ok_or_else(|| {
+            error(format!(
+                "the color target format {:#x} at {:#x}",
+                desc.format, desc.address
+            ))
+        })?;
+        let texture = self.new_texture(format, desc.width, desc.height, MTLStorageMode::Private)?;
+        self.targets.insert(
+            desc.address,
+            Target {
+                desc,
+                texture: texture.clone(),
+            },
+        );
+        Ok(texture)
+    }
+
+    /// Clears the color target `desc` to `color`, the four u32s of
+    /// SET_COLOR_CLEAR_VALUE, which hold floats for the float and
+    /// normalized formats that Smac has.
+    pub fn clear(&mut self, desc: TargetDesc, color: [u32; 4]) -> Result<(), RenderError> {
+        let texture = self.target(desc)?;
+        let [red, green, blue, alpha] = color.map(|bits| f64::from(f32::from_bits(bits)));
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        // SAFETY: index 0 is within the 8 color attachments of a pass.
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(&texture));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setClearColor(MTLClearColor {
+            red,
+            green,
+            blue,
+            alpha,
+        });
+        attachment.setStoreAction(MTLStoreAction::Store);
+        let buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| error("no command buffer"))?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        encoder.endEncoding();
+        buffer.commit();
+        Ok(())
+    }
+
+    /// The pixels of the color target at `address` as RGBA8 rows, with its
+    /// size, if a target is there. It waits for the commands before it.
+    pub fn read_rgba(&mut self, address: u64) -> Result<Option<(u32, u32, Vec<u8>)>, RenderError> {
+        let Some(target) = self.targets.get(&address) else {
+            return Ok(None);
+        };
+        let (width, height) = (target.desc.width, target.desc.height);
+        let source = target.texture.clone();
+        let copy = self.new_texture(
+            MTLPixelFormat::RGBA8Unorm,
+            width,
+            height,
+            MTLStorageMode::Shared,
+        )?;
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        // SAFETY: index 0 is within the 8 color attachments of a pass.
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(&copy));
+        attachment.setLoadAction(MTLLoadAction::DontCare);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        let buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| error("no command buffer"))?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| error("no render command encoder"))?;
+        encoder.setRenderPipelineState(&self.copy);
+        // SAFETY: fragment texture 0 is the source, which the copy shader
+        // samples; the strip has the 4 vertices of the vertex shader.
+        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(&source), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        encoder.endEncoding();
+        buffer.commit();
+        buffer.waitUntilCompleted();
+        Ok(Some((width, height, read_texture(&copy, width, height))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a Metal device: without one, the test says so and passes.
+    #[test]
+    fn a_cleared_target_reads_back_its_color() {
+        let mut gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let desc = TargetDesc {
+            address: 0x1_0000_0000,
+            width: 8,
+            height: 4,
+            format: 0xd5,
+        };
+        let color = [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits);
+        gpu.clear(desc, color).unwrap();
+        let (width, height, pixels) = gpu.read_rgba(desc.address).unwrap().unwrap();
+        assert_eq!((width, height), (8, 4));
+        for pixel in pixels.chunks(4) {
+            assert_eq!(pixel[0], 0xff);
+            assert!(pixel[1].abs_diff(0x80) <= 1, "{pixel:?}");
+            assert_eq!(pixel[2..], [0, 0xff]);
+        }
+        assert!(gpu.read_rgba(0x2_0000_0000).unwrap().is_none());
+    }
+}
