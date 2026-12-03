@@ -1617,7 +1617,12 @@ impl<M: UserMemory> Kernel<M> {
         let mut lines = Vec::new();
         for (&id, thread) in &self.threads {
             let state = self.scheduler.state(id);
-            let mut line = format!("thread {} {state:?}", id.0);
+            let mut line = format!(
+                "thread {} {state:?} priority {:?} core {:?}",
+                id.0,
+                self.scheduler.priority(id),
+                self.scheduler.core(id)
+            );
             if let Some(waits) = &thread.waits_for {
                 let objects: Vec<String> = waits
                     .iter()
@@ -3310,8 +3315,8 @@ mod tests {
         assert_eq!(order, [4, 3, 2]);
     }
 
-    /// The report names the state of a thread, the events that it waits
-    /// for with the label of each, and its deadline.
+    /// The report names the state, priority and core of a thread, the
+    /// events that it waits for with the label of each, and its deadline.
     #[test]
     fn the_thread_report_names_what_a_thread_waits_for() {
         let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
@@ -3329,7 +3334,7 @@ mod tests {
             .unwrap();
         assert!(
             line.starts_with(
-                "thread 2 Some(Waiting), waits for [event 0 (hid 100, clear), \
+                "thread 2 Some(Waiting) priority Some(44) core Some(1), waits for [event 0 (hid 100, clear), \
                  event 1 (kernel, signaled)], wakes in "
             ),
             "{line}"
