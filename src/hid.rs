@@ -1228,6 +1228,31 @@ impl Hid {
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 
+    /// DisconnectNpad (107): takes a u32 npad ID and the applet resource
+    /// user ID (libnx hid.c, hidDisconnectNpad), and disconnects the
+    /// controller of the npad, as Eden does (npad.cpp, DisconnectNpad): a
+    /// player loses its controller, and Handheld loses the handheld
+    /// controller of player 1.
+    fn disconnect_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let npad = input_u32("DisconnectNpad", request)?;
+        let mut shared = self.input.lock();
+        let player = match npad {
+            NPAD_ID_HANDHELD => {
+                (shared.players[0].0 == Some(ControllerType::Handheld)).then_some(0)
+            }
+            npad if (npad as usize) < PLAYERS => Some(npad as usize),
+            npad => {
+                return Err(Error::Unsupported(format!(
+                    "hid DisconnectNpad of the npad ID {npad:#x}"
+                )));
+            }
+        };
+        if let Some(player) = player {
+            shared.players[player].0 = None;
+        }
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
     /// SetNpadJoyHoldType (120): takes the applet resource user ID and the
     /// u64 NpadJoyHoldType (libnx hid.c, _hidCmdInU64AruidNoOut). Smac
     /// keeps it for GetNpadJoyHoldType; the controllers of Smac do not
@@ -1439,6 +1464,11 @@ impl Service for Hid {
             id: 79,
             name: "SetGyroscopeZeroDriftMode",
             handler: Hid::set_zero_drift_mode,
+        },
+        Command {
+            id: 107,
+            name: "DisconnectNpad",
+            handler: Hid::disconnect_npad,
         },
         Command {
             id: 120,
@@ -2190,6 +2220,28 @@ mod tests {
             hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
                 .is_err()
         );
+    }
+
+    /// DisconnectNpad takes the controller of a player away; the Handheld
+    /// npad takes the handheld controller of player 1 away.
+    #[test]
+    fn disconnect_npad_takes_the_controller_away() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        hid.input.lock().players[1].0 = Some(ControllerType::ProController);
+        hid.input.lock().players[0].0 = Some(ControllerType::Handheld);
+        let disconnect = |hid: &mut Hid, npad: u32| {
+            let mut data = npad.to_le_bytes().to_vec();
+            data.extend([0; 12]);
+            hid.invoke(&mut Client(Vec::new()), &request(107, &data, None))
+        };
+        let success = Reply::with_result(RESULT_SUCCESS);
+        assert_eq!(disconnect(&mut hid, 1).unwrap(), success);
+        assert_eq!(hid.input.lock().players[1].0, None);
+        assert_eq!(disconnect(&mut hid, NPAD_ID_HANDHELD).unwrap(), success);
+        assert_eq!(hid.input.lock().players[0].0, None);
+        assert!(disconnect(&mut hid, 0x30).is_err());
     }
 
     /// The hold type is vertical until the program sets it; Set takes
