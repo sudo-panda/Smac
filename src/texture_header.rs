@@ -27,6 +27,9 @@ pub struct TextureHeader {
     pub height: u32,
     pub depth: u32,
     pub layout: Layout,
+    /// GOBS_PER_BLOCK_DEPTH of a block-linear texture: log2 of the slices
+    /// of GOBs in a block (0 for pitch textures).
+    pub block_depth_log2: u32,
     /// COMPONENTS: the sizes of the components, or a compressed format.
     pub components: u32,
     /// R, G, B and A DATA_TYPE (1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 7 FLOAT).
@@ -83,6 +86,11 @@ impl TextureHeader {
             height: field(words, 175, 160) + 1,
             depth: field(words, 189, 176) + 1,
             layout,
+            block_depth_log2: if version == HEADER_VERSION_BLOCKLINEAR {
+                field(words, 104, 102)
+            } else {
+                0
+            },
             components: field(words, 6, 0),
             data_types: [
                 field(words, 9, 7),

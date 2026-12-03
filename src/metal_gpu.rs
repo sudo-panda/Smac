@@ -353,18 +353,19 @@ impl MetalGpu {
             .map(|target| target.texture.clone())
     }
 
-    /// A texture of `width` by `height` in `format` with the rows of
-    /// `bytes`, `row_bytes` apart (rows of blocks for compressed formats),
-    /// for shaders to read.
+    /// A texture of `kind` of `width` by `height` in `format`, from the
+    /// rows of each of `slices` (`row_bytes` apart): the layers of a 2D,
+    /// array or cube texture, or the depth slices of a 3D texture.
     pub(crate) fn upload(
         &self,
         format: MTLPixelFormat,
+        kind: MTLTextureType,
         width: u32,
         height: u32,
-        layers: &[Vec<u8>],
+        slices: &[Vec<u8>],
         row_bytes: usize,
     ) -> Result<Texture, RenderError> {
-        let texture = if layers.len() == 1 {
+        let texture = if kind == MTLTextureType::Type2D {
             self.new_texture(format, width, height, MTLStorageMode::Shared)?
         } else {
             // SAFETY: as in `new_texture`.
@@ -376,31 +377,43 @@ impl MetalGpu {
                     /* mipmapped= */ false,
                 )
             };
-            descriptor.setTextureType(MTLTextureType::Type2DArray);
-            // SAFETY: a layer count of the texture header (at most 2^14).
-            unsafe { descriptor.setArrayLength(layers.len()) };
+            descriptor.setTextureType(kind);
+            // SAFETY: counts from the texture header (at most 2^14).
+            unsafe {
+                match kind {
+                    MTLTextureType::Type3D => descriptor.setDepth(slices.len()),
+                    MTLTextureType::TypeCube => {}
+                    MTLTextureType::TypeCubeArray => descriptor.setArrayLength(slices.len() / 6),
+                    _ => descriptor.setArrayLength(slices.len()),
+                }
+            }
             descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
             descriptor.setStorageMode(MTLStorageMode::Shared);
             self.device
                 .newTextureWithDescriptor(&descriptor)
                 .ok_or_else(|| {
                     error(format!(
-                        "no {width} by {height} texture of {} layers",
-                        layers.len()
+                        "no {width} by {height} texture of {} slices",
+                        slices.len()
                     ))
                 })?
         };
-        let region = objc2_metal::MTLRegion {
-            origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
-            size: objc2_metal::MTLSize {
-                width: width as usize,
-                height: height as usize,
-                depth: 1,
-            },
-        };
-        for (slice, bytes) in layers.iter().enumerate() {
+        for (slice, bytes) in slices.iter().enumerate() {
+            let (z, slice) = if kind == MTLTextureType::Type3D {
+                (slice, 0)
+            } else {
+                (0, slice)
+            };
+            let region = objc2_metal::MTLRegion {
+                origin: objc2_metal::MTLOrigin { x: 0, y: 0, z },
+                size: objc2_metal::MTLSize {
+                    width: width as usize,
+                    height: height as usize,
+                    depth: 1,
+                },
+            };
             // SAFETY: `bytes` holds the rows of the whole region,
-            // `row_bytes` apart, and `slice` is a slice of the texture.
+            // `row_bytes` apart, and `slice` and `z` are in the texture.
             unsafe {
                 texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
                     region,

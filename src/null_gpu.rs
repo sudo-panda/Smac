@@ -1039,7 +1039,16 @@ impl Channel {
         for n in 0..(select & 0xf) {
             let target = self.color_target(subchannel, select >> (4 + 3 * n) & 7);
             if target.format == 0 {
-                return Err(format!("color target {n} of {:#x} is disabled", select));
+                // Disabled targets at the end of the list take no
+                // attachment; the outputs for them go nowhere.
+                if (n + 1..(select & 0xf)).any(|later| {
+                    self.color_target(subchannel, select >> (4 + 3 * later) & 7)
+                        .format
+                        != 0
+                }) {
+                    return Err(format!("color target {n} of {select:#x} is disabled"));
+                }
+                break;
             }
             targets.push(target);
         }
@@ -3595,6 +3604,40 @@ mod tests {
         assert!(enabled(&[(RENDER_ENABLE_A, 4)], 6).unwrap());
         assert!(!enabled(&[(GLOBAL_RENDER_ENABLE_A, 0), (RENDER_ENABLE_A, 1)], 0).unwrap());
         assert!(enabled(&[(RENDER_ENABLE_A, 2)], 0).is_err());
+    }
+
+    /// Disabled color targets at the end of SET_CT_SELECT take no
+    /// attachment; a disabled target before an enabled one is an error.
+    #[test]
+    fn trailing_disabled_color_targets_are_dropped() {
+        let targets = |select: u32| {
+            let mut words = vec![
+                header(1, 0, SET_OBJECT, 1),
+                AMPERE_B,
+                header(1, 0, CT_SELECT, 1),
+                select,
+                // Target 0 is enabled; target 1 has format 0 (disabled).
+                header(1, 0, 0x800 / 4, 5),
+                1,
+                0x8000,
+                8,
+                4,
+                0xd5,
+            ];
+            for (stage, kind, address) in [(1, 1, 0x1000), (5, 5, 0x2000)] {
+                let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+                words.extend([header(1, 0, base, 1), 1 | kind << 4]);
+                words.extend([header(1, 0, base + 0x14 / 4, 2), 1, address]);
+            }
+            let (mappings, mut memory, entry) = setup(&words);
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.draw_state(0).map(|state| state.targets.len())
+        };
+        // Two targets, 0 then 1: target 1 is dropped.
+        assert_eq!(targets(2 | 1 << 7), Ok(1));
+        // Two targets, 1 then 0: the disabled one comes first.
+        assert!(targets(2 | 1 << 4).is_err());
     }
 
     /// A clear draws into the color target of MRT_SELECT: its address,

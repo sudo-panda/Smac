@@ -936,9 +936,12 @@ impl MetalGpu {
     ) -> Result<Vec<(u32, Texture)>, RenderError> {
         let mut bound = Vec::new();
         for binding in &translation.textures {
-            let array = match binding.kind {
-                TextureKind::D2 => false,
-                TextureKind::D2Array => true,
+            let kind = match binding.kind {
+                TextureKind::D2 => MTLTextureType::Type2D,
+                TextureKind::D2Array => MTLTextureType::Type2DArray,
+                TextureKind::D3 => MTLTextureType::Type3D,
+                TextureKind::Cube => MTLTextureType::TypeCube,
+                TextureKind::CubeArray => MTLTextureType::TypeCubeArray,
                 kind => return Err(error(format!("the texture kind {kind:?}"))),
             };
             let (address, _) = constant_buffers
@@ -962,19 +965,19 @@ impl MetalGpu {
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
-            let texture = self.texture(&words, array, read)?;
+            let texture = self.texture(&words, kind, read)?;
             bound.push((binding.slot, texture));
         }
         Ok(bound)
     }
 
-    /// The texture of the texture header `words`, as a 2D array if `array`
+    /// The texture of the texture header `words`, as a texture of `kind`
     /// (the type that the function declares): a color target at its
     /// address, or a texture uploaded once from guest memory.
     fn texture(
         &mut self,
         words: &[u32; 8],
-        array: bool,
+        kind: MTLTextureType,
         read: &mut ReadGpu<'_>,
     ) -> Result<Texture, RenderError> {
         let header = TextureHeader::decode(words).map_err(error)?;
@@ -985,7 +988,7 @@ impl MetalGpu {
             }
             None => self.uploaded_texture(&header, words, read)?,
         };
-        texture_view(&texture, &header, array)
+        texture_view(&texture, &header, kind)
     }
 
     /// The texture of `header` (from the header `words`), uploaded from
@@ -1009,11 +1012,35 @@ impl MetalGpu {
         let blocks_wide = (header.width as usize).div_ceil(block_width);
         let blocks_high = (header.height as usize).div_ceil(block_height);
         let row_bytes = blocks_wide * block_bytes;
-        let layers = match header.texture_type {
-            TEXTURE_TYPE_TWO_D_ARRAY => header.depth as usize,
-            _ => 1,
+        // TEXTURE_TYPE (clb097tex.h): 2 THREE_D, 3 CUBEMAP, 5 TWO_D_ARRAY,
+        // 8 CUBEMAP_ARRAY; the others are 2D here.
+        let (kind, layers) = match header.texture_type {
+            2 => (MTLTextureType::Type3D, 1),
+            3 => (MTLTextureType::TypeCube, 6),
+            5 => (MTLTextureType::Type2DArray, header.depth as usize),
+            8 => (MTLTextureType::TypeCubeArray, header.depth as usize * 6),
+            _ => (MTLTextureType::Type2D, 1),
         };
         let linear: Vec<Vec<u8>> = match header.layout {
+            Layout::BlockLinear { block_height_log2 } if kind == MTLTextureType::Type3D => {
+                let depth = header.depth as usize;
+                let size = crate::tiling::block_linear_size_3d(
+                    row_bytes,
+                    blocks_high,
+                    depth,
+                    block_height_log2,
+                    header.block_depth_log2,
+                );
+                let tiled = read_bytes(read, header.address, size);
+                crate::tiling::deswizzle_3d(
+                    &tiled,
+                    row_bytes,
+                    blocks_high,
+                    depth,
+                    (block_height_log2, header.block_depth_log2),
+                    true,
+                )
+            }
             Layout::BlockLinear { block_height_log2 } => {
                 let size =
                     crate::tiling::block_linear_size(row_bytes, blocks_high, block_height_log2);
@@ -1039,7 +1066,7 @@ impl MetalGpu {
                     .collect()
             }
             Layout::Pitch { pitch } => {
-                if layers != 1 {
+                if layers != 1 || kind != MTLTextureType::Type2D {
                     return Err(error(format!("a pitch texture of {layers} layers")));
                 }
                 let pitch = pitch as usize;
@@ -1052,7 +1079,14 @@ impl MetalGpu {
                 ]
             }
         };
-        let texture = self.upload(format, header.width, header.height, &linear, row_bytes)?;
+        let texture = self.upload(
+            format,
+            kind,
+            header.width,
+            header.height,
+            &linear,
+            row_bytes,
+        )?;
         self.draw_caches
             .textures
             .insert((header.address, *words), texture.clone());
@@ -1253,9 +1287,6 @@ fn stencil_operation(op: u32) -> Option<MTLStencilOperation> {
     })
 }
 
-/// TEXTURE_TYPE_TWO_D_ARRAY of the texture header (clb097tex.h).
-const TEXTURE_TYPE_TWO_D_ARRAY: u32 = 5;
-
 /// The Metal swizzle of an X, Y, Z or W SOURCE of a texture header
 /// (clb097tex.h: IN_ZERO 0, IN_R to IN_A 2 to 5, IN_ONE_INT 6 and
 /// IN_ONE_FLOAT 7).
@@ -1272,12 +1303,12 @@ fn swizzle(source: u32) -> Result<MTLTextureSwizzle, RenderError> {
 }
 
 /// `texture` as the function reads it: with the swizzle of `header`, and
-/// as a 2D array if `array` (a 2D texture is an array of one layer, and an
-/// array read as 2D gives its first layer).
+/// of the type `kind` (a 2D texture is an array of one layer, and an array
+/// read as 2D gives its first layer).
 fn texture_view(
     texture: &Texture,
     header: &TextureHeader,
-    array: bool,
+    kind: MTLTextureType,
 ) -> Result<Texture, RenderError> {
     let channels = MTLTextureSwizzleChannels {
         red: swizzle(header.swizzle[0])?,
@@ -1291,14 +1322,22 @@ fn texture_view(
         blue: MTLTextureSwizzle::Blue,
         alpha: MTLTextureSwizzle::Alpha,
     };
-    let is_array = texture.textureType() == MTLTextureType::Type2DArray;
-    if is_array == array && channels == identity {
+    let have = texture.textureType();
+    if have == kind && channels == identity {
         return Ok(texture.clone());
     }
-    let (kind, slices) = if array {
-        (MTLTextureType::Type2DArray, texture.arrayLength())
-    } else {
-        (MTLTextureType::Type2D, 1)
+    let slices = match (have, kind) {
+        (_, MTLTextureType::Type2D) | (MTLTextureType::Type2D, MTLTextureType::Type2DArray) => 1,
+        (MTLTextureType::Type2DArray, MTLTextureType::Type2DArray) => texture.arrayLength(),
+        (MTLTextureType::Type3D, MTLTextureType::Type3D) => 1,
+        (MTLTextureType::TypeCube, MTLTextureType::TypeCube) => 6,
+        (MTLTextureType::TypeCubeArray, MTLTextureType::TypeCubeArray) => texture.arrayLength() * 6,
+        (have, kind) => {
+            return Err(error(format!(
+                "a texture of type {} read as type {}",
+                have.0, kind.0
+            )));
+        }
     };
     // SAFETY: the levels and slices are those of `texture`, whose usage
     // has PixelFormatView.
@@ -1656,6 +1695,7 @@ mod tests {
             texture_type: 1,
             srgb,
             max_mip_level: 0,
+            block_depth_log2: 0,
         }
     }
 
