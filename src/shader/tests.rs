@@ -283,6 +283,14 @@ fn pixel_gather() -> Vec<u8> {
                 .set(0, 12, 0xb66)
                 .bit(60, false)
                 .set(87, 90, 1),
+            // IMAD.X R28, R4, R5, ~R6, P0.
+            alu(0x024, 1, 28, 4)
+                .set(32, 40, r(5))
+                .set(64, 72, r(6))
+                .bit(74, true)
+                .bit(75, true)
+                .set(81, 84, 7)
+                .set(87, 90, 0),
             // SGXT R18, R4, 0x8 (signed).
             Builder::new(0x81a)
                 .set(16, 24, r(18))
@@ -665,6 +673,7 @@ fn gathers_offsets_and_the_new_memory_forms() {
         "r18 = uint(int(r4 << 24u) >> 24u);",
         "float4 t = t1.sample(s1, float2(smac_f(r4), smac_f(r5)));",
         "float4 t = t0.read(uint2(r4, r5), 0u);",
+        "r28 = (r4 * r5 + ~r6 + (p0 ? 1u : 0u));",
     ] {
         assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
     }

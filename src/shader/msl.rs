@@ -588,9 +588,21 @@ impl<'a> Emitter<'a> {
                 c,
                 signed,
                 wide,
+                carry,
             } => {
                 let a = self.int(a)?;
                 let b = self.int(b)?;
+                if let Some(carry) = carry {
+                    let plain = self.int(&Src { neg: false, ..*c })?;
+                    let addend = if c.neg { format!("~{plain}") } else { plain };
+                    let carry = self.pred(*carry);
+                    self.assign(
+                        &mut out,
+                        *dst,
+                        format!("({a} * {b} + {addend} + ({carry} ? 1u : 0u))"),
+                    );
+                    return Ok(out);
+                }
                 if *wide {
                     let Operand::Reg(c_reg) = c.operand else {
                         return Err("IMAD.WIDE with a non-register addend".into());

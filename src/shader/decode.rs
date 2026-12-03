@@ -392,6 +392,9 @@ pub enum Op {
         signed: bool,
         /// IMAD.WIDE: a 64-bit result in `dst` and the next register.
         wide: bool,
+        /// IMAD.X (bit 74): the carry predicate added, and `c.neg` a
+        /// bitwise NOT of c (Lichii lower_to_maxwell.h, "IMAD.X").
+        carry: Option<Pred>,
     },
     Imnmx {
         dst: Reg,
@@ -1149,14 +1152,21 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
             if !pred_dst(word, 81, alu.uniform).is_discard() {
                 return Err("IMAD predicate output".into());
             }
-            unused_carry(word)?;
+            let wide = op9 & 0xff == 0x25;
+            let carry = if word.bit(74) && !wide {
+                Some(pred_src(word, 87, 90, alu.uniform))
+            } else {
+                unused_carry(word)?;
+                None
+            };
             Op::Imad {
                 dst,
                 a,
                 b,
                 c,
                 signed,
-                wide: op9 & 0xff == 0x25,
+                wide,
+                carry,
             }
         }
         // I2FP.F32.S32/U32: the I2F fields, signed in bit 74 (Lichii
