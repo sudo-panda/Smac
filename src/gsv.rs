@@ -428,6 +428,42 @@ impl GraphicsSupervisor {
         )
     }
 
+    /// Command 991 (CalculateDecoderImagePoolBuffer in Lichii and
+    /// Eglantine): takes an image preference of 16 u32s and a u32 count,
+    /// and gives the u64 size and the u64 alignment of a pool of decoder
+    /// images, as Lichii and Eglantine compute them (nx2_gsv.h,
+    /// Nx2CalculateDecoderImageLayout): word 1 of the preference is a code
+    /// (1 and 4 NV12, 2 and 5 BGRA8, others RGBA8), word 2 the width less 1
+    /// (bits 15:0) and the height less 1 (bits 31:16); rows of 64-byte
+    /// aligned pitch, in blocks of 128 rows, then the chroma plane of NV12;
+    /// times the count (at least 1); 8 KiB alignment (NX2_NOTES.md row 96).
+    fn command_991(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 991";
+        let code = tipc_word(CALL, request, 1)?;
+        let extent = tipc_word(CALL, request, 2)?;
+        let count = u64::from(tipc_word(CALL, request, 16)?.max(1));
+        let width = u64::from(extent & 0xffff) + 1;
+        let height = u64::from(extent >> 16) + 1;
+        let nv12 = matches!(code, 1 | 4);
+        const BLOCK_ROWS: u64 = 128;
+        let pitch = (width * if nv12 { 1 } else { 4 }).next_multiple_of(64);
+        let luma = pitch * height.next_multiple_of(BLOCK_ROWS);
+        let chroma = if nv12 {
+            pitch * height.div_ceil(2).next_multiple_of(BLOCK_ROWS)
+        } else {
+            0
+        };
+        let size = (luma + chroma) * count;
+        const ALIGNMENT: u64 = 64 * 128;
+        let mut data = size.to_le_bytes().to_vec();
+        data.extend_from_slice(&ALIGNMENT.to_le_bytes());
+        undocumented(context, CALL, data)
+    }
+
     /// Command 901 (VideoInitialize in Lichii, a guess): the SDK sends it
     /// first when it starts the video decoder
     /// (nn::codec::video::detail::ipc::Initialize, NX2_NOTES.md row 105).
@@ -829,6 +865,11 @@ impl Service for GraphicsSupervisor {
             id: 202,
             name: "OpenSyncptSession (Lichii's name)",
             handler: GraphicsSupervisor::command_202,
+        },
+        Command {
+            id: 991,
+            name: "CalculateDecoderImagePoolBuffer (Lichii's name)",
+            handler: GraphicsSupervisor::command_991,
         },
         Command {
             id: 901,
@@ -3291,6 +3332,32 @@ mod tests {
         assert_eq!(context.events, [true]);
         assert!(graphics.slot_waits.lock().is_empty());
         assert_eq!(context.warnings.len(), 6);
+    }
+
+    /// The size of a pool of decoder images: NV12 has a chroma plane of
+    /// half the rows, RGBA8 has 4 bytes a pixel; pitches are 64-byte
+    /// aligned, rows come in blocks of 128, and a count of 0 is 1.
+    #[test]
+    fn decoder_image_pools_have_the_size_of_lichii() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut pool = |code: u32, width: u32, height: u32, count: u32| {
+            let mut words = [0_u32; 17];
+            words[1] = code;
+            words[2] = (width - 1) | (height - 1) << 16;
+            words[16] = count;
+            let request = Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(991)
+            };
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            let size = u64::from_le_bytes(reply.data[0..8].try_into().unwrap());
+            let alignment = u64::from_le_bytes(reply.data[8..16].try_into().unwrap());
+            assert_eq!(alignment, 0x2000);
+            size
+        };
+        assert_eq!(pool(1, 1920, 1080, 2), 1920 * (1152 + 640) * 2);
+        assert_eq!(pool(3, 100, 100, 0), 448 * 128);
     }
 
     /// The second session shares the events of the IDs.
