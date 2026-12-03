@@ -368,7 +368,7 @@ fn vertex_loop() -> Vec<u8> {
 }
 
 /// A vertex shader that reads a constant buffer and global memory.
-fn vertex_memory() -> Vec<u8> {
+pub(crate) fn vertex_memory() -> Vec<u8> {
     let header = HeaderBuilder::new(1).field(428, 4, 0xf);
     program(
         header,

@@ -33,6 +33,7 @@ use crate::shader::{self, Input, Stage, TextureKind, Translation};
 use crate::texture_header::{Layout, TextureHeader};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Reads guest GPU memory: copies the bytes at a GPU address, and gives
 /// false if they are not mapped.
@@ -358,6 +359,39 @@ impl MetalGpu {
                 keep.push(data);
             }
         }
+        for (stage, program, constant_buffers) in [
+            (Stage::Vertex, &vertex, &state.vertex_constant_buffers),
+            (Stage::Pixel, &pixel, &state.pixel_constant_buffers),
+        ] {
+            let Some(slot) = program.translation.global_memory_buffer else {
+                continue;
+            };
+            let (table, data) = self.global_memory(&program.translation, constant_buffers, read)?;
+            // SAFETY: the table and its buffers outlive the command buffer
+            // (`keep`); the shader reads the buffers through the GPU
+            // addresses of the table, so they are made resident.
+            unsafe {
+                let stages = match stage {
+                    Stage::Vertex => {
+                        encoder.setVertexBuffer_offset_atIndex(Some(&table), 0, slot as usize);
+                        objc2_metal::MTLRenderStages::Vertex
+                    }
+                    Stage::Pixel => {
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&table), 0, slot as usize);
+                        objc2_metal::MTLRenderStages::Fragment
+                    }
+                };
+                for buffer in &data {
+                    encoder.useResource_usage_stages(
+                        ProtocolObject::from_ref(&**buffer),
+                        objc2_metal::MTLResourceUsage::Read,
+                        stages,
+                    );
+                }
+            }
+            keep.push(table);
+            keep.extend(data);
+        }
         for (stage, bound) in [Stage::Vertex, Stage::Pixel].into_iter().zip(&textures) {
             for (slot, texture) in bound {
                 // SAFETY: the texture and sampler slots are those of the
@@ -450,6 +484,48 @@ impl MetalGpu {
         buffer.commit();
         drop(keep);
         Ok(())
+    }
+
+    /// The global memory table of `translation` (crate::shader): entry 0
+    /// holds the number of ranges, and each range the GPU address, the size
+    /// and the Metal GPU address of a copy of the memory at a pointer of
+    /// the constant buffers. Gives the table and the copies.
+    fn global_memory(
+        &self,
+        translation: &Translation,
+        constant_buffers: &[Option<(u64, u32)>],
+        read: &mut ReadGpu<'_>,
+    ) -> Result<(Buffer, Vec<Buffer>), RenderError> {
+        /// The bytes of a range whose size is 0 or more than `MAX_RANGE`.
+        const WINDOW: u64 = 0x1_0000;
+        const MAX_RANGE: u64 = 0x100_0000;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for &(cbuf, offset) in &translation.global_pointers {
+            let Some((address, _)) = constant_buffers.get(cbuf as usize).copied().flatten() else {
+                continue;
+            };
+            let entry = read_bytes(read, address + u64::from(offset), 12);
+            let pointer = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let size = u64::from(u32::from_le_bytes(entry[8..].try_into().unwrap()));
+            let size = if size == 0 || size > MAX_RANGE {
+                WINDOW
+            } else {
+                size
+            };
+            if pointer != 0 && !ranges.iter().any(|&(start, _)| start == pointer) {
+                ranges.push((pointer, size));
+            }
+        }
+        let mut table: Vec<u64> = vec![ranges.len() as u64, 0, 0, 0];
+        let mut data = Vec::new();
+        for (address, size) in ranges {
+            let bytes = read_bytes(read, address, size as usize);
+            let buffer = self.buffer(&bytes)?;
+            table.extend([address, size, buffer.gpuAddress(), 0]);
+            data.push(buffer);
+        }
+        let bytes: Vec<u8> = table.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Ok((self.buffer(&bytes)?, data))
     }
 
     /// A shared buffer with `bytes`.
@@ -785,7 +861,7 @@ impl MetalGpu {
 mod tests {
     use super::*;
     use crate::metal_gpu::MetalGpu;
-    use crate::shader::tests::{pixel_constant, vertex_passthrough};
+    use crate::shader::tests::{pixel_constant, vertex_memory, vertex_passthrough};
 
     #[test]
     fn vertex_formats_and_topologies_map_to_metal() {
@@ -798,6 +874,58 @@ mod tests {
         assert_eq!(primitive_type(4), Some(MTLPrimitiveType::Triangle));
         assert_eq!(primitive_type(5), Some(MTLPrimitiveType::TriangleStrip));
         assert_eq!(primitive_type(7), None);
+    }
+
+    /// The bytes of a Metal buffer.
+    fn contents(buffer: &Buffer) -> Vec<u8> {
+        // SAFETY: a shared buffer has `length` bytes at `contents`, and no
+        // command buffer writes it.
+        unsafe {
+            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
+        }
+        .to_vec()
+    }
+
+    /// The global memory table has the count of ranges, then the GPU
+    /// address, size and Metal address of a copy of each range at a
+    /// pointer of the constant buffers; a size of 0 reads a window of 64
+    /// KiB.
+    #[test]
+    fn global_memory_comes_from_the_pointers_in_constant_buffers() {
+        let gpu = match MetalGpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if error.to_string().contains("no Metal device") => {
+                eprintln!("skipped: this machine has no Metal device");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let translation = crate::shader::translate(Stage::Vertex, &vertex_memory()).unwrap();
+        assert_eq!(translation.global_pointers, [(0, 0x40)]);
+        for (size, read_size) in [(0x20_u32, 0x20_usize), (0, 0x1_0000)] {
+            // Constant buffer 0 at 0x1000 holds the pointer 0x2000 and the
+            // size at 0x40; the memory at 0x2000 counts up.
+            let mut memory: Vec<u8> = (0..0x1_4000).map(|i| (i % 251) as u8).collect();
+            memory[0x1040..0x1048].copy_from_slice(&0x2000_u64.to_le_bytes());
+            memory[0x1048..0x104c].copy_from_slice(&size.to_le_bytes());
+            let mut read = |address: u64, bytes: &mut [u8]| {
+                let at = address as usize;
+                bytes.copy_from_slice(&memory[at..at + bytes.len()]);
+                true
+            };
+            let (table, data) = gpu
+                .global_memory(&translation, &[Some((0x1000, 0x100))], &mut read)
+                .unwrap();
+            let table = contents(&table);
+            let word = |i: usize| u64::from_le_bytes(table[8 * i..8 * i + 8].try_into().unwrap());
+            assert_eq!(word(0), 1);
+            assert_eq!((word(4), word(5)), (0x2000, read_size as u64));
+            assert_eq!(word(6), data[0].gpuAddress());
+            let expected: Vec<u8> = (0x2000..0x2000 + read_size)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            assert_eq!(contents(&data[0])[..read_size], expected);
+        }
     }
 
     /// A triangle that covers an 8 by 4 target, with a passthrough vertex
