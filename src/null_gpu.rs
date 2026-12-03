@@ -21,6 +21,11 @@
 //! It ignores all other methods: they set state, draw, compute or copy, and
 //! the null GPU does none of that, so memory that they write keeps its old
 //! bytes.
+//!
+//! It also runs the QMDs of AMPERE_COMPUTE_B (classes/compute/
+//! clc7c0qmd.h, QMD V03_00) for their releases, with their reductions
+//! (`Qmds`): a QMD completes without its shader when it is scheduled and its
+//! dependence count is 0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -88,6 +93,94 @@ const DMA_SEMAPHORE_B: u32 = 0x244 / 4;
 const DMA_SEMAPHORE_PAYLOAD: u32 = 0x248 / 4;
 const DMA_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x24c / 4;
 const DMA_LAUNCH: u32 = 0x300 / 4;
+
+/// The QMD methods of AMPERE_COMPUTE_B, in words (clc7c0.h).
+const SET_QMD_VIRTUALIZATION_CONTROL: u32 = 0x29c / 4;
+const SEND_PCAS_A: u32 = 0x2b4 / 4;
+const SEND_PCAS_B: u32 = 0x2b8 / 4;
+const SEND_SIGNALING_PCAS_B: u32 = 0x2bc / 4;
+const SEND_SIGNALING_PCAS2_B: u32 = 0x2c0 / 4;
+const SET_INLINE_QMD_ADDRESS_A: u32 = 0x318 / 4;
+const SET_INLINE_QMD_ADDRESS_B: u32 = 0x31c / 4;
+/// LOAD_INLINE_QMD_DATA(0); LOAD_INLINE_QMD_DATA(i) is `i` words after it.
+const LOAD_INLINE_QMD_DATA: u32 = 0x320 / 4;
+/// LOAD_INLINE_QMD_DATA(63), the last word of an inline QMD.
+const LOAD_INLINE_QMD_DATA_LAST: u32 = LOAD_INLINE_QMD_DATA + QMD_WORDS as u32 - 1;
+
+/// The number of u32 words of a QMD V03_00: its last field is
+/// DEBUG_ID_LOWER, MW(2047:2016) (clc7c0qmd.h).
+const QMD_WORDS: usize = 64;
+const QMD_SIZE: usize = QMD_WORDS * 4;
+
+/// A field MW(hi:lo) of a QMD: bits `lo` to `hi` of the QMD as an array of
+/// u32 words (clc7c0qmd.h).
+#[derive(Clone, Copy, Debug)]
+struct Field {
+    hi: u32,
+    lo: u32,
+}
+
+const fn mw(hi: u32, lo: u32) -> Field {
+    Field { hi, lo }
+}
+
+/// Fields of QMD V03_00 (clc7c0qmd.h, NVC7C0_QMDV03_00_*).
+const IS_QUEUE: Field = mw(136, 136);
+const REQUIRE_SCHEDULING_PCAS: Field = mw(140, 140);
+const DEPENDENCE_COUNTER: Field = mw(157, 142);
+const DEPENDENT_QMD0_POINTER: Field = mw(511, 480);
+const DEPENDENT_QMD0_ENABLE: Field = mw(512, 512);
+const DEPENDENT_QMD0_ACTION: Field = mw(515, 513);
+const DEPENDENT_QMD1_ENABLE: Field = mw(517, 517);
+const QMD_VERSION: Field = mw(579, 576);
+const QMD_MAJOR_VERSION: Field = mw(583, 580);
+
+/// The values of DEPENDENT_QMD0_ACTION.
+const QMD_SCHEDULE: u32 = 1;
+const QMD_INVALIDATE_COPY_SCHEDULE: u32 = 3;
+const QMD_DECREMENT_DEPENDENCE: u32 = 4;
+
+/// The release slots of QMD V03_00, by name and first bit: RELEASE0 at
+/// MW(799:768), RELEASE1 at MW(927:896) and RELEASE2 at MW(1695:1664).
+/// Lichii says that NVN2 patches RELEASE2, in word 52, for the syncs from
+/// one queue to another (native_qmd.h, NativeQmdScheduler::ReleaseSlots;
+/// NX2_NOTES.md row 60).
+const RELEASE_SLOTS: [(&str, u32); 3] = [("RELEASE0", 768), ("RELEASE1", 896), ("RELEASE2", 1664)];
+
+/// The fields of a release slot, from the first bit of the slot: each slot
+/// has the fields of RELEASE0 at the same offsets.
+const RELEASE_ADDRESS_LOWER: Field = mw(31, 0);
+const RELEASE_ADDRESS_UPPER: Field = mw(39, 32);
+const RELEASE_MEMBAR_TYPE: Field = mw(51, 51);
+const RELEASE_REDUCTION_OP: Field = mw(54, 52);
+const RELEASE_ENABLE: Field = mw(55, 55);
+const RELEASE_REDUCTION_FORMAT: Field = mw(57, 56);
+const RELEASE_REDUCTION_ENABLE: Field = mw(58, 58);
+const RELEASE_TRAP_TYPE: Field = mw(60, 59);
+const RELEASE_PAYLOAD64B: Field = mw(61, 61);
+const RELEASE_STRUCTURE_SIZE: Field = mw(63, 62);
+const RELEASE_PAYLOAD_LOWER: Field = mw(95, 64);
+
+/// STRUCTURE_SIZE SEMAPHORE_ONE_WORD of a release slot.
+const SEMAPHORE_ONE_WORD: u32 = 1;
+
+/// The values of REDUCTION_OP of a release slot.
+const RED_ADD: u32 = 0;
+const RED_MIN: u32 = 1;
+const RED_MAX: u32 = 2;
+const RED_INC: u32 = 3;
+const RED_DEC: u32 = 4;
+const RED_AND: u32 = 5;
+const RED_OR: u32 = 6;
+
+/// The most QMD actions that one signal runs, with the actions of the
+/// dependent QMDs, as in Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+/// A QMD whose dependent QMD is itself would run without end.
+const QMD_CHAIN_LIMIT: usize = 256;
+
+/// The most QMDs that the scheduler keeps, as in Lichii (native_qmd.h,
+/// NativeQmdScheduler::Signal).
+const QMD_TABLE_LIMIT: usize = 4096;
 
 /// Whether the words of a GPFIFO entry go on after a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,18 +272,27 @@ pub struct Channel {
     blocked: Option<Block>,
     /// When the channel began to wait, and whether it wrote its warning.
     waits_since: Option<(Instant, bool)>,
+    /// The QMDs, which the channels of a GPU share.
+    qmds: Qmds,
 }
 
 /// The channels of the null GPU, by the sync point of each channel, which
-/// the nvdrv sessions and the GPU task share.
+/// the nvdrv sessions and the GPU task share, and their QMDs.
 #[derive(Clone, Debug, Default)]
-pub struct Channels(Arc<Mutex<BTreeMap<u32, Channel>>>);
+pub struct Channels {
+    channels: Arc<Mutex<BTreeMap<u32, Channel>>>,
+    qmds: Qmds,
+}
 
 impl Channels {
     /// Runs `change` on the channel of the sync point `id`, a new channel
     /// if it has none.
     pub fn with<R>(&self, id: u32, change: impl FnOnce(&mut Channel) -> R) -> R {
-        change(self.lock().entry(id).or_default())
+        let qmds = &self.qmds;
+        change(self.lock().entry(id).or_insert_with(|| Channel {
+            qmds: qmds.clone(),
+            ..Channel::default()
+        }))
     }
 
     /// Removes the channel of the sync point `id`, with its work.
@@ -219,7 +321,9 @@ impl Channels {
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Channel>> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.channels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -500,8 +604,128 @@ impl Channel {
             (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
                 self.dma_semaphore(subchannel, value, mappings, memory)
             }
+            // SEND_PCAS_B: FROM 23:0 and DELTA 31:24. Lichii ignores it
+            // (kepler_compute.cpp, KeplerCompute::ProcessNativeMethod), and
+            // clc7c0.h does not say what it does.
+            (AMPERE_COMPUTE_B, SEND_PCAS_B) => Err(Error::Unsupported(format!(
+                "GPU SEND_PCAS_B {value:#x} for the QMD at {:#x}: Smac runs only \
+                 SEND_SIGNALING_PCAS_B and SEND_SIGNALING_PCAS2_B",
+                self.pcas_address(subchannel)
+            ))),
+            (AMPERE_COMPUTE_B, SEND_SIGNALING_PCAS_B) => {
+                self.send_signaling_pcas(subchannel, value, mappings, memory)
+            }
+            (AMPERE_COMPUTE_B, SEND_SIGNALING_PCAS2_B) => {
+                self.send_signaling_pcas2(subchannel, value, mappings, memory)
+            }
+            (AMPERE_COMPUTE_B, LOAD_INLINE_QMD_DATA_LAST) => {
+                self.inline_qmd(subchannel, mappings, memory)
+            }
             _ => Ok(()),
         }
+    }
+
+    /// The QMD address of SEND_PCAS_A: QMD_ADDRESS_SHIFTED8 31:0.
+    fn pcas_address(&self, subchannel: usize) -> u64 {
+        u64::from(self.engine_value(subchannel, SEND_PCAS_A)) << 8
+    }
+
+    /// SEND_SIGNALING_PCAS_B of AMPERE_COMPUTE_B: INVALIDATE 0:0 and
+    /// SCHEDULE 1:1, for the QMD of SEND_PCAS_A. The two bits have the
+    /// values of the PCAS actions NOP, INVALIDATE, SCHEDULE and
+    /// INVALIDATE_COPY_SCHEDULE of SEND_SIGNALING_PCAS2_B, and Lichii runs
+    /// them as those actions (kepler_compute.cpp,
+    /// KeplerCompute::ProcessNativeMethod).
+    fn send_signaling_pcas(
+        &self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let action = match value & 3 {
+            0 => Pcas::Nop,
+            1 => Pcas::Invalidate,
+            2 => Pcas::Schedule,
+            _ => Pcas::InvalidateCopySchedule,
+        };
+        let address = self.pcas_address(subchannel);
+        self.qmds.signal(address, action, mappings, memory)
+    }
+
+    /// SEND_SIGNALING_PCAS2_B of AMPERE_COMPUTE_B: PCAS_ACTION 3:0 and
+    /// OFFSET_MINUS_ONE 23:14, for the QMD of SEND_PCAS_A.
+    /// INCREMENT_DEPENDENCE and DECREMENT_DEPENDENCE change the dependence
+    /// count by OFFSET_MINUS_ONE plus 1, and SELECT 13:8 changes nothing, as
+    /// in Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+    fn send_signaling_pcas2(
+        &self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = self.pcas_address(subchannel);
+        let amount = (value >> 14 & 0x3ff) + 1;
+        let action = match value & 0xf {
+            0 => Pcas::Nop,
+            1 => Pcas::Invalidate,
+            2 => Pcas::Schedule,
+            3 => Pcas::InvalidateCopySchedule,
+            7 => Pcas::DecrementDependence(amount),
+            0xc => Pcas::IncrementDependence(amount),
+            action => {
+                return Err(Error::Unsupported(format!(
+                    "GPU SEND_SIGNALING_PCAS2_B {value:#x} for the QMD at {address:#x}: Smac \
+                     does not run the PCAS action {}",
+                    pcas_action_name(action)
+                )));
+            }
+        };
+        self.qmds.signal(address, action, mappings, memory)
+    }
+
+    /// LOAD_INLINE_QMD_DATA(63) of AMPERE_COMPUTE_B: the last word of the
+    /// QMD of LOAD_INLINE_QMD_DATA(0) to (63), whose address is in
+    /// SET_INLINE_QMD_ADDRESS_A (QMD_ADDRESS_SHIFTED8_UPPER 31:0) and _B
+    /// (QMD_ADDRESS_SHIFTED8_LOWER 31:0). clc7c0.h does not say what the
+    /// GPU does with an inline QMD. As in Lichii (kepler_compute.cpp,
+    /// KeplerCompute::ProcessNativeMethod), the last word writes the QMD to
+    /// its address, and runs INVALIDATE_COPY_SCHEDULE for it if
+    /// SET_QMD_VIRTUALIZATION_CONTROL has SEND_PCAS_ENABLE 24:24 or the QMD
+    /// does not have REQUIRE_SCHEDULING_PCAS.
+    fn inline_qmd(
+        &self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let shifted = u64::from(self.engine_value(subchannel, SET_INLINE_QMD_ADDRESS_A)) << 32
+            | u64::from(self.engine_value(subchannel, SET_INLINE_QMD_ADDRESS_B));
+        if shifted >> 56 != 0 {
+            return Err(Error::Unsupported(format!(
+                "GPU inline QMD at the address {shifted:#x} shifted left by 8, which does not fit \
+                 in 64 bits"
+            )));
+        }
+        let address = shifted << 8;
+        let mut qmd = Qmd([0; QMD_WORDS]);
+        for (index, word) in qmd.0.iter_mut().enumerate() {
+            *word = self.engine_value(subchannel, LOAD_INLINE_QMD_DATA + index as u32);
+        }
+        if !is_mapped(mappings, address, QMD_SIZE as u64) {
+            return Err(Error::Unsupported(format!(
+                "GPU inline QMD at {address:#x}, which is not mapped"
+            )));
+        }
+        let bytes: Vec<u8> = qmd.0.iter().flat_map(|word| word.to_le_bytes()).collect();
+        write_gpu(mappings, memory, address, &bytes)?;
+        let control = self.engine_value(subchannel, SET_QMD_VIRTUALIZATION_CONTROL);
+        if control >> 24 & 1 == 1 || qmd.get(REQUIRE_SCHEDULING_PCAS) == 0 {
+            self.qmds
+                .signal(address, Pcas::InvalidateCopySchedule, mappings, memory)?;
+        }
+        Ok(())
     }
 
     fn host_value(&self, method: u32) -> u32 {
@@ -752,6 +976,387 @@ impl Channel {
             ))),
         }
     }
+}
+
+/// A PCAS action for a QMD (clc7c0.h, SEND_SIGNALING_PCAS2_B_PCAS_ACTION),
+/// with the amount of the dependence actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pcas {
+    Nop,
+    Invalidate,
+    Schedule,
+    InvalidateCopySchedule,
+    DecrementDependence(u32),
+    IncrementDependence(u32),
+}
+
+/// The name of the PCAS action `action` of SEND_SIGNALING_PCAS2_B
+/// (clc7c0.h), for errors.
+fn pcas_action_name(action: u32) -> String {
+    let name = match action {
+        0 => "NOP",
+        1 => "INVALIDATE",
+        2 => "SCHEDULE",
+        3 => "INVALIDATE_COPY_SCHEDULE",
+        6 => "INCREMENT_PUT",
+        7 => "DECREMENT_DEPENDENCE",
+        8 => "PREFETCH",
+        9 => "PREFETCH_SCHEDULE",
+        0xa => "INVALIDATE_PREFETCH_COPY_SCHEDULE",
+        0xb => "INVALIDATE_PREFETCH_COPY_FORCE_REQUIRE_SCHEDULING",
+        0xc => "INCREMENT_DEPENDENCE",
+        0xd => "INCREMENT_CWD_REF_COUNTER",
+        _ => return format!("{action:#x}, which clc7c0.h does not define"),
+    };
+    format!("{name} ({action:#x})")
+}
+
+/// The words of a QMD.
+struct Qmd([u32; QMD_WORDS]);
+
+impl Qmd {
+    /// The value of `field`, of at most 32 bits.
+    fn get(&self, field: Field) -> u32 {
+        let word = (field.lo / 32) as usize;
+        let low = u64::from(self.0[word]);
+        let high = self.0.get(word + 1).copied().map_or(0, u64::from);
+        let width = field.hi - field.lo + 1;
+        ((high << 32 | low) >> (field.lo % 32) & ((1 << width) - 1)) as u32
+    }
+
+    /// The value of the field `field` of the release slot whose first bit
+    /// is `slot`.
+    fn slot_field(&self, slot: u32, field: Field) -> u32 {
+        self.get(mw(slot + field.hi, slot + field.lo))
+    }
+}
+
+/// The scheduling state of a QMD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QmdState {
+    /// Not scheduled yet, with the changes of its dependence count that
+    /// came before.
+    Unscheduled { deferred: i64 },
+    /// Scheduled: it runs when its dependence count reaches 0.
+    Waiting { count: i64 },
+    /// Completed, with the changes of its dependence count that came after.
+    Completed { deferred: i64 },
+}
+
+/// The QMDs of a GPU by GPU address, and their scheduling, which all its
+/// channels share: a program may schedule a QMD on one channel and
+/// decrement its dependence count on another (Lichii NX2_NOTES.md row 84;
+/// native_qmd.h, NativeQmdScheduler::shared_states).
+///
+/// clc7c0.h names the PCAS actions, but does not say what they do, so the
+/// scheduler follows Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+/// SCHEDULE loads the DEPENDENCE_COUNTER of a QMD that is not scheduled, and
+/// INVALIDATE_COPY_SCHEDULE loads it in each state. The changes of the
+/// count that came before the load add to it. A scheduled QMD runs when its
+/// count is 0: its shader does not run, its releases land, and its
+/// dependent QMD gets its action. A completed QMD keeps the changes of its
+/// count until INVALIDATE_COPY_SCHEDULE loads it again; SCHEDULE does not
+/// run it again. NOP and INVALIDATE change nothing.
+#[derive(Clone, Debug, Default)]
+struct Qmds(Arc<Mutex<HashMap<u64, QmdState>>>);
+
+impl Qmds {
+    /// Runs the PCAS action `action` for the QMD at the GPU address
+    /// `address`, and the actions of the QMDs that it runs for their
+    /// dependent QMDs.
+    fn signal(
+        &self,
+        address: u64,
+        action: Pcas,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let mut states = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut requests = VecDeque::from([(address, action)]);
+        let mut actions = 0;
+        while let Some((address, action)) = requests.pop_front() {
+            actions += 1;
+            if actions > QMD_CHAIN_LIMIT {
+                return Err(Error::Unsupported(format!(
+                    "GPU QMD at {address:#x}: a chain of more than {QMD_CHAIN_LIMIT} actions of \
+                     dependent QMDs"
+                )));
+            }
+            let delta = match action {
+                Pcas::Nop | Pcas::Invalidate => continue,
+                Pcas::Schedule | Pcas::InvalidateCopySchedule => 0,
+                Pcas::DecrementDependence(amount) => -i64::from(amount),
+                Pcas::IncrementDependence(amount) => i64::from(amount),
+            };
+            make_room(&mut states, address)?;
+            let state = states
+                .entry(address)
+                .or_insert(QmdState::Unscheduled { deferred: 0 });
+            let load = match (action, *state) {
+                (Pcas::Schedule, QmdState::Unscheduled { deferred })
+                | (
+                    Pcas::InvalidateCopySchedule,
+                    QmdState::Unscheduled { deferred } | QmdState::Completed { deferred },
+                ) => Some(deferred),
+                (Pcas::InvalidateCopySchedule, QmdState::Waiting { .. }) => Some(0),
+                _ => None,
+            };
+            *state = match (load, *state) {
+                (Some(deferred), _) => {
+                    let qmd = read_qmd(mappings, memory, address)?;
+                    let counter = i64::from(qmd.get(DEPENDENCE_COUNTER));
+                    QmdState::Waiting {
+                        count: counter.saturating_add(deferred),
+                    }
+                }
+                (None, QmdState::Unscheduled { deferred }) => QmdState::Unscheduled {
+                    deferred: deferred.saturating_add(delta),
+                },
+                (None, QmdState::Waiting { count }) => QmdState::Waiting {
+                    count: count.saturating_add(delta),
+                },
+                (None, QmdState::Completed { deferred }) => QmdState::Completed {
+                    deferred: deferred.saturating_add(delta),
+                },
+            };
+            let QmdState::Waiting { count } = *state else {
+                continue;
+            };
+            if count > 0 {
+                continue;
+            }
+            if count < 0 {
+                return Err(Error::Unsupported(format!(
+                    "GPU QMD at {address:#x}: its dependence count went below 0, to {count}"
+                )));
+            }
+            *state = QmdState::Completed { deferred: 0 };
+            // The program may change the releases of a QMD while it waits,
+            // so the QMD is read again when it runs, as in Lichii
+            // (native_qmd.h, NativeQmdScheduler::Signal).
+            let qmd = read_qmd(mappings, memory, address)?;
+            qmd_releases(&qmd, address, mappings, memory)?;
+            if let Some(dependent) = dependent_action(&qmd, address)? {
+                requests.push_back(dependent);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Makes room for the QMD at `address` in `states`: when they hold
+/// `QMD_TABLE_LIMIT` QMDs, it forgets the QMDs without changes of their
+/// dependence counts that are not scheduled or that completed, as Lichii
+/// does (native_qmd.h, NativeQmdScheduler::Signal). SCHEDULE runs a
+/// forgotten QMD that completed again.
+fn make_room(states: &mut HashMap<u64, QmdState>, address: u64) -> Result<(), Error> {
+    if states.len() < QMD_TABLE_LIMIT || states.contains_key(&address) {
+        return Ok(());
+    }
+    states.retain(|_, state| {
+        !matches!(
+            state,
+            QmdState::Unscheduled { deferred: 0 } | QmdState::Completed { deferred: 0 }
+        )
+    });
+    if states.len() < QMD_TABLE_LIMIT {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "GPU QMD at {address:#x}: {QMD_TABLE_LIMIT} other QMDs wait or have changes of their \
+         dependence counts, the most that Smac keeps"
+    )))
+}
+
+/// The QMD at the GPU address `address`: a QMD V03_00 (QMD_MAJOR_VERSION 3,
+/// QMD_VERSION 0) that is not a queue (IS_QUEUE).
+fn read_qmd(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+) -> Result<Qmd, Error> {
+    if !is_mapped(mappings, address, QMD_SIZE as u64) {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x}, which is not mapped"
+        )));
+    }
+    let bytes = read_gpu(mappings, memory, address, QMD_SIZE)?;
+    let mut qmd = Qmd([0; QMD_WORDS]);
+    for (word, bytes) in qmd.0.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*bytes);
+    }
+    let (major, minor) = (qmd.get(QMD_MAJOR_VERSION), qmd.get(QMD_VERSION));
+    if (major, minor) != (3, 0) {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} has the version {major:02}_{minor:02}: Smac reads only QMD \
+             V03_00"
+        )));
+    }
+    if qmd.get(IS_QUEUE) == 1 {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} is a queue (IS_QUEUE): Smac does not run queues"
+        )));
+    }
+    Ok(qmd)
+}
+
+/// The releases of the enabled release slots of the QMD `qmd` at
+/// `address`: releases of one word, with or without reduction.
+///
+/// Bit 19 of the second word of a slot is MEMBAR_TYPE (FE_SYSMEMBAR) in
+/// clc7c0qmd.h. Lichii says that NVN2 tracks the completion of QMDs with
+/// releases that have this bit into words that other work also advances,
+/// so it writes the larger of the old value and the payload for them
+/// (kepler_compute.cpp, KeplerCompute::ProcessNativeMethod; NX2_NOTES.md
+/// row 62); Smac does the same.
+fn qmd_releases(
+    qmd: &Qmd,
+    address: u64,
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+) -> Result<(), Error> {
+    for (name, slot) in RELEASE_SLOTS {
+        let field = |field| qmd.slot_field(slot, field);
+        if field(RELEASE_ENABLE) == 0 {
+            continue;
+        }
+        let target =
+            u64::from(field(RELEASE_ADDRESS_UPPER)) << 32 | u64::from(field(RELEASE_ADDRESS_LOWER));
+        let payload = field(RELEASE_PAYLOAD_LOWER);
+        let unsupported = |what: &str| {
+            Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: {name} at {target:#x} {what}"
+            ))
+        };
+        if field(RELEASE_STRUCTURE_SIZE) != SEMAPHORE_ONE_WORD || field(RELEASE_PAYLOAD64B) == 1 {
+            return Err(unsupported(
+                "is not of one word with a 32-bit payload: Smac writes no timestamps and no \
+                 64-bit payloads",
+            ));
+        }
+        if field(RELEASE_TRAP_TYPE) != 0 {
+            return Err(unsupported("has a TRAP_TYPE: Smac makes no interrupts"));
+        }
+        if field(RELEASE_REDUCTION_ENABLE) == 1 {
+            let operation = field(RELEASE_REDUCTION_OP);
+            let signed = match field(RELEASE_REDUCTION_FORMAT) {
+                0 => false,
+                1 => true,
+                format => {
+                    return Err(unsupported(&format!(
+                        "has the REDUCTION_FORMAT {format}, which clc7c0qmd.h does not define"
+                    )));
+                }
+            };
+            if signed && matches!(operation, RED_INC | RED_DEC) {
+                return Err(unsupported(
+                    "is a SIGNED RED_INC or RED_DEC, which only the UNSIGNED format defines",
+                ));
+            }
+            combine_release(mappings, memory, target, |value| {
+                reduce(operation, signed, value, payload)
+            })?;
+        } else if field(RELEASE_MEMBAR_TYPE) == 1 {
+            combine_release(mappings, memory, target, |value| value.max(payload))?;
+        } else {
+            release(mappings, memory, target, &payload.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// The REDUCTION_OP `operation` of a release slot on the u32 `value` with
+/// `payload`, SIGNED or UNSIGNED. RED_INC and RED_DEC wrap as atom.inc and
+/// atom.dec of u32 do in the PTX ISA: RED_INC gives 0 from the payload or
+/// more, and RED_DEC gives the payload from 0 or from more than the
+/// payload.
+fn reduce(operation: u32, signed: bool, value: u32, payload: u32) -> u32 {
+    match operation {
+        RED_ADD => value.wrapping_add(payload),
+        RED_MIN if signed => (value as i32).min(payload as i32) as u32,
+        RED_MIN => value.min(payload),
+        RED_MAX if signed => (value as i32).max(payload as i32) as u32,
+        RED_MAX => value.max(payload),
+        RED_INC if value >= payload => 0,
+        RED_INC => value + 1,
+        RED_DEC if value == 0 || value > payload => payload,
+        RED_DEC => value - 1,
+        RED_AND => value & payload,
+        RED_OR => value | payload,
+        // RED_XOR, the last value of the 3 bits.
+        _ => value ^ payload,
+    }
+}
+
+/// A release of the value that `combine` gives from the u32 at the GPU
+/// address `address`. A word that is not mapped takes nothing, with a
+/// warning, as `write_gpu` drops releases there.
+fn combine_release(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    combine: impl FnOnce(u32) -> u32,
+) -> Result<(), Error> {
+    if !is_mapped(mappings, address, 4) {
+        memory.warn(format!(
+            "the GPU combines a release with the word at {address:#x}, which is not mapped; Smac \
+             drops it, as Eden does"
+        ));
+        return Ok(());
+    }
+    let value = read_u32(mappings, memory, address)?;
+    release(mappings, memory, address, &combine(value).to_le_bytes())
+}
+
+/// The action of the completed QMD `qmd` at `address` for its dependent
+/// QMD, if it has one: DEPENDENT_QMD0_ACTION for the QMD at
+/// DEPENDENT_QMD0_POINTER. The pointer is the address shifted right by 8,
+/// as Lichii reads it (native_qmd.h, NativeQmdScheduler::Signal).
+fn dependent_action(qmd: &Qmd, address: u64) -> Result<Option<(u64, Pcas)>, Error> {
+    if qmd.get(DEPENDENT_QMD1_ENABLE) == 1 {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} has DEPENDENT_QMD1_ENABLE, and QMD V03_00 has no \
+             DEPENDENT_QMD1_POINTER"
+        )));
+    }
+    if qmd.get(DEPENDENT_QMD0_ENABLE) == 0 {
+        return Ok(None);
+    }
+    let action = match qmd.get(DEPENDENT_QMD0_ACTION) {
+        QMD_SCHEDULE => Pcas::Schedule,
+        QMD_INVALIDATE_COPY_SCHEDULE => Pcas::InvalidateCopySchedule,
+        QMD_DECREMENT_DEPENDENCE => Pcas::DecrementDependence(1),
+        0 => {
+            return Err(Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: Smac does not run the DEPENDENT_QMD0_ACTION \
+                 QMD_INCREMENT_PUT"
+            )));
+        }
+        action => {
+            return Err(Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: the DEPENDENT_QMD0_ACTION {action}, which \
+                 clc7c0qmd.h does not define"
+            )));
+        }
+    };
+    let pointer = u64::from(qmd.get(DEPENDENT_QMD0_POINTER)) << 8;
+    Ok(Some((pointer, action)))
+}
+
+/// True if mappings hold each of the `size` bytes at the GPU address
+/// `address`.
+fn is_mapped(mappings: &GpuMappings, address: u64, size: u64) -> bool {
+    let mut done = 0;
+    while done < size {
+        let Some((_, available)) = address
+            .checked_add(done)
+            .and_then(|gpu| mappings.translate(gpu))
+        else {
+            return false;
+        };
+        done = done.saturating_add(available);
+    }
+    true
 }
 
 /// The mask of the low `size` bytes of a u64.
@@ -1356,5 +1961,413 @@ mod tests {
                 .run(&entry, &mappings, &mut memory)
                 .is_err()
         );
+    }
+
+    /// The GPU address of guest 0 in `setup`.
+    const GPU: u64 = 0x1_0000_0000;
+
+    /// The second word of a release slot (bits 31:0 of it): ENABLE (23) and
+    /// STRUCTURE_SIZE SEMAPHORE_ONE_WORD (31:30), and REDUCTION_ENABLE (26),
+    /// REDUCTION_OP (22:20), REDUCTION_FORMAT SIGNED (25:24) and
+    /// MEMBAR_TYPE (19), from the fields of RELEASE0 in clc7c0qmd.h.
+    const ONE_WORD: u32 = 1 << 23 | 1 << 30;
+    const REDUCTION: u32 = 1 << 26;
+    const SIGNED: u32 = 1 << 24;
+    const MEMBAR: u32 = 1 << 19;
+
+    /// A QMD V03_00 with the dependence count `count`: word 18 holds
+    /// QMD_VERSION (579:576) 0 and QMD_MAJOR_VERSION (583:580) 3, and word 4
+    /// holds DEPENDENCE_COUNTER (157:142) at its bits 29:14.
+    fn qmd(count: u32) -> [u32; QMD_WORDS] {
+        let mut words = [0; QMD_WORDS];
+        words[18] = 0x30;
+        words[4] = count << 14;
+        words
+    }
+
+    /// Sets the release slot at `word` (24, 28 or 52) of `qmd` to a release
+    /// of `payload` at the GPU address `address`, with `flags` in the
+    /// second word.
+    fn set_release(
+        qmd: &mut [u32; QMD_WORDS],
+        word: usize,
+        address: u64,
+        flags: u32,
+        payload: u32,
+    ) {
+        qmd[word] = address as u32;
+        qmd[word + 1] = flags | (address >> 32) as u32;
+        qmd[word + 2] = payload;
+    }
+
+    /// Makes `dependent` the dependent QMD of `qmd`, with
+    /// DEPENDENT_QMD0_ACTION `action`: DEPENDENT_QMD0_POINTER is word 15,
+    /// and ENABLE (512) and ACTION (515:513) are bits 0 and 3:1 of word 16.
+    fn set_dependent(qmd: &mut [u32; QMD_WORDS], dependent: u64, action: u32) {
+        qmd[15] = (dependent >> 8) as u32;
+        qmd[16] = 1 | action << 1;
+    }
+
+    fn put_qmd(memory: &mut Bytes, address: usize, qmd: &[u32; QMD_WORDS]) {
+        for (index, word) in qmd.iter().enumerate() {
+            let start = address + index * 4;
+            memory.0[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn put_u32(memory: &mut Bytes, address: usize, value: u32) {
+        memory.0[address..address + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// The words that send `value` to the PCAS method `method` of
+    /// AMPERE_COMPUTE_B on subchannel 1, for the QMD at the GPU address
+    /// `qmd`.
+    fn pcas(method: u32, qmd: u64, value: u32) -> [u32; 6] {
+        [
+            header(1, 1, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 1, SEND_PCAS_A, 1),
+            (qmd >> 8) as u32,
+            header(1, 1, method, 1),
+            value,
+        ]
+    }
+
+    /// SEND_SIGNALING_PCAS2_B with `value`, for the QMD at `qmd`.
+    fn pcas2(qmd: u64, value: u32) -> [u32; 6] {
+        pcas(SEND_SIGNALING_PCAS2_B, qmd, value)
+    }
+
+    /// The GPFIFO entry of the `words` words of the pushbuffer of `setup`
+    /// from its word `start`.
+    fn gpfifo_entry(start: usize, words: usize) -> [u8; 8] {
+        let mut entry = [0; 8];
+        entry[0..4].copy_from_slice(&(start as u32 * 4).to_le_bytes());
+        entry[4..8].copy_from_slice(&(1 | (words as u32) << 10).to_le_bytes());
+        entry
+    }
+
+    /// Runs `words` with `qmd` at guest 0x1000, and gives the result and
+    /// the memory.
+    fn run_qmd(words: &[u32], qmd: &[u32; QMD_WORDS]) -> (Result<(), Error>, Bytes) {
+        let (mappings, mut memory, entry) = setup(words);
+        put_qmd(&mut memory, 0x1000, qmd);
+        let result = Channel::default().run(&entry, &mappings, &mut memory);
+        (result, memory)
+    }
+
+    #[test]
+    fn a_qmd_field_may_span_two_words() {
+        let mut words = [0; QMD_WORDS];
+        words[0] = 0xab00_0000;
+        words[1] = 0x1cd;
+        let qmd = Qmd(words);
+        assert_eq!(qmd.get(mw(39, 24)), 0xcdab);
+        assert_eq!(qmd.get(mw(31, 0)), 0xab00_0000);
+        assert_eq!(qmd.get(mw(40, 40)), 1);
+        assert_eq!(qmd.slot_field(32, mw(7, 0)), 0xcd);
+    }
+
+    /// SEND_SIGNALING_PCAS2_B SCHEDULE and SEND_SIGNALING_PCAS_B SCHEDULE
+    /// run a QMD, whose RELEASE0 releases its payload.
+    #[test]
+    fn a_scheduled_qmd_releases_its_payload() {
+        let mut qmd = qmd(0);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD, 5);
+        let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, 2), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 5);
+        let (result, memory) = run_qmd(&pcas(SEND_SIGNALING_PCAS_B, GPU + 0x1000, 2), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 5);
+        // NOP and INVALIDATE do not run it.
+        for value in [0, 1] {
+            let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, value), &qmd);
+            result.unwrap();
+            assert_eq!(u32_at(&memory, 0x1800), 0);
+        }
+    }
+
+    /// RELEASE1 and RELEASE2 (word 52) release too; a slot without ENABLE
+    /// does not.
+    #[test]
+    fn release1_and_release2_release_their_payloads() {
+        let mut qmd = qmd(0);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD & !(1 << 23), 9);
+        set_release(&mut qmd, 28, GPU + 0x1804, ONE_WORD, 6);
+        set_release(&mut qmd, 52, GPU + 0x1808, ONE_WORD, 7);
+        let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, 3), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        assert_eq!(u32_at(&memory, 0x1804), 6);
+        assert_eq!(u32_at(&memory, 0x1808), 7);
+    }
+
+    /// Releases with REDUCTION_ENABLE combine their payloads with the
+    /// memory, and releases with MEMBAR_TYPE (bit 19) write the larger of
+    /// the two, as in Lichii.
+    #[test]
+    fn qmd_releases_reduce() {
+        let mut first = qmd(0);
+        set_release(
+            &mut first,
+            24,
+            GPU + 0x1800,
+            ONE_WORD | REDUCTION | RED_ADD << 20,
+            3,
+        );
+        let signed_max = ONE_WORD | REDUCTION | SIGNED | RED_MAX << 20;
+        set_release(&mut first, 28, GPU + 0x1804, signed_max, 2);
+        set_release(&mut first, 52, GPU + 0x1808, ONE_WORD | MEMBAR, 4);
+        let mut second = qmd(0);
+        set_release(&mut second, 24, GPU + 0x1810, ONE_WORD | MEMBAR, 12);
+        let unsigned_max = ONE_WORD | REDUCTION | RED_MAX << 20;
+        set_release(&mut second, 28, GPU + 0x180c, unsigned_max, 2);
+        let mut words = pcas2(GPU + 0x1000, 2).to_vec();
+        words.extend(pcas2(GPU + 0x1100, 2));
+        let (mappings, mut memory, entry) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &first);
+        put_qmd(&mut memory, 0x1100, &second);
+        put_u32(&mut memory, 0x1800, 10);
+        put_u32(&mut memory, 0x1804, 0xffff_fff0);
+        put_u32(&mut memory, 0x1808, 9);
+        put_u32(&mut memory, 0x180c, 0xffff_fff0);
+        put_u32(&mut memory, 0x1810, 5);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 13);
+        // The signed maximum of -16 and 2.
+        assert_eq!(u32_at(&memory, 0x1804), 2);
+        // MEMBAR_TYPE: the larger of 9 and 4, and of 5 and 12.
+        assert_eq!(u32_at(&memory, 0x1808), 9);
+        assert_eq!(u32_at(&memory, 0x1810), 12);
+        assert_eq!(u32_at(&memory, 0x180c), 0xffff_fff0);
+    }
+
+    #[test]
+    fn reductions_follow_their_operations() {
+        assert_eq!(reduce(RED_ADD, false, u32::MAX, 2), 1);
+        assert_eq!(reduce(RED_MIN, true, u32::MAX, 1), u32::MAX);
+        assert_eq!(reduce(RED_MIN, false, u32::MAX, 1), 1);
+        assert_eq!(reduce(RED_MAX, true, u32::MAX, 1), 1);
+        assert_eq!(reduce(RED_INC, false, 2, 3), 3);
+        assert_eq!(reduce(RED_INC, false, 3, 3), 0);
+        assert_eq!(reduce(RED_DEC, false, 4, 5), 3);
+        assert_eq!(reduce(RED_DEC, false, 0, 5), 5);
+        assert_eq!(reduce(RED_DEC, false, 6, 5), 5);
+        assert_eq!(reduce(RED_AND, false, 0b1100, 0b1010), 0b1000);
+        assert_eq!(reduce(RED_OR, false, 0b1100, 0b1010), 0b1110);
+        assert_eq!(reduce(7, false, 0b1100, 0b1010), 0b0110);
+    }
+
+    /// A QMD runs when its dependence count reaches 0: a completed QMD
+    /// decrements the count of its dependent QMD, DECREMENT_DEPENDENCE
+    /// decrements it by OFFSET_MINUS_ONE plus 1, and decrements before the
+    /// QMD is scheduled count when it is.
+    #[test]
+    fn a_dependent_qmd_runs_when_its_count_reaches_0() {
+        let mut first = qmd(0);
+        set_release(&mut first, 24, GPU + 0x1800, ONE_WORD, 1);
+        set_dependent(&mut first, GPU + 0x1100, QMD_DECREMENT_DEPENDENCE);
+        let mut second = qmd(2);
+        set_release(&mut second, 24, GPU + 0x1810, ONE_WORD, 1);
+        let mut third = qmd(2);
+        set_release(&mut third, 24, GPU + 0x1820, ONE_WORD, 1);
+        let mut words = pcas2(GPU + 0x1100, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 3));
+        words.extend(pcas2(GPU + 0x1100, 7));
+        // DECREMENT_DEPENDENCE by 2, then SCHEDULE.
+        words.extend(pcas2(GPU + 0x1200, 7 | 1 << 14));
+        words.extend(pcas2(GPU + 0x1200, 2));
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &first);
+        put_qmd(&mut memory, 0x1100, &second);
+        put_qmd(&mut memory, 0x1200, &third);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, 12), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        assert_eq!(u32_at(&memory, 0x1810), 0);
+        channel
+            .run(&gpfifo_entry(12, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1810), 1);
+        channel
+            .run(&gpfifo_entry(18, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1820), 0);
+        channel
+            .run(&gpfifo_entry(24, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1820), 1);
+    }
+
+    /// A QMD scheduled on one channel runs when another channel decrements
+    /// its dependence count.
+    #[test]
+    fn the_channels_share_their_qmds() {
+        let mut qmd = qmd(1);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD, 1);
+        let mut words = pcas2(GPU + 0x1000, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 7));
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &qmd);
+        let syncpoints = SyncPoints::default();
+        let channels = Channels::default();
+        channels.with(1, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, 6)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channels.with(2, |channel| {
+            channel.queue_entries(&gpfifo_entry(6, 6)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+    }
+
+    /// INCREMENT_DEPENDENCE adds to the count, NOP and INVALIDATE change
+    /// nothing, SCHEDULE does not run a completed QMD again, and
+    /// INVALIDATE_COPY_SCHEDULE loads its count again with the changes that
+    /// came after it completed.
+    #[test]
+    fn pcas_actions_change_the_count_as_in_lichii() {
+        // RELEASE0 adds 1 to the word at 0x1800 each time that the QMD runs.
+        let mut qmd = qmd(1);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD | REDUCTION, 1);
+        let mut words = Vec::new();
+        for value in [3, 0xc, 1, 0, 7, 7, 2, 7, 3] {
+            words.extend(pcas2(GPU + 0x1000, value));
+        }
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &qmd);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, 30), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channel
+            .run(&gpfifo_entry(30, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        channel
+            .run(&gpfifo_entry(36, 12), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        // The count of 1 with the decrement after the completion is 0.
+        channel
+            .run(&gpfifo_entry(48, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 2);
+    }
+
+    /// The last word of an inline QMD writes the QMD to its address, and
+    /// runs it unless it has REQUIRE_SCHEDULING_PCAS without
+    /// SEND_PCAS_ENABLE.
+    #[test]
+    fn an_inline_qmd_runs_unless_it_waits_for_a_pcas() {
+        let inline = |qmd: &[u32; QMD_WORDS], control: u32| {
+            let mut words = vec![
+                header(1, 1, SET_OBJECT, 1),
+                AMPERE_COMPUTE_B,
+                header(1, 1, SET_QMD_VIRTUALIZATION_CONTROL, 1),
+                control,
+                header(1, 1, SET_INLINE_QMD_ADDRESS_A, 2 + QMD_WORDS as u32),
+                0,
+                ((GPU + 0x1000) >> 8) as u32,
+            ];
+            words.extend(qmd);
+            words
+        };
+        let mut plain = qmd(0);
+        set_release(&mut plain, 24, GPU + 0x1800, ONE_WORD, 3);
+        let (mappings, mut memory, entry) = setup(&inline(&plain, 0));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000 + 18 * 4), 0x30);
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+        // REQUIRE_SCHEDULING_PCAS (140) is bit 12 of word 4.
+        let mut waiting = plain;
+        waiting[4] |= 1 << 12;
+        let mut words = inline(&waiting, 0);
+        let length = words.len();
+        words.extend(pcas2(GPU + 0x1000, 2));
+        let (mappings, mut memory, _) = setup(&words);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, length), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000 + 18 * 4), 0x30);
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channel
+            .run(&gpfifo_entry(length, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+        // SEND_PCAS_ENABLE (24) runs it at once.
+        let (mappings, mut memory, entry) = setup(&inline(&waiting, 1 << 24));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+    }
+
+    /// What the null GPU cannot do for a QMD gives an error that names it.
+    #[test]
+    fn qmds_that_smac_cannot_run_give_errors() {
+        let error =
+            |words: &[u32], qmd: &[u32; QMD_WORDS]| run_qmd(words, qmd).0.unwrap_err().to_string();
+        let plain = qmd(0);
+        assert_eq!(
+            error(&pcas2(GPU + 0x1000, 6), &plain),
+            "unsupported: GPU SEND_SIGNALING_PCAS2_B 0x6 for the QMD at 0x100001000: Smac does \
+             not run the PCAS action INCREMENT_PUT (0x6)"
+        );
+        assert!(
+            error(&pcas2(GPU + 0x1000, 0xf), &plain).ends_with("which clc7c0.h does not define")
+        );
+        assert!(error(&pcas(SEND_PCAS_B, GPU + 0x1000, 0), &plain).contains("SEND_PCAS_B"));
+        assert_eq!(
+            error(&pcas2(0x2_0000_0000, 2), &plain),
+            "unsupported: GPU QMD at 0x200000000, which is not mapped"
+        );
+        let mut old = plain;
+        old[18] = 0x23;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &old).contains("version 02_03"));
+        // IS_QUEUE (136) is bit 8 of word 4.
+        let mut queue = plain;
+        queue[4] |= 1 << 8;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &queue).contains("IS_QUEUE"));
+        // A release of four words, with a timestamp, and one with a trap.
+        let mut four_words = plain;
+        set_release(&mut four_words, 28, GPU + 0x1800, 1 << 23, 1);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &four_words).contains("RELEASE1"));
+        let mut trap = plain;
+        set_release(&mut trap, 52, GPU + 0x1800, ONE_WORD | 1 << 27, 1);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &trap).contains("RELEASE2"));
+        // A count of 1, decremented by 2 after the load.
+        let mut words = pcas2(GPU + 0x1000, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 7 | 1 << 14));
+        assert_eq!(
+            error(&words, &qmd(1)),
+            "unsupported: GPU QMD at 0x100001000: its dependence count went below 0, to -1"
+        );
+        let mut increment_put = plain;
+        set_dependent(&mut increment_put, GPU + 0x1100, 0);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &increment_put).contains("QMD_INCREMENT_PUT"));
+        // DEPENDENT_QMD1_ENABLE (517) is bit 5 of word 16.
+        let mut second = plain;
+        second[16] = 1 << 5;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &second).contains("DEPENDENT_QMD1_POINTER"));
+        // A QMD that loads itself again when it completes.
+        let mut endless = plain;
+        set_dependent(&mut endless, GPU + 0x1000, QMD_INVALIDATE_COPY_SCHEDULE);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &endless).contains("a chain of more than 256"));
     }
 }
