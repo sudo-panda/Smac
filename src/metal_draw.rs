@@ -200,6 +200,14 @@ fn read_bytes(read: &mut ReadGpu<'_>, address: u64, size: usize) -> Vec<u8> {
     bytes
 }
 
+/// Saves the bytes of a program that the translator refuses to `folder`,
+/// as `<stage>-<address>.bin`, for SMAC_SHADER_DUMP. A file that cannot
+/// be written is left out: the aid must not stop the run.
+fn dump_refused(folder: &std::path::Path, stage: Stage, address: u64, bytes: &[u8]) {
+    let _ = std::fs::create_dir_all(folder);
+    let _ = std::fs::write(folder.join(format!("{stage:?}-{address:x}.bin")), bytes);
+}
+
 /// The Metal vertex format of SET_VERTEX_ATTRIBUTE_A COMPONENT_BIT_WIDTHS
 /// (26:21) and NUMERICAL_TYPE (29:27) (clc797.h), for the float inputs of
 /// the translated programs.
@@ -747,7 +755,15 @@ impl MetalGpu {
         if let Some(program) = self.draw_caches.programs.get(&key) {
             return program.clone().map_err(error);
         }
-        let program = shader::translate(stage, &bytes)
+        let translation = shader::translate(stage, &bytes);
+        // SMAC_SHADER_DUMP, a development aid: the folder for the programs
+        // that the translator refuses.
+        if translation.is_err()
+            && let Some(folder) = std::env::var_os("SMAC_SHADER_DUMP")
+        {
+            dump_refused(std::path::Path::new(&folder), stage, address, &bytes);
+        }
+        let program = translation
             .map_err(|e| format!("the {stage:?} program at {address:#x}: {e}"))
             .and_then(|translation| {
                 let options = objc2_metal::MTLCompileOptions::new();
@@ -1904,6 +1920,16 @@ mod tests {
         gpu.forget_textures(0x1800..0x3000);
         let kept: Vec<u64> = gpu.draw_caches.textures.keys().map(|key| key.0).collect();
         assert_eq!(kept, [0x3000]);
+    }
+
+    /// A refused program goes to `<stage>-<address>.bin` in the folder.
+    #[test]
+    fn refused_programs_are_dumped() {
+        let folder = std::env::temp_dir().join(format!("smac-shader-dump-{}", std::process::id()));
+        dump_refused(&folder, Stage::Pixel, 0x1_2340, &[1, 2, 3]);
+        let bytes = std::fs::read(folder.join("Pixel-12340.bin")).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
