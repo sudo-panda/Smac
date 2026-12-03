@@ -416,6 +416,21 @@ pub enum Op {
         acc: Pred,
         low: Option<Pred>,
     },
+    /// PLOP3: each destination is its lookup table of the three sources
+    /// (bit index a * 4 + b * 2 + c, as LOP3).
+    Plop3 {
+        dsts: [Pred; 2],
+        srcs: [Pred; 3],
+        luts: [u8; 2],
+    },
+    /// SGXT: the low `bits` bits of `src`, sign-extended if `signed`, else
+    /// zero-extended.
+    Sgxt {
+        dst: Reg,
+        src: Reg,
+        bits: u32,
+        signed: bool,
+    },
     Lop3 {
         dst: Reg,
         srcs: [Src; 3],
@@ -501,9 +516,12 @@ pub enum Op {
         centroid: bool,
         offset: Reg,
     },
-    /// TEX, or TLD4 if `gather` is the component to gather. With
-    /// `offset`, a register of the second vector holds texel offsets of 4
-    /// bits a coordinate (8 for TLD4; NAK `nak_nir_lower_tex.c`).
+    /// TEX, or TLD4 if `gather` is the component to gather, or TLD (a
+    /// texel fetch with integer coordinates) if `fetch`. With `offset`, a
+    /// register of the second vector holds texel offsets of 4 bits a
+    /// coordinate (8 for TLD4; NAK `nak_nir_lower_tex.c`). With
+    /// `handle_ureg`, a uniform register holds the handle, and `handle` is
+    /// not used.
     Tex {
         dsts: [Reg; 2],
         srcs: [Reg; 2],
@@ -515,6 +533,8 @@ pub enum Op {
         dc: bool,
         offset: bool,
         gather: Option<u8>,
+        fetch: bool,
+        handle_ureg: Option<u8>,
     },
     Txq {
         dsts: [Reg; 2],
@@ -1261,6 +1281,43 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
             word.ignore(16, 105);
             Op::Nop
         }
+        // PLOP3: NAK `OpPLop3`, lines 2640 to 2690: sources at 87..90,
+        // 77..80 and 68..71 (a uniform predicate if bit 67), the tables at
+        // 64..67 with 72..77 and at 16..24, destinations at 81 and 84.
+        0x81c => {
+            let third = if word.bit(67) {
+                pred_src(word, 68, 71, true)
+            } else {
+                pred_src(word, 68, 71, false)
+            };
+            let srcs = [
+                pred_src(word, 87, 90, false),
+                pred_src(word, 77, 80, false),
+                third,
+            ];
+            let low = word.field(64, 67) as u8;
+            let high = word.field(72, 77) as u8;
+            Op::Plop3 {
+                dsts: [pred_dst(word, 81, false), pred_dst(word, 84, false)],
+                srcs,
+                luts: [low | high << 3, word.field(16, 24) as u8],
+            }
+        }
+        // SGXT with an immediate bit count: Lichii lower_to_maxwell.h ("sign
+        // extend", case 0x81a) makes it a Maxwell BFE from bit 0 with the
+        // count of 32..64, signed if bit 73.
+        0x81a => {
+            let dst = dst(word);
+            let src = gpr(word, 24);
+            let bits = word.field(32, 64) as u32;
+            let signed = word.bit(73);
+            Op::Sgxt {
+                dst,
+                src,
+                bits,
+                signed,
+            }
+        }
         // BSSY: NAK `OpBSSy`, lines 4169 to 4181. BSYNC: NAK `OpBSync`,
         // lines 4183 to 4193. They manage warp reconvergence, which does not
         // change the result of a thread.
@@ -1491,12 +1548,21 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
         // TEX with a handle in a constant buffer: NAK `OpTex`, lines 2891 to
         // 2958, and the helpers `set_tex_cb_ref`, `set_tex_dim`,
         // `set_tex_lod_mode`, lines 2742 to 2782.
-        0xb60 => {
+        // 0xf60: the handle in the uniform register of 40..46 (Lichii
+        // lower_to_maxwell.h, "TEX; 0xf60: handle in a uniform register").
+        0xb60 | 0xf60 => {
             let dst0 = dst(word);
             let srcs = [gpr(word, 24), gpr(word, 32)];
-            let handle = TexHandle {
-                offset: (word.field(40, 54) * 4) as u16,
-                cbuf: word.field(54, 59) as u8,
+            let (handle, handle_ureg) = if opcode == 0xf60 {
+                let ureg = word.field(40, 46) as u8;
+                expect(word, 46, 59, 0, "TEX uniform handle mode")?;
+                (TexHandle { offset: 0, cbuf: 0 }, Some(ureg))
+            } else {
+                let handle = TexHandle {
+                    offset: (word.field(40, 54) * 4) as u16,
+                    cbuf: word.field(54, 59) as u8,
+                };
+                (handle, None)
             };
             let scalar = word.bit(60);
             let dim = match word.field(61, 64) {
@@ -1537,6 +1603,59 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 dc,
                 offset,
                 gather: None,
+                fetch: false,
+                handle_ureg,
+            }
+        }
+        // TLD with a handle in a constant buffer: NAK `OpTld`, lines 2960
+        // to 3035: the fields of TEX, with the level mode in 87..90 (1
+        // zero, 3 explicit) and multisampling at bit 78.
+        0xb66 => {
+            let dst0 = dst(word);
+            let srcs = [gpr(word, 24), gpr(word, 32)];
+            let handle = TexHandle {
+                offset: (word.field(40, 54) * 4) as u16,
+                cbuf: word.field(54, 59) as u8,
+            };
+            let scalar = word.bit(60);
+            let dim = match word.field(61, 64) {
+                0 => TexDim::D1,
+                1 => TexDim::D2,
+                2 => TexDim::D3,
+                4 => TexDim::D1Array,
+                5 => TexDim::D2Array,
+                other => return Err(format!("TLD texture dimension {other}")),
+            };
+            let dst1 = gpr(word, 64);
+            let mask = word.field(72, 76) as u8;
+            let offset = word.bit(76);
+            word.ignore(77, 78);
+            if word.bit(78) {
+                return Err("TLD of a multisampled texture".into());
+            }
+            if !pred_dst(word, 81, false).is_discard() {
+                return Err("TLD sparse predicate".into());
+            }
+            word.ignore(84, 87);
+            let lod = match word.field(87, 90) {
+                1 => LodMode::Zero,
+                3 => LodMode::Lod,
+                other => return Err(format!("TLD level mode {other}")),
+            };
+            word.ignore(90, 91);
+            Op::Tex {
+                dsts: [dst0, dst1],
+                srcs,
+                handle,
+                dim,
+                mask,
+                lod,
+                scalar,
+                dc: false,
+                offset,
+                gather: None,
+                fetch: true,
+                handle_ureg: None,
             }
         }
         // TLD4 with a handle in a constant buffer: NAK `OpTld4`, lines 3037
@@ -1582,6 +1701,8 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 dc,
                 offset,
                 gather: Some(component),
+                fetch: false,
+                handle_ureg: None,
             }
         }
         // TXQ with a handle in a constant buffer: NAK `OpTxq`, lines 3202
@@ -1945,7 +2066,9 @@ mod tests {
                 scalar: true,
                 dc: false,
                 offset: false,
-                gather: None
+                gather: None,
+                fetch: false,
+                handle_ureg: None
             }
         );
     }

@@ -248,6 +248,47 @@ fn pixel_gather() -> Vec<u8> {
                 .set(54, 59, 3)
                 .set(73, 76, 4)
                 .bit(91, true),
+            // TLD4 R14, R16, R4, RZ, c[2][0x60], 2D, component 0.
+            tex_2d([14, 16], [4, RZ], 0x60, 0xf)
+                .set(0, 12, 0xb63)
+                .bit(60, false),
+            // PLOP3.LUT P2, P3, P0, P1, !PT, 0x80 (a & b & c), 0x01.
+            Builder::new(0x81c)
+                .set(16, 24, 0x01)
+                .set(64, 67, 0)
+                .set(68, 71, 7)
+                .bit(71, true)
+                .set(72, 77, 0x10)
+                .set(77, 80, 1)
+                .set(81, 84, 2)
+                .set(84, 87, 3)
+                .set(87, 90, 0),
+            // ULDC UR8, c[0x2][0x70]; TEX R20, R22, R4, RZ, UR8, 2D.
+            Builder::new(0xab9)
+                .set(16, 22, 8)
+                .set(38, 54, 0x70)
+                .set(54, 59, 2)
+                .set(73, 76, 4),
+            Builder::new(0xf60)
+                .set(16, 24, r(20))
+                .set(24, 32, r(4))
+                .set(32, 40, r(RZ))
+                .set(40, 46, 8)
+                .set(61, 64, 1)
+                .set(64, 72, r(22))
+                .set(72, 76, 0xf)
+                .set(81, 84, 7),
+            // TLD.LZ R24, R26, R4, RZ, c[2][0x60], 2D.
+            tex_2d([24, 26], [4, RZ], 0x60, 0xf)
+                .set(0, 12, 0xb66)
+                .bit(60, false)
+                .set(87, 90, 1),
+            // SGXT R18, R4, 0x8 (signed).
+            Builder::new(0x81a)
+                .set(16, 24, r(18))
+                .set(24, 32, r(4))
+                .set(32, 64, 8)
+                .bit(73, true),
             // ISETP.LT.U32.EX P1, PT, R4, R5, PT, P0.
             alu(0x00c, 1, 0, 4)
                 .set(32, 40, r(5))
@@ -618,6 +659,12 @@ fn gathers_offsets_and_the_new_memory_forms() {
         "smac_load_global(smac_global, address + 0ul)",
         "cb3[(address >> 2) + 0u]",
         "bool c = ((r4) == (r5) ? p0 : (r4 < r5));",
+        "t0.gather(s0, float2(smac_f(r4), smac_f(r5)), int2(0), component::x)",
+        "uint i = (p0 ? 4u : 0u) | (p1 ? 2u : 0u) | (false ? 1u : 0u);",
+        "p2 = ((128u >> i) & 1u) != 0u;",
+        "r18 = uint(int(r4 << 24u) >> 24u);",
+        "float4 t = t1.sample(s1, float2(smac_f(r4), smac_f(r5)));",
+        "float4 t = t0.read(uint2(r4, r5), 0u);",
     ] {
         assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);
     }
@@ -713,6 +760,27 @@ fn generated_msl_compiles_with_the_metal_compiler() {
         if let Err(error) = compile_msl(&t.msl) {
             panic!("{error}\n{}", t.msl);
         }
+    }
+}
+
+/// A renderer may declare integer attributes as integer vectors, and
+/// read scaled ones as floats: the MSL still compiles, because `smac_u`
+/// takes integer vectors as their bits.
+#[test]
+fn integer_attribute_declarations_compile() {
+    if !metal_compiler() {
+        eprintln!("skipped: `xcrun -sdk macosx metal` is not available");
+        return;
+    }
+    let t = translated(Stage::Vertex, &vertex_passthrough());
+    let msl = t
+        .msl
+        .replace("float4 a0 [[attribute(0)]];", "uint4 a0 [[attribute(0)]];")
+        .replace("float4 a1 [[attribute(1)]];", "int4 a1 [[attribute(1)]];")
+        .replace("in.a1[", "float4(in.a1)[");
+    assert_ne!(msl, t.msl);
+    if let Err(error) = compile_msl(&msl) {
+        panic!("{error}\n{msl}");
     }
 }
 

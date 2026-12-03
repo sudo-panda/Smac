@@ -63,6 +63,9 @@ constant bool smac_y_fix = is_function_constant_defined(smac_flip_y) && smac_fli
 
 static inline float smac_f(uint x) { return as_type<float>(x); }
 static inline uint smac_u(float x) { return as_type<uint>(x); }
+// Integer vertex attributes reach the registers as their bits.
+static inline uint smac_u(uint x) { return x; }
+static inline uint smac_u(int x) { return as_type<uint>(x); }
 
 // a * b rounded toward zero: the error of the product rounded to nearest
 // is exact with fma; a result rounded away from zero moves one step back.
@@ -200,6 +203,7 @@ struct TexMode {
     dc: bool,
     offset: bool,
     gather: Option<u8>,
+    fetch: bool,
 }
 
 struct Emitter<'a> {
@@ -222,6 +226,9 @@ struct Emitter<'a> {
     /// The constant buffer words that 64-bit loads at a fixed offset read:
     /// the places of the pointers that global memory reads may use.
     pointers: BTreeSet<(u8, u16)>,
+    /// The constant buffer words that the uniform registers hold, from
+    /// ULDC at fixed offsets, for texture handles in uniform registers.
+    ureg_handles: BTreeMap<u8, TexHandle>,
     /// The text of a `return` from `main`.
     ret: &'static str,
     body: String,
@@ -254,6 +261,7 @@ impl<'a> Emitter<'a> {
             inv_w: false,
             global: false,
             pointers: BTreeSet::new(),
+            ureg_handles: BTreeMap::new(),
             ret: if stage == Stage::Pixel && !pixel_outputs {
                 "return;"
             } else {
@@ -294,6 +302,9 @@ impl<'a> Emitter<'a> {
 
     /// Writes `value` (a `uint` expression) to `reg`.
     fn assign(&mut self, out: &mut Vec<String>, reg: Reg, value: String) {
+        if let Reg::Ugpr(index) = reg {
+            self.ureg_handles.remove(&index);
+        }
         if let Some(name) = self.dst(reg) {
             out.push(format!("{name} = {value};"));
         }
@@ -654,6 +665,32 @@ impl<'a> Emitter<'a> {
                     out.push(format!("{d} = {};", bool_op(*op, "!c", "acc")));
                 }
             }
+            Op::Plop3 { dsts, srcs, luts } => {
+                let [a, b, c] = srcs.map(|p| self.pred(p));
+                out.push(format!(
+                    "uint i = ({a} ? 4u : 0u) | ({b} ? 2u : 0u) | ({c} ? 1u : 0u);"
+                ));
+                for (dst, lut) in dsts.iter().zip(luts) {
+                    if let Some(d) = self.pred_dst(*dst) {
+                        out.push(format!("{d} = (({}u >> i) & 1u) != 0u;", lut));
+                    }
+                }
+            }
+            Op::Sgxt {
+                dst,
+                src,
+                bits,
+                signed,
+            } => {
+                let src = self.reg(*src);
+                let v = match (*bits, *signed) {
+                    (0, _) => "0u".to_string(),
+                    (32.., _) => src,
+                    (n, true) => format!("uint(int({src} << {}u) >> {}u)", 32 - n, 32 - n),
+                    (n, false) => format!("({src} & {}u)", (1u32 << n) - 1),
+                };
+                self.assign(&mut out, *dst, v);
+            }
             Op::Lop3 {
                 dst,
                 srcs,
@@ -762,6 +799,22 @@ impl<'a> Emitter<'a> {
                     .map(|i| format!("cb{index}[(address >> 2) + {i}u]"))
                     .collect();
                 self.load(&mut out, *dst, *ty, &words);
+                // A uniform register that a ULDC at a fixed offset loads can
+                // hold a texture handle (TEX 0xf60): the texture pass of
+                // Eden tracks handles back to their constant buffer words.
+                if let Reg::Ugpr(first) = dst
+                    && base.is_zero()
+                {
+                    for i in 0..ty.words() {
+                        self.ureg_handles.insert(
+                            first.saturating_add(i),
+                            TexHandle {
+                                cbuf: *index,
+                                offset: *offset + u16::from(i) * 4,
+                            },
+                        );
+                    }
+                }
             }
             Op::Ldg {
                 dst,
@@ -860,21 +913,32 @@ impl<'a> Emitter<'a> {
                 dc,
                 offset,
                 gather,
-            } => self.tex(
-                &mut out,
-                *dsts,
-                *srcs,
-                *handle,
-                *dim,
-                *mask,
-                TexMode {
-                    lod: *lod,
-                    scalar: *scalar,
-                    dc: *dc,
-                    offset: *offset,
-                    gather: *gather,
-                },
-            )?,
+                fetch,
+                handle_ureg,
+            } => {
+                let handle = match handle_ureg {
+                    Some(ureg) => self.ureg_handles.get(ureg).copied().ok_or_else(|| {
+                        format!("a texture handle in UR{ureg} that no ULDC loads")
+                    })?,
+                    None => *handle,
+                };
+                self.tex(
+                    &mut out,
+                    *dsts,
+                    *srcs,
+                    handle,
+                    *dim,
+                    *mask,
+                    TexMode {
+                        lod: *lod,
+                        scalar: *scalar,
+                        dc: *dc,
+                        offset: *offset,
+                        gather: *gather,
+                        fetch: *fetch,
+                    },
+                )?
+            }
             Op::Txq {
                 dsts,
                 src,
@@ -1134,6 +1198,7 @@ impl<'a> Emitter<'a> {
             dc,
             offset,
             gather,
+            fetch,
         } = mode;
         // The operands (Mesa NAK `nak_nir_lower_tex.c`, `lower_tex`): the
         // first register vector holds the array index and the coordinates,
@@ -1162,11 +1227,13 @@ impl<'a> Emitter<'a> {
         }
         let mut names: Vec<String> = regs.into_iter().map(|r| self.reg(r)).collect();
         let array = dim.is_array().then(|| names.remove(0));
+        // A fetch (TLD) takes integer coordinates and level.
         let coords: Vec<String> = names
             .drain(..dim.coords())
-            .map(|n| format!("smac_f({n})"))
+            .map(|n| if fetch { n } else { format!("smac_f({n})") })
             .collect();
         let level = match lod {
+            LodMode::Bias | LodMode::Lod if fetch => Some(names.remove(0)),
             LodMode::Bias | LodMode::Lod => Some(format!("smac_f({})", names.remove(0))),
             _ => None,
         };
@@ -1195,6 +1262,32 @@ impl<'a> Emitter<'a> {
         };
         let reference = dc.then(|| format!("smac_f({})", names.remove(0)));
         let slot = self.texture(handle, Some(dim), dc)?;
+        if fetch {
+            let n = coords.len();
+            let vector = if n == 1 {
+                "uint".to_string()
+            } else {
+                format!("uint{n}")
+            };
+            let signed = if n == 1 {
+                "int".to_string()
+            } else {
+                format!("int{n}")
+            };
+            let joined = coords.join(", ");
+            let coord = match &offset {
+                Some(offset) => format!("{vector}({signed}({joined}) + {offset})"),
+                None => format!("{vector}({joined})"),
+            };
+            let mut args = vec![coord];
+            args.extend(array);
+            if !matches!(dim, TexDim::D1 | TexDim::D1Array) {
+                args.push(level.unwrap_or_else(|| "0u".into()));
+            }
+            out.push(format!("float4 t = t{slot}.read({});", args.join(", ")));
+            self.write_tex(out, dsts, mask);
+            return Ok(());
+        }
         let coord = match coords.len() {
             1 => coords[0].clone(),
             n => format!("float{n}({})", coords.join(", ")),
@@ -1208,8 +1301,14 @@ impl<'a> Emitter<'a> {
         }
         if let Some(component) = gather {
             // Metal gather: the offset, then the component (not for the
-            // depth compare form).
-            args.extend(offset);
+            // depth compare form); 2D forms need an offset before the
+            // component.
+            let cube = matches!(dim, TexDim::Cube | TexDim::CubeArray);
+            match offset {
+                Some(offset) => args.push(offset),
+                None if !cube && !dc => args.push("int2(0)".into()),
+                None => {}
+            }
             let call = if dc {
                 format!("t{slot}.gather_compare({})", args.join(", "))
             } else {
