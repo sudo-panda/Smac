@@ -516,6 +516,23 @@ impl GraphicsSupervisor {
         undocumented(context, "GraphicsSupervisor 901", Vec::new())
     }
 
+    /// Command 903 (VideoFinalize in Lichii, a guess): the end of the video
+    /// decoder that 901 started. Lichii gives success without output
+    /// (nx2_gsv.h, Stub).
+    fn command_903(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented_from(context, "GraphicsSupervisor 903", Vec::new(), "Lichii")
+    }
+
+    /// Command 1003 (DestroyVideoEncoderContext in Eglantine): the end of
+    /// 1001. Lichii and Eglantine give StubReplyZeroed, 128 zero bytes.
+    fn command_1003(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "GraphicsSupervisor 1003",
+            vec![0; STUB_REPLY_ZEROED_SIZE],
+        )
+    }
+
     /// Command 1001: the SDK sends it before 1002, as it sends 901 before
     /// 902 (NX2_NOTES.md row 105). Lichii and Eglantine
     /// (CreateVideoEncoderContext) give success without output (nx2_gsv.h,
@@ -1101,6 +1118,11 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::open_video_session,
         },
         Command {
+            id: 903,
+            name: "VideoFinalize (Lichii's guess)",
+            handler: GraphicsSupervisor::command_903,
+        },
+        Command {
             id: 905,
             name: "OpenVideoDecoderSessionWithFlag (Lichii's name)",
             handler: GraphicsSupervisor::open_video_session,
@@ -1119,6 +1141,11 @@ impl Service for GraphicsSupervisor {
             id: 1002,
             name: "Unknown1002",
             handler: GraphicsSupervisor::command_1002,
+        },
+        Command {
+            id: 1003,
+            name: "DestroyVideoEncoderContext (Eglantine's name)",
+            handler: GraphicsSupervisor::command_1003,
         },
         Command {
             id: 204,
@@ -4548,6 +4575,21 @@ mod tests {
             let error = Session::invoke(&mut supervisor, &mut context, &with_id(command, 2));
             assert!(error.is_err(), "{command}");
         }
+    }
+
+    /// The ends of the video decoder (903, Lichii alone) and encoder (1003,
+    /// Lichii and Eglantine) succeed with a warning that names their
+    /// sources.
+    #[test]
+    fn the_video_contexts_end() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(903)).unwrap();
+        assert_eq!(reply, Reply::default());
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1003)).unwrap();
+        assert_eq!(reply.data, [0; STUB_REPLY_ZEROED_SIZE]);
+        assert!(context.warnings[0].ends_with("as Lichii does"));
+        assert!(context.warnings[1].ends_with("as Lichii and Eglantine do"));
     }
 
     /// Native memory gets the IDs 1, 2 and so on.
