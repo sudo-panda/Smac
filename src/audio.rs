@@ -16,7 +16,7 @@ use crate::event::EventId;
 use crate::hv::Error;
 use crate::ipc::{Buffer, Reply, Request, auto_select};
 use crate::kernel::{RESULT_SUCCESS, Task, TaskContext};
-use crate::service::{Command, Context, Registry, Service};
+use crate::service::{Command, Context, Registry, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
 
 /// The time of an audio frame: the renderers of Eden render 240 samples at
 /// 48 kHz in each frame (audio_core, TargetSampleCount and
@@ -186,7 +186,11 @@ impl AudioRendererManager {
         _: &Request,
     ) -> Result<Reply, Error> {
         let event = context.create_event();
-        context.output_object(Box::new(AudioDevice { event }));
+        let notification = context.create_event();
+        context.output_object(Box::new(AudioDevice {
+            event,
+            notification,
+        }));
         Ok(Reply::with_result(RESULT_SUCCESS))
     }
 }
@@ -244,6 +248,8 @@ const ACTIVE_CHANNEL_COUNT: u32 = 2;
 /// (audio_device.cpp). The volumes change nothing: Smac plays no sound.
 pub struct AudioDevice {
     event: EventId,
+    /// The event of the device notifications, which Smac never signals.
+    notification: EventId,
 }
 
 impl AudioDevice {
@@ -324,6 +330,47 @@ impl AudioDevice {
             data: vec![0],
             ..Reply::default()
         })
+    }
+
+    /// AcquireAudioInputDeviceNotification (15) and
+    /// AcquireAudioOutputDeviceNotification (17), [17.0.0+]: Switchbrew gives
+    /// no arguments. Lichii and Eglantine read a u64 whose meaning they do
+    /// not know and give a copy handle of a notification event
+    /// (audio_device.cpp, AcquireAudioDeviceNotification); Smac does the
+    /// same, with a warning.
+    /// The devices of Smac do not change, so the event never comes.
+    fn acquire_notification(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let name = format!("IAudioDevice {}", request.command);
+        let mut reply = undocumented(context, &name, Vec::new())?;
+        reply.copy_handles = vec![context.event_handle(self.notification)?];
+        Ok(reply)
+    }
+
+    /// ReleaseAudioInputDeviceNotification (16) and
+    /// ReleaseAudioOutputDeviceNotification (18), [17.0.0+]: Lichii and
+    /// Eglantine read a u64 whose meaning they do not know and give
+    /// success.
+    fn release_notification(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            &format!("IAudioDevice {}", request.command),
+            Vec::new(),
+        )
+    }
+
+    /// IsActiveOutputDeviceEstimatedLowLatency (21, [21.0.0+]): Lichii and
+    /// Eglantine give a reply of zeros (audio_device.cpp, StubReplyZeroed),
+    /// with no known meaning.
+    fn is_low_latency(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "IAudioDevice 21", vec![0; STUB_REPLY_ZEROED_SIZE])
     }
 
     /// QueryAudioDeviceSystemEvent (4), signaled, as Eden gives it, and
@@ -414,6 +461,26 @@ impl Service for AudioDevice {
             handler: AudioDevice::list_output_device_names,
         },
         Command {
+            id: 15,
+            name: "AcquireAudioInputDeviceNotification",
+            handler: AudioDevice::acquire_notification,
+        },
+        Command {
+            id: 16,
+            name: "ReleaseAudioInputDeviceNotification",
+            handler: AudioDevice::release_notification,
+        },
+        Command {
+            id: 17,
+            name: "AcquireAudioOutputDeviceNotification",
+            handler: AudioDevice::acquire_notification,
+        },
+        Command {
+            id: 18,
+            name: "ReleaseAudioOutputDeviceNotification",
+            handler: AudioDevice::release_notification,
+        },
+        Command {
             id: 19,
             name: "SetAudioDeviceOutputVolumeAutoTuneEnabled",
             handler: AudioDevice::set,
@@ -422,6 +489,11 @@ impl Service for AudioDevice {
             id: 20,
             name: "IsAudioDeviceOutputVolumeAutoTuneEnabled",
             handler: AudioDevice::auto_tune_enabled,
+        },
+        Command {
+            id: 21,
+            name: "IsActiveOutputDeviceEstimatedLowLatency",
+            handler: AudioDevice::is_low_latency,
         },
     ];
 }
@@ -619,6 +691,34 @@ mod tests {
         .unwrap();
         assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
         assert_eq!(context.objects[0].service_name(), "IAudioRendererManager");
+    }
+
+    /// The device notifications and the low latency query, which have no
+    /// public documentation, give the values of Lichii and Eglantine with a
+    /// warning each.
+    #[test]
+    fn the_audio_device_answers_its_undocumented_commands() {
+        let mut context = TestContext::default();
+        let mut manager = AudioRendererManager {
+            renderers: Renderers::default(),
+        };
+        let mut data = u32::from_le_bytes(*b"REv@").to_le_bytes().to_vec();
+        data.extend([0; 12]);
+        Session::invoke(&mut manager, &mut context, &request(4, data)).unwrap();
+        let mut device = context.objects.remove(0);
+        let reply = device
+            .invoke(&mut context, &request(17, vec![0; 8]))
+            .unwrap();
+        assert_eq!(reply.copy_handles.len(), 1);
+        let reply = device
+            .invoke(&mut context, &request(18, vec![0; 8]))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        let reply = device
+            .invoke(&mut context, &request(21, Vec::new()))
+            .unwrap();
+        assert_eq!(reply.data, vec![0; STUB_REPLY_ZEROED_SIZE]);
+        assert_eq!(context.warnings.len(), 3);
     }
 
     /// RequestUpdate (4) runs an update of the renderer state: an update
