@@ -8,7 +8,7 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -489,7 +489,7 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 1002",
             "a video session",
-            Box::new(VideoSession),
+            Box::new(VideoSession::new(self.graphics.clone())),
         )
     }
 
@@ -506,7 +506,7 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 902, 905 or 906",
             "a video decoder session",
-            Box::new(VideoSession),
+            Box::new(VideoSession::new(self.graphics.clone())),
         )
     }
 
@@ -1236,13 +1236,51 @@ impl Service for SyncptSession {
     const TIPC: bool = true;
 }
 
-/// A TIPC session of the video decoder, from GraphicsSupervisor 902, 905
-/// or 906, or from command 1 of another video session. Its commands have no
-/// public documentation; Lichii describes them (nx2_gsv.h,
-/// INx2VideoSession). Smac decodes no video.
-pub struct VideoSession;
+/// A TIPC session of the video decoder, from GraphicsSupervisor 902, 905,
+/// 906 or 1002, or from command 1 of another video session. Its commands
+/// have no public documentation; Lichii and Eglantine describe them
+/// (nx2_gsv.h, INx2VideoSession), and Smac follows the word layouts of
+/// Eglantine. Smac decodes no video: each input gives at once a frame with
+/// no picture, which goes to the next output image that the client hands
+/// out, and the image keeps its contents. One sync point counts the frames:
+/// each image that the client hands out gets the next fence value, which
+/// completes when a frame goes into the image, as in Lichii and Eglantine
+/// (HandOut).
+pub struct VideoSession {
+    graphics: Graphics,
+    /// The event that tells the client that the decoder takes input.
+    event: Option<EventId>,
+    /// The size of the frames, from Configure.
+    width: u32,
+    height: u32,
+    /// The sync point of the frames, which the first image allocates.
+    syncpoint: Option<u32>,
+    /// The output images that the client handed out, which wait for frames.
+    free: VecDeque<u32>,
+    /// The frames that wait for an image: their presentation times in
+    /// microseconds, and true for the end of the stream.
+    decoded: VecDeque<(u64, bool)>,
+    /// The finished outputs, which command 213 gives in order.
+    outputs: VecDeque<[u32; 16]>,
+    /// The number of inputs.
+    submitted: u64,
+}
 
 impl VideoSession {
+    fn new(graphics: Graphics) -> VideoSession {
+        VideoSession {
+            graphics,
+            event: None,
+            width: 0,
+            height: 0,
+            syncpoint: None,
+            free: VecDeque::new(),
+            decoded: VecDeque::new(),
+            outputs: VecDeque::new(),
+            submitted: 0,
+        }
+    }
+
     /// Command 1 (CreateVideoDecoderService in Lichii): a copy handle to a
     /// new video session.
     fn command_1(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
@@ -1250,8 +1288,213 @@ impl VideoSession {
             context,
             "VideoSession 1",
             "a video decoder service session",
-            Box::new(VideoSession),
+            Box::new(VideoSession::new(self.graphics.clone())),
         )
+    }
+
+    /// Puts the frames that wait into the images that wait, in order, and
+    /// completes the fence of each image.
+    fn fill(&mut self) {
+        let Some(syncpoint) = self.syncpoint else {
+            return;
+        };
+        while !self.free.is_empty() && !self.decoded.is_empty() {
+            let image = self.free.pop_front().unwrap();
+            let (pts, end) = self.decoded.pop_front().unwrap();
+            // Eglantine GetOutputInfo: the image, the width and the height
+            // twice, 0, the time in nanoseconds, the end flag, then zeros.
+            let pts = pts.wrapping_mul(1000);
+            let mut words = [0; 16];
+            words[..9].copy_from_slice(&[
+                image,
+                self.width,
+                self.height,
+                self.width,
+                self.height,
+                0,
+                pts as u32,
+                (pts >> 32) as u32,
+                u32::from(end),
+            ]);
+            self.outputs.push_back(words);
+            self.graphics.syncpoints.complete(syncpoint, 1);
+        }
+    }
+
+    /// Completes the fences of all images that wait, with no frames
+    /// (Eglantine CompleteHandedFences).
+    fn complete_handed_fences(&mut self) {
+        if let Some(syncpoint) = self.syncpoint {
+            let waiting = self.free.len() as u32;
+            self.free.clear();
+            self.graphics.syncpoints.complete(syncpoint, waiting);
+        }
+    }
+
+    /// Hands out the output image of `call` for the next frame, and gives
+    /// the NativeSyncHandle words of its fence: the bitwise NOT of the sync
+    /// point, 0, the value and 0 (Eglantine HandOut).
+    fn hand_out(&mut self, call: &str, request: &Request) -> Result<Reply, Error> {
+        let image = tipc_word(call, request, 0)?;
+        let syncpoint = match self.syncpoint {
+            Some(syncpoint) => syncpoint,
+            None => {
+                let syncpoint = self.graphics.syncpoints.allocate().ok_or_else(|| {
+                    Error::Unsupported(format!("{call} with all sync points in use"))
+                })?;
+                self.syncpoint = Some(syncpoint);
+                syncpoint
+            }
+        };
+        let value = self.graphics.syncpoints.submit(syncpoint, 1);
+        self.free.retain(|&free| free != image);
+        self.free.push_back(image);
+        self.fill();
+        let mut data = Vec::new();
+        for word in [!syncpoint, 0, value, 0] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
+    /// Warns that `call` has no public documentation, and that Smac does
+    /// `what`.
+    fn warn(context: &mut dyn Context, call: &str, what: &str) {
+        context.warn(format!(
+            "{call} has no public documentation of its arguments and output; Smac {what}, as \
+             Lichii and Eglantine do"
+        ));
+    }
+
+    /// Command 3 (GetEvent in Lichii): a copy handle to the event that
+    /// tells the client that the decoder takes input. The decoder of Smac
+    /// always takes input, so the event is signaled now and after each
+    /// input (Eglantine signals it every 4 ms while there is room).
+    fn command_3(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(context, "VideoSession 3", "gives the input event, signaled");
+        let event = *self.event.get_or_insert_with(|| context.create_event());
+        context.signal_event(event);
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// Commands 6 (Start), 8 (Flush) and 207 (Stop). Flush and Stop drop the
+    /// frames that wait for images; Stop also completes the fences of the
+    /// images that wait, as Eglantine does (Flush).
+    fn control(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(context, &call, "starts, flushes or stops the decoder");
+        if request.command != 6 {
+            self.decoded.clear();
+        }
+        if request.command == 207 {
+            self.complete_handed_fences();
+        }
+        if let Some(event) = self.event {
+            context.signal_event(event);
+        }
+        Ok(Reply::default())
+    }
+
+    /// Command 101 (Configure in Lichii): takes the name of the codec in a
+    /// buffer, then the u32 width, height and frame rate. Smac keeps the
+    /// size.
+    fn command_101(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "VideoSession 101";
+        Self::warn(context, CALL, "keeps the size of the frames");
+        self.width = tipc_word(CALL, request, 0)?;
+        self.height = tipc_word(CALL, request, 1)?;
+        Ok(Reply::default())
+    }
+
+    /// Commands 109 and 400 (SubmitInputBuffer in Lichii): take the
+    /// compressed frame in a buffer, then the u64 presentation time in
+    /// microseconds and an end flag in the low byte of the next word
+    /// (Eglantine SubmitInput), and give the u64 count of inputs. Each
+    /// input gives a frame with no picture.
+    fn submit(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(
+            context,
+            &call,
+            "takes the input and gives a frame with no picture",
+        );
+        let pts = u64::from(tipc_word(&call, request, 0)?)
+            | u64::from(tipc_word(&call, request, 1)?) << 32;
+        let end = tipc_word(&call, request, 2)? & 0xff != 0;
+        self.decoded.push_back((pts, end));
+        self.fill();
+        self.submitted += 1;
+        if let Some(event) = self.event {
+            context.signal_event(event);
+        }
+        Ok(Reply {
+            data: self.submitted.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
+    /// Command 115 (Finalize in Lichii): completes the fences of the images
+    /// that wait (Eglantine Finalize).
+    fn command_115(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(
+            context,
+            "VideoSession 115",
+            "completes the fences of the images",
+        );
+        self.complete_handed_fences();
+        Ok(Reply::default())
+    }
+
+    /// Command 212 (UnregisterBuffer in Lichii): takes a u32 image, which no
+    /// longer waits for a frame.
+    fn command_212(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "VideoSession 212";
+        Self::warn(context, CALL, "forgets the image");
+        let image = tipc_word(CALL, request, 0)?;
+        self.free.retain(|&free| free != image);
+        Ok(Reply::default())
+    }
+
+    /// Command 213 (GetOutputInfo in Lichii): the next finished output, 16
+    /// words, or the Result 0x1c286f that the client's acquire uses for an
+    /// empty ring, as Eglantine gives it.
+    fn command_213(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(context, "VideoSession 213", "gives the next frame");
+        const RESULT_NO_OUTPUT: u32 = 0x1c286f;
+        let Some(words) = self.outputs.pop_front() else {
+            return Ok(Reply::with_result(RESULT_NO_OUTPUT));
+        };
+        let mut data = Vec::new();
+        for word in words {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
+    /// Commands 311 (RegisterBuffer in Lichii) and 314 (ReleaseBuffer):
+    /// take a u32 image (314 also the fence of the client's last use, which
+    /// the null GPU has completed), and hand it out for the next frame.
+    fn image(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(context, &call, "hands out the image for the next frame");
+        self.hand_out(&call, request)
     }
 }
 
@@ -1288,6 +1531,66 @@ impl Service for VideoSession {
         video_initialize(201, "InitializeWithFlag (Lichii's name)"),
         video_initialize(202, "InitializeWithFlagAndValue (Lichii's name)"),
         video_initialize(210, "Unknown210"),
+        Command {
+            id: 3,
+            name: "GetEvent (Lichii's name)",
+            handler: VideoSession::command_3,
+        },
+        Command {
+            id: 6,
+            name: "Start (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 8,
+            name: "Flush (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 101,
+            name: "Configure (Lichii's name)",
+            handler: VideoSession::command_101,
+        },
+        Command {
+            id: 109,
+            name: "SubmitInputBuffer (Lichii's name)",
+            handler: VideoSession::submit,
+        },
+        Command {
+            id: 115,
+            name: "Finalize (Lichii's name)",
+            handler: VideoSession::command_115,
+        },
+        Command {
+            id: 207,
+            name: "Stop (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 212,
+            name: "UnregisterBuffer (Lichii's name)",
+            handler: VideoSession::command_212,
+        },
+        Command {
+            id: 213,
+            name: "GetOutputInfo (Lichii's name)",
+            handler: VideoSession::command_213,
+        },
+        Command {
+            id: 311,
+            name: "RegisterBuffer (Lichii's name)",
+            handler: VideoSession::image,
+        },
+        Command {
+            id: 314,
+            name: "ReleaseBuffer (Lichii's name)",
+            handler: VideoSession::image,
+        },
+        Command {
+            id: 400,
+            name: "SubmitInputBufferWithInfo (Lichii's name)",
+            handler: VideoSession::submit,
+        },
     ];
     const TIPC: bool = true;
 }
@@ -3293,7 +3596,12 @@ mod tests {
             let video = context.objects.pop().unwrap();
             assert_eq!(video.service_name(), "VideoSession");
         }
-        let reply = Session::invoke(&mut VideoSession, &mut context, &tipc(1)).unwrap();
+        let reply = Session::invoke(
+            &mut VideoSession::new(Graphics::default()),
+            &mut context,
+            &tipc(1),
+        )
+        .unwrap();
         assert_eq!(reply.copy_handles.len(), 1);
         assert_eq!(
             context.objects.pop().unwrap().service_name(),
@@ -3393,10 +3701,62 @@ mod tests {
     fn video_sessions_initialize() {
         let mut context = TestContext::default();
         for command in [200, 201, 202, 210] {
-            let reply = Session::invoke(&mut VideoSession, &mut context, &tipc(command)).unwrap();
+            let reply = Session::invoke(
+                &mut VideoSession::new(Graphics::default()),
+                &mut context,
+                &tipc(command),
+            )
+            .unwrap();
             assert_eq!(reply, Reply::default());
         }
         assert_eq!(context.warnings.len(), 4);
+    }
+
+    /// The null video decoder: each input gives a frame with no picture,
+    /// which goes into the next image that the client handed out and
+    /// completes the fence of the image. Stop completes the fences of the
+    /// images that still wait.
+    #[test]
+    fn the_null_video_decoder_gives_empty_frames() {
+        let mut context = TestContext::default();
+        let graphics = Graphics::default();
+        let mut video = VideoSession::new(graphics.clone());
+        let mut call = |command: u32, words: &[u32]| {
+            let request = Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(command)
+            };
+            Session::invoke(&mut video, &mut context, &request).unwrap()
+        };
+        let u32s = |reply: &Reply| -> Vec<u32> {
+            reply
+                .data
+                .chunks(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect()
+        };
+        call(101, &[1920, 1080, 30]);
+        assert_eq!(call(3, &[]).copy_handles.len(), 1);
+        assert_eq!(call(213, &[]).result, 0x1c286f);
+        let fence = u32s(&call(311, &[7]));
+        let syncpoint = !fence[0];
+        assert_eq!(fence[1..], [0, 1, 0]);
+        assert!(!graphics.syncpoints.reached(syncpoint, 1));
+        assert_eq!(call(109, &[1000, 0, 0]).data, 1_u64.to_le_bytes());
+        assert!(graphics.syncpoints.reached(syncpoint, 1));
+        let output = u32s(&call(213, &[]));
+        assert_eq!(output[..9], [7, 1920, 1080, 1920, 1080, 0, 1_000_000, 0, 0]);
+        // A frame waits for an image; the release of image 7 takes it.
+        call(400, &[2000, 0, 1]);
+        assert_eq!(call(213, &[]).result, 0x1c286f);
+        assert_eq!(u32s(&call(314, &[7]))[2], 2);
+        let output = u32s(&call(213, &[]));
+        assert_eq!((output[0], output[6], output[8]), (7, 2_000_000, 1));
+        // An image that waits, then Stop.
+        assert_eq!(u32s(&call(311, &[8]))[2], 3);
+        assert!(!graphics.syncpoints.reached(syncpoint, 3));
+        call(207, &[]);
+        assert!(graphics.syncpoints.reached(syncpoint, 3));
     }
 
     /// The second session shares the events of the IDs.
