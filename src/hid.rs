@@ -717,7 +717,7 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
                 let published = std::mem::take(&mut npad.published);
                 *npad = new;
                 npad.published = published;
-            } else if type_now.is_none() {
+            } else if type_now.is_none() && npad.published == npad.words {
                 continue;
             }
             if let Some((controller, state, motion)) = now {
@@ -953,10 +953,15 @@ impl DerefMut for Npad {
 }
 
 impl Npad {
-    /// An npad without a controller: all zeros.
+    /// An npad without a controller: zeros, but for the total entries of
+    /// each LIFO, which the shared memory of Eden has for every npad (its
+    /// Lifo type starts with total_buffer_count = the entries; the SDK of
+    /// Switch 2 programs reads the LIFOs of npads with no controller too).
     fn empty() -> Npad {
+        let mut image = Image::new(NPAD_ENTRY_SIZE, Lifo::all().collect());
+        image.set_buffer_counts();
         Npad {
-            image: Image::new(NPAD_ENTRY_SIZE, Lifo::all().collect()),
+            image,
             orientations: [Orientation::default(); SENSORS],
         }
     }
@@ -1549,6 +1554,22 @@ mod tests {
             assert_eq!(npad.get64(header + 8), 17, "LIFO {lifo}");
             assert_eq!(npad.get64(header + 0x10), 0);
             assert_eq!(npad.get64(header + 0x18), 0);
+        }
+    }
+
+    /// An npad without a controller has the total entries (17) in each of
+    /// its 13 LIFOs, the 7 of the styles and the 6 six-axis LIFOs, and
+    /// zeros in all other words.
+    #[test]
+    fn an_empty_npad_has_the_buffer_counts() {
+        let npad = Npad::empty();
+        let counts: Vec<usize> = (0..7)
+            .map(|lifo| 0x28 + 0x350 * lifo + 8)
+            .chain((0..6).map(|lifo| 0x1758 + 0x708 * lifo + 8))
+            .collect();
+        for (index, &word) in npad.words.iter().enumerate() {
+            let expected = if counts.contains(&(8 * index)) { 17 } else { 0 };
+            assert_eq!(word, expected, "word at {:#x}", 8 * index);
         }
     }
 
