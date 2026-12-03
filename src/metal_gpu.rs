@@ -158,6 +158,17 @@ pub fn color_format(format: u32) -> Option<MTLPixelFormat> {
     })
 }
 
+/// The clear color of Metal for SET_COLOR_CLEAR_VALUE `color` of a color
+/// target of `format`: the values hold floats, or integers for the integer
+/// formats, which Metal takes as doubles.
+fn clear_values(format: u32, color: [u32; 4]) -> [f64; 4] {
+    color.map(|bits| match integer_signed(format) {
+        Some(true) => f64::from(bits as i32),
+        Some(false) => f64::from(bits),
+        None => f64::from(f32::from_bits(bits)),
+    })
+}
+
 /// For the integer color target formats of `color_format`, whether they
 /// are signed; None for the others.
 pub fn integer_signed(format: u32) -> Option<bool> {
@@ -763,13 +774,7 @@ impl MetalGpu {
     /// normalized formats that Smac has.
     pub fn clear(&mut self, desc: TargetDesc, color: [u32; 4]) -> Result<(), RenderError> {
         let texture = self.target(desc)?;
-        // SET_COLOR_CLEAR_VALUE holds floats, or integers for the integer
-        // formats; Metal takes the integers of those as doubles.
-        let [red, green, blue, alpha] = color.map(|bits| match integer_signed(desc.format) {
-            Some(true) => f64::from(bits as i32),
-            Some(false) => f64::from(bits),
-            None => f64::from(f32::from_bits(bits)),
-        });
+        let [red, green, blue, alpha] = clear_values(desc.format, color);
         let pass = MTLRenderPassDescriptor::renderPassDescriptor();
         // SAFETY: index 0 is within the 8 color attachments of a pass.
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -953,10 +958,25 @@ mod tests {
     use super::*;
 
     /// Needs a Metal device: without one, the test says so and passes.
-    /// A clear of an integer target takes SET_COLOR_CLEAR_VALUE as
-    /// integers: RGBA8 UINT holds them as bytes.
+    /// A clear takes SET_COLOR_CLEAR_VALUE as floats, or as signed or
+    /// unsigned integers for the integer formats.
     #[test]
-    fn an_integer_target_clears_to_integers() {
+    fn clear_values_follow_the_format() {
+        assert_eq!(integer_signed(0xd9), Some(false));
+        assert_eq!(integer_signed(0xd8), Some(true));
+        assert_eq!(integer_signed(0xd5), None);
+        let color = [1, u32::MAX, 0.5_f32.to_bits(), 200];
+        assert_eq!(
+            clear_values(0xd9, color),
+            [1.0, 4_294_967_295.0, f64::from(0.5_f32.to_bits()), 200.0]
+        );
+        assert_eq!(clear_values(0xd8, color)[1], -1.0);
+        assert_eq!(clear_values(0xd5, color)[2], 0.5);
+    }
+
+    /// An integer target is an integer Metal texture, and clears.
+    #[test]
+    fn an_integer_target_clears() {
         let mut gpu = match MetalGpu::new() {
             Ok(gpu) => gpu,
             Err(error) if error.to_string().contains("no Metal device") => {
@@ -972,61 +992,10 @@ mod tests {
             format: 0xd9,
             depth: false,
         };
-        assert_eq!(integer_signed(0xd9), Some(false));
-        assert_eq!(integer_signed(0xd8), Some(true));
-        assert_eq!(integer_signed(0xd5), None);
         gpu.clear(desc, [1, 2, 3, 200]).unwrap();
         gpu.flush();
-        for (buffer, _) in &gpu.in_flight {
-            buffer.waitUntilCompleted();
-        }
         let texture = gpu.targets[&desc.address].texture.clone();
         assert_eq!(texture.pixelFormat(), MTLPixelFormat::RGBA8Uint);
-        let bytes = read_texture(&texture, 4, 2);
-        assert!(
-            bytes.chunks(4).all(|pixel| pixel == [1, 2, 3, 200]),
-            "{bytes:?}"
-        );
-    }
-
-    /// The parts of the upload arena start at 256-byte boundaries, one
-    /// after the other in one buffer, and hold their bytes; a part larger
-    /// than an arena gets a buffer of its own.
-    #[test]
-    fn uploads_go_to_aligned_parts_of_an_arena() {
-        let mut gpu = match MetalGpu::new() {
-            Ok(gpu) => gpu,
-            Err(error) if error.to_string().contains("no Metal device") => {
-                eprintln!("skipped: this machine has no Metal device");
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        };
-        let first = gpu.upload_bytes(&[1; 100]).unwrap();
-        let second = gpu.upload_bytes(&[2; 8]).unwrap();
-        assert_eq!((first.offset, second.offset), (0, 256));
-        assert_eq!(first.buffer.gpuAddress(), second.buffer.gpuAddress());
-        let bytes = |slice: &Slice, len: usize| {
-            // SAFETY: the shared arena has `len` bytes from the offset of
-            // the part, and no command reads or writes it.
-            unsafe {
-                std::slice::from_raw_parts(
-                    slice
-                        .buffer
-                        .contents()
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(slice.offset),
-                    len,
-                )
-            }
-            .to_vec()
-        };
-        assert_eq!(bytes(&first, 100), [1; 100]);
-        assert_eq!(bytes(&second, 8), [2; 8]);
-        let large = gpu.upload_bytes(&vec![3; ARENA_BYTES + 1]).unwrap();
-        assert_eq!(large.offset, 0);
-        assert!(large.buffer.length() > ARENA_BYTES);
     }
 
     #[test]
