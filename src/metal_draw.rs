@@ -167,6 +167,9 @@ pub(crate) struct DrawCaches {
     programs: HashMap<(u64, u64), Result<std::rc::Rc<Program>, String>>,
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     depth_states: HashMap<DepthKey, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// The libraries of vertex programs with integer attributes, by
+    /// program and attribute types.
+    variants: HashMap<(usize, String), Retained<ProtocolObject<dyn MTLLibrary>>>,
     /// The addresses of the targets that the textures of the draw being
     /// made read.
     sampled_targets: Vec<u64>,
@@ -198,9 +201,31 @@ fn read_bytes(read: &mut ReadGpu<'_>, address: u64, size: usize) -> Vec<u8> {
 /// (26:21) and NUMERICAL_TYPE (29:27) (clc797.h), for the float inputs of
 /// the translated programs.
 fn vertex_format(widths: u32, numerical: u32) -> Option<MTLVertexFormat> {
+    use MTLVertexFormat as V;
     const FLOAT: u32 = 7;
     const UNORM: u32 = 2;
     const SNORM: u32 = 1;
+    // SINT 3 and SSCALED 6, UINT 4 and USCALED 5: integer formats, which
+    // the vertex function reads as integers (`attribute_kind`).
+    let signed = matches!(numerical, 3 | 6);
+    if matches!(numerical, 3..=6) {
+        let pick = |unsigned, signed_format| if signed { signed_format } else { unsigned };
+        return Some(match widths {
+            0x01 => pick(V::UInt4, V::Int4),
+            0x02 => pick(V::UInt3, V::Int3),
+            0x04 => pick(V::UInt2, V::Int2),
+            0x12 => pick(V::UInt, V::Int),
+            0x03 => pick(V::UShort4, V::Short4),
+            0x05 => pick(V::UShort3, V::Short3),
+            0x0f => pick(V::UShort2, V::Short2),
+            0x1b => pick(V::UShort, V::Short),
+            0x0a => pick(V::UChar4, V::Char4),
+            0x13 => pick(V::UChar3, V::Char3),
+            0x18 => pick(V::UChar2, V::Char2),
+            0x1d => pick(V::UChar, V::Char),
+            _ => return None,
+        });
+    }
     Some(match (widths, numerical) {
         (0x01, FLOAT) => MTLVertexFormat::Float4,
         (0x02, FLOAT) => MTLVertexFormat::Float3,
@@ -747,7 +772,8 @@ impl MetalGpu {
 
     /// The function `smac_main` of `program`, with the function constants.
     fn function(
-        program: &Program,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        entry: &str,
         depth_minus_one_to_one: bool,
         flip_y: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, RenderError> {
@@ -763,13 +789,72 @@ impl MetalGpu {
                 );
             }
         }
-        program
-            .library
-            .newFunctionWithName_constantValues_error(
-                &NSString::from_str(&program.translation.entry),
-                &constants,
-            )
+        library
+            .newFunctionWithName_constantValues_error(&NSString::from_str(entry), &constants)
             .map_err(|e| error(format!("the function: {}", e.localizedDescription())))
+    }
+
+    /// The library of the vertex program `vertex` for the attributes of
+    /// `state`: the program's own, or, if attributes have integer formats,
+    /// a copy whose MSL declares them as integer vectors (Metal reads an
+    /// integer format only into an integer type) and converts the scaled
+    /// ones to floats where the program reads them.
+    fn vertex_library(
+        &mut self,
+        state: &DrawState,
+        vertex: &Program,
+    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, RenderError> {
+        let mut changes = Vec::new();
+        for input in &vertex.translation.inputs {
+            let Input::Attribute(n) = *input else {
+                continue;
+            };
+            let attribute = state.attributes[n as usize];
+            // CONSTANT 6:6 reads zeros as floats; TYPE 29:27.
+            if attribute >> 6 & 1 == 1 {
+                continue;
+            }
+            let numerical = attribute >> 27 & 7;
+            if (3..=6).contains(&numerical) {
+                changes.push((n, numerical));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(vertex.library.clone());
+        }
+        let key = (vertex as *const Program as usize, format!("{changes:?}"));
+        if let Some(library) = self.draw_caches.variants.get(&key) {
+            return Ok(library.clone());
+        }
+        let mut msl = vertex.translation.msl.clone();
+        for &(n, numerical) in &changes {
+            let declared = if matches!(numerical, 3 | 6) {
+                "int4"
+            } else {
+                "uint4"
+            };
+            msl = msl.replace(
+                &format!("float4 a{n} [[attribute({n})]];"),
+                &format!("{declared} a{n} [[attribute({n})]];"),
+            );
+            // USCALED 5 and SSCALED 6 read as floats.
+            if matches!(numerical, 5 | 6) {
+                msl = msl.replace(&format!("in.a{n}["), &format!("float4(in.a{n})["));
+            }
+        }
+        let options = objc2_metal::MTLCompileOptions::new();
+        options.setMathMode(objc2_metal::MTLMathMode::Safe);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&NSString::from_str(&msl), Some(&options))
+            .map_err(|e| {
+                error(format!(
+                    "the MSL of the vertex program with integer attributes: {}",
+                    e.localizedDescription()
+                ))
+            })?;
+        self.draw_caches.variants.insert(key, library.clone());
+        Ok(library)
     }
 
     /// The streams that the attributes of the vertex program read.
@@ -843,8 +928,19 @@ impl MetalGpu {
             return Ok(pipeline.clone());
         }
         let descriptor = MTLRenderPipelineDescriptor::new();
-        let vertex_function = Self::function(vertex, state.depth_minus_one_to_one, flip_y)?;
-        let pixel_function = Self::function(pixel, state.depth_minus_one_to_one, flip_y)?;
+        let vertex_library = self.vertex_library(state, vertex)?;
+        let vertex_function = Self::function(
+            &vertex_library,
+            &vertex.translation.entry,
+            state.depth_minus_one_to_one,
+            flip_y,
+        )?;
+        let pixel_function = Self::function(
+            &pixel.library,
+            &pixel.translation.entry,
+            state.depth_minus_one_to_one,
+            flip_y,
+        )?;
         descriptor.setVertexFunction(Some(&vertex_function));
         descriptor.setFragmentFunction(Some(&pixel_function));
         for (index, target) in state.targets.iter().enumerate() {
@@ -1366,7 +1462,7 @@ mod tests {
             vertex_format(0x0a, 2),
             Some(MTLVertexFormat::UChar4Normalized)
         );
-        assert_eq!(vertex_format(0x01, 4), None);
+        assert_eq!(vertex_format(0x3e, 7), None);
         assert_eq!(primitive_type(4), Some(MTLPrimitiveType::Triangle));
         assert_eq!(primitive_type(5), Some(MTLPrimitiveType::TriangleStrip));
         assert_eq!(primitive_type(7), None);
@@ -1725,6 +1821,24 @@ mod tests {
         assert_eq!(color_format(0xc6), Some(F::RGBA16Unorm));
         assert_eq!(color_format(0xf9), Some(F::RGBA8Unorm));
         assert_eq!(color_format(0xe7), Some(F::BGRA8Unorm_sRGB));
+    }
+
+    /// An attribute of the type UINT goes to the vertex function as an
+    /// integer vector, and its bits reach the registers: the position
+    /// floats given as R32G32B32A32 UINT draw as they do as FLOAT. USCALED
+    /// reads the integers as floats.
+    #[test]
+    fn integer_attributes_reach_the_program() {
+        assert_eq!(vertex_format(0x01, 4), Some(MTLVertexFormat::UInt4));
+        assert_eq!(vertex_format(0x01, 3), Some(MTLVertexFormat::Int4));
+        let Some(mut gpu) = metal() else {
+            return;
+        };
+        let pixels = draw(&mut gpu, [0.0, 1.0, 0.0, 1.0], |state| {
+            // R32_G32_B32_A32 UINT (4 in 29:27) from stream 0.
+            state.attributes[0] = 0x01 << 21 | 4 << 27;
+        });
+        assert_eq!(one_color(&pixels), [0, 0xff, 0, 0xff]);
     }
 
     /// The depth and stencil functions and stencil ops have their OGL and
