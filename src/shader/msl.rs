@@ -229,6 +229,9 @@ struct Emitter<'a> {
     varyings_in: BTreeMap<u8, Varying>,
     inv_w: bool,
     global: bool,
+    /// The end of the bytes that the program reads of each constant
+    /// buffer, or None after a read at an offset from a register.
+    cbuf_extents: BTreeMap<u8, Option<u32>>,
     /// The constant buffer words that 64-bit loads at a fixed offset read:
     /// the places of the pointers that global memory reads may use.
     pointers: BTreeSet<(u8, u16)>,
@@ -270,6 +273,7 @@ impl<'a> Emitter<'a> {
             inv_w: false,
             global: false,
             pointers: BTreeSet::new(),
+            cbuf_extents: BTreeMap::new(),
             ureg_handles: BTreeMap::new(),
             ret: if stage == Stage::Pixel && !pixel_outputs {
                 "return;"
@@ -345,6 +349,7 @@ impl<'a> Emitter<'a> {
             ));
         }
         self.cbufs.insert(cbuf.index);
+        self.read_cbuf(cbuf.index, Some(u32::from(cbuf.offset) + 4));
         Ok(format!("cb{}[{}]", cbuf.index, cbuf.offset / 4))
     }
 
@@ -368,6 +373,16 @@ impl<'a> Emitter<'a> {
         } else {
             bits
         })
+    }
+
+    /// Notes a read of constant buffer `index` up to byte `end`, or at an
+    /// offset from a register (None).
+    fn read_cbuf(&mut self, index: u8, end: Option<u32>) {
+        let extent = self.cbuf_extents.entry(index).or_insert(Some(0));
+        *extent = match (*extent, end) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
     }
 
     /// A source as two halves with the swizzle of an `Op::Half` and its
@@ -953,6 +968,8 @@ impl<'a> Emitter<'a> {
                 ty,
             } => {
                 self.cbufs.insert(*index);
+                let end = u32::from(*offset) + 4 * u32::from(ty.words());
+                self.read_cbuf(*index, base.is_zero().then_some(end));
                 if base.is_zero() && ty.words() == 2 {
                     self.pointers.insert((*index, *offset));
                 }
@@ -2011,6 +2028,11 @@ fn finish(mut e: Emitter<'_>, body: String, dispatch: bool, code: &Code) -> Tran
         outputs,
         constant_buffers,
         global_memory_buffer,
+        constant_buffer_extents: e
+            .cbufs
+            .iter()
+            .map(|index| e.cbuf_extents.get(index).copied().flatten())
+            .collect(),
         global_pointers: e
             .pointers
             .iter()

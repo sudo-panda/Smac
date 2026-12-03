@@ -142,6 +142,10 @@ pub struct Translation {
     /// The buffer slot of the global memory table, if the program reads
     /// global memory.
     pub global_memory_buffer: Option<u32>,
+    /// For each constant buffer of `constant_buffers`, the bytes that the
+    /// program reads, if it reads them only at fixed offsets: the end of
+    /// the last word it reads. None if it reads at offsets from registers.
+    pub constant_buffer_extents: Vec<Option<u32>>,
     /// The constant buffer index and byte offset of each 64-bit constant
     /// buffer load at a fixed offset: the places of the pointers that the
     /// global memory reads may use. As Eden finds the storage buffers of

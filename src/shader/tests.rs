@@ -720,6 +720,14 @@ fn gathers_offsets_and_the_new_memory_forms() {
 }
 
 #[test]
+fn constant_buffer_extents_end_at_the_last_word_read() {
+    // ULDC.64 of c[0][0x40] and an FFMA operand c[3][0x20].
+    let t = translated(Stage::Vertex, &vertex_memory());
+    assert_eq!(t.constant_buffers, [0, 3]);
+    assert_eq!(t.constant_buffer_extents, [Some(0x48), Some(0x24)]);
+}
+
+#[test]
 fn uniform_registers_are_declared() {
     let t = translated(Stage::Vertex, &vertex_memory());
     assert!(t.msl.contains("uint u4 = 0u, u5 = 0u;"), "{}", t.msl);
