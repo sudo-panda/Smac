@@ -1230,15 +1230,36 @@ guest_program!(
     "2:  brk  #0",
 );
 
-// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64.
+// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64, on the
+// s64 0x1_0000_0002 at the start of the heap: with the low word only
+// (InvalidState), with the whole value and no timeout (TimedOut), and at an
+// address that is not 8-byte aligned (InvalidAddress).
 guest_program!(
     wait_for_address_if_equal_64,
-    "    movz x0, #0x20, lsl #32  // the heap",
+    "    movz x9, #0x20, lsl #32  // the heap",
+    "    movz x10, #2",
+    "    movk x10, #1, lsl #32",
+    "    str  x10, [x9]",
+    "    mov  x0, x9",
+    "    mov  w1, #3",
+    "    mov  x2, #2",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x19, x0",
+    "    mov  x0, x9",
+    "    mov  w1, #3",
+    "    mov  x2, x10",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x20, x0",
+    "    add  x0, x9, #4",
     "    mov  w1, #3",
     "    mov  x2, #0",
     "    mov  x3, #0",
     "    svc  #0x34",
+    "    mov  x21, x0",
     "    svc  #0x07",
+    "1:  brk  #0",
 );
 
 // svcBreak with Panic and a Result code of 4 bytes.
@@ -2984,15 +3005,14 @@ mod needs_vm {
         assert_eq!(registers.x[19..22], [0, 0, 0xec01]);
     }
 
-    /// The ArbitrationType WaitIfEqual64 ([19.0.0+]) is unimplemented, and
-    /// the error names it.
+    /// The ArbitrationType WaitIfEqual64 compares the whole s64 at an
+    /// 8-byte aligned address.
     #[test]
-    fn wait_for_address_names_wait_if_equal_64() {
+    fn wait_for_address_if_equal_64() {
         let run = run_nro(&nro(super::wait_for_address_if_equal_64())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unimplemented svcWaitForAddress of the ArbitrationType 3 (WaitIfEqual64)"
-        );
+        let registers = run.result.unwrap();
+        // InvalidState, TimedOut and InvalidAddress.
+        assert_eq!(registers.x[19..22], [0xfa01, 0xea01, 0xcc01]);
     }
 
     /// With no waiting thread, SignalAndModifyByWaitingCountIfEqual adds 1

@@ -189,13 +189,16 @@ const SIGNAL_AND_MODIFY_BY_WAITING_COUNT_IF_EQUAL: u32 = 2;
 /// and, [19.0.0+], 3 WaitIfEqual64).
 const ARBITRATION_WAIT_IF_EQUAL: u32 = 2;
 
+/// The ArbitrationType WaitIfEqual64 of svcWaitForAddress: as
+/// WaitIfEqual, with the s64 at an 8-byte aligned address and the whole X2
+/// (Lichii and Eglantine svc_address_arbiter.cpp and k_address_arbiter.cpp,
+/// WaitIfEqual with is_64_bit).
+const ARBITRATION_WAIT_IF_EQUAL_64: u32 = 3;
+
 /// The names of the other ArbitrationTypes of svcWaitForAddress, which
 /// Smac does not implement, by type (libnx svc.h).
-const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 3] = [
-    (0, "WaitIfLessThan"),
-    (1, "DecrementAndWaitIfLessThan"),
-    (3, "WaitIfEqual64"),
-];
+const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 2] =
+    [(0, "WaitIfLessThan"), (1, "DecrementAndWaitIfLessThan")];
 
 /// The bit of a lock that threads wait for (HandleWaitMask in Eden
 /// src/core/hle/kernel/svc_types.h).
@@ -1322,12 +1325,16 @@ impl<M: UserMemory> Kernel<M> {
     fn wait_for_address(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let kind = vcpu.reg(Reg::x(1))? as u32;
-        let value = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(2))?;
         let timeout = vcpu.reg(Reg::x(3))? as i64;
         if let Some(result) = check_lock_address(address) {
             return continue_with(vcpu, result);
         }
-        if kind != ARBITRATION_WAIT_IF_EQUAL {
+        let wide = kind == ARBITRATION_WAIT_IF_EQUAL_64;
+        if wide && !address.is_multiple_of(8) {
+            return continue_with(vcpu, RESULT_INVALID_ADDRESS);
+        }
+        if kind != ARBITRATION_WAIT_IF_EQUAL && !wide {
             let name = UNIMPLEMENTED_ARBITRATION_TYPES
                 .iter()
                 .find(|&&(number, _)| number == kind);
@@ -1338,9 +1345,20 @@ impl<M: UserMemory> Kernel<M> {
                 "svcWaitForAddress of the ArbitrationType {kind} ({name})"
             )));
         }
-        let Some(current) = self.read_u32(address) else {
+        let current = if wide {
+            // An aligned 8-byte read of one page.
+            let mut bytes = [0; 8];
+            self.memory
+                .read(address, &mut bytes)
+                .ok()
+                .map(|()| u64::from_le_bytes(bytes))
+        } else {
+            self.read_u32(address).map(u64::from)
+        };
+        let Some(current) = current else {
             return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
         };
+        let value = if wide { value } else { value & 0xffff_ffff };
         if current != value {
             return continue_with(vcpu, RESULT_INVALID_STATE);
         }
