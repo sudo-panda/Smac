@@ -386,6 +386,47 @@ impl Channels {
         }))
     }
 
+    /// A line for each channel, for reports: its sync point, the number of
+    /// pieces of work that wait, and the acquire or the wait that stops it.
+    pub fn report(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .map(|(id, channel)| {
+                let front = channel.queue.front().map(|work| format!("{work:x?}"));
+                format!(
+                    "GPU channel of sync point {id}: {} pieces of work wait{}{}",
+                    channel.queue.len(),
+                    front.map_or(String::new(), |front| format!(", first {front}")),
+                    channel
+                        .blocked
+                        .map_or(String::new(), |block| format!(", {}", block.describe())),
+                )
+            })
+            .collect()
+    }
+
+    /// A line for each QMD that waits or has count changes, for reports.
+    pub fn qmd_report(&self) -> Vec<String> {
+        let states = self
+            .qmds
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut lines: Vec<String> = states
+            .iter()
+            .filter(|(_, state)| {
+                !matches!(
+                    state,
+                    QmdState::Completed { deferred: 0 } | QmdState::Unscheduled { deferred: 0 }
+                )
+            })
+            .map(|(address, state)| format!("QMD {address:#x}: {state:?}"))
+            .collect();
+        lines.sort();
+        lines.push(format!("{} QMDs in the table", states.len()));
+        lines
+    }
+
     /// Removes the channel of the sync point `id`, with its work.
     pub fn remove(&self, id: u32) {
         self.lock().remove(&id);
@@ -2610,6 +2651,24 @@ mod tests {
             .pump_all(&mappings, &mut memory, &syncpoints)
             .unwrap();
         assert_eq!(u32_at(&memory, 0x1800), 1);
+    }
+
+    /// The report names each channel with its waiting work, and the
+    /// count of QMDs in the table.
+    #[test]
+    fn the_reports_name_the_waiting_work_and_the_qmds() {
+        let channels = Channels::default();
+        channels.with(3, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, 6)).unwrap()
+        });
+        let report = channels.report();
+        assert_eq!(report.len(), 1);
+        assert!(
+            report[0].starts_with("GPU channel of sync point 3: 1 pieces of work wait, first "),
+            "{}",
+            report[0]
+        );
+        assert_eq!(channels.qmd_report(), ["0 QMDs in the table"]);
     }
 
     /// INCREMENT_DEPENDENCE adds to the count, NOP and INVALIDATE change

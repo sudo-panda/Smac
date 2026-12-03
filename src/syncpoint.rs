@@ -92,6 +92,17 @@ impl SyncPoints {
         !RESERVED.contains(&index) && self.lock().get(index).is_some_and(|point| point.reserved)
     }
 
+    /// A line for each sync point with work, for reports: its value and its
+    /// maximum.
+    pub fn report(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, point)| point.max != 0 || point.value != 0)
+            .map(|(id, point)| format!("sync point {id}: value {} of {}", point.value, point.max))
+            .collect()
+    }
+
     /// The value of the sync point `id`.
     pub fn value(&self, id: u32) -> u32 {
         self.lock()[id as usize].value
@@ -133,6 +144,15 @@ mod tests {
         assert!(points.reached(5, 2) && !points.reached(5, 3));
         // A threshold beyond the maximum counts as reached, as in Eden.
         assert!(points.reached(5, 9));
+    }
+
+    /// The report names the sync points with work.
+    #[test]
+    fn the_report_names_the_sync_points_with_work() {
+        let points = SyncPoints::default();
+        points.submit(5, 2);
+        points.complete(5, 1);
+        assert_eq!(points.report(), ["sync point 5: value 1 of 2"]);
     }
 
     #[test]

@@ -1669,7 +1669,10 @@ impl<M: UserMemory> Kernel<M> {
     /// gives them. A thread that a core runs has no saved context.
     pub fn thread_report(&self) -> Vec<String> {
         let now = Instant::now();
-        let mut lines = Vec::new();
+        let graphics = self.applet.graphics();
+        let mut lines = graphics.channels.report();
+        lines.extend(graphics.channels.qmd_report());
+        lines.extend(graphics.syncpoints.report());
         for (&id, thread) in &self.threads {
             let state = self.scheduler.state(id);
             let mut line = format!(
