@@ -182,6 +182,7 @@ pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
 /// SignalAndIncrementIfEqual and 2 SignalAndModifyByWaitingCountIfEqual).
 const SIGNAL: u32 = 0;
 const SIGNAL_AND_INCREMENT_IF_EQUAL: u32 = 1;
+const SIGNAL_AND_MODIFY_BY_WAITING_COUNT_IF_EQUAL: u32 = 2;
 
 /// The ArbitrationType WaitIfEqual of svcWaitForAddress (libnx svc.h; the
 /// types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan, 2 WaitIfEqual
@@ -1345,7 +1346,9 @@ impl<M: UserMemory> Kernel<M> {
     /// changes the u32 at the address from the value to the value plus 1,
     /// in one atomic step: InvalidCurrentMemory if it cannot, and
     /// InvalidState if the u32 is not the value, with no thread woken.
-    /// SignalAndModifyByWaitingCountIfEqual gives an error that names it.
+    /// SignalAndModifyByWaitingCountIfEqual changes it in the same way to a
+    /// value that depends on the waiting threads (Eden k_address_arbiter.cpp,
+    /// SignalAndModifyByWaitingCountIfEqual).
     fn signal_to_address(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Next, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let kind = vcpu.reg(Reg::x(1))? as u32;
@@ -1354,35 +1357,37 @@ impl<M: UserMemory> Kernel<M> {
         if let Some(result) = check_lock_address(address) {
             return continue_with(vcpu, result);
         }
-        match kind {
-            SIGNAL => {}
-            SIGNAL_AND_INCREMENT_IF_EQUAL => {
-                let increment = &mut |old: u32| {
-                    if old == value {
-                        value.wrapping_add(1)
-                    } else {
-                        old
-                    }
-                };
-                match self.memory.update_u32(address, increment) {
-                    Ok(old) if old == value => {}
-                    Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
-                    Err(Error::InvalidUserWrite { .. }) => {
-                        return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            2 => {
-                return Err(Error::Unimplemented(
-                    "svcSignalToAddress of the SignalType 2".to_string(),
-                ));
-            }
-            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
-        }
         let mut waiters = self.arbitration_waiters(|arbitration| {
             matches!(arbitration, Arbitration::Address { address: waits } if waits == address)
         });
+        // The new value of the u32 at the address, if the type changes it
+        // (Eden k_address_arbiter.cpp, SignalAndIncrementIfEqual and
+        // SignalAndModifyByWaitingCountIfEqual): the value plus 1 with no
+        // waiter; with waiters, the value minus 2 for a count that is not
+        // positive, minus 1 if all of them wake, and the value itself if
+        // some stay.
+        let new_value = match kind {
+            SIGNAL => None,
+            SIGNAL_AND_INCREMENT_IF_EQUAL => Some(value.wrapping_add(1)),
+            SIGNAL_AND_MODIFY_BY_WAITING_COUNT_IF_EQUAL => {
+                Some(modified_by_waiting_count(value, count, waiters.len()))
+            }
+            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        };
+        if let Some(new_value) = new_value {
+            // The new value replaces the u32 if the u32 is the value. Eden
+            // only reads the u32 when the new value equals the value; Smac
+            // writes the same value back.
+            let update = &mut |old: u32| if old == value { new_value } else { old };
+            match self.memory.update_u32(address, update) {
+                Ok(old) if old == value => {}
+                Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
+                Err(Error::InvalidUserWrite { .. }) => {
+                    return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if count > 0 {
             waiters.truncate(count as usize);
         }
@@ -2672,6 +2677,23 @@ impl<M: UserMemory> Kernel<M> {
     }
 }
 
+/// The new value of SignalAndModifyByWaitingCountIfEqual for `waiters`
+/// threads that wait at the address (Eden k_address_arbiter.cpp): the value
+/// plus 1 with no waiter; with waiters, the value minus 2 for a `count` that
+/// is not positive, minus 1 if all of them wake, and the value itself if
+/// some stay.
+fn modified_by_waiting_count(value: u32, count: i32, waiters: usize) -> u32 {
+    if waiters == 0 {
+        value.wrapping_add(1)
+    } else if count <= 0 {
+        value.wrapping_sub(2)
+    } else if waiters <= count as usize {
+        value.wrapping_sub(1)
+    } else {
+        value
+    }
+}
+
 /// Four random u64 values from the host's /dev/urandom.
 fn host_random() -> Result<[u64; 4], Error> {
     let mut bytes = [0; 32];
@@ -2822,6 +2844,21 @@ mod tests {
     use super::*;
     use crate::console::Console;
     use crate::loader::NRO_SETTINGS;
+
+    /// With waiters, a count that is not positive takes 2 off the value; a
+    /// count that wakes all of them takes 1 off; a count that leaves some
+    /// keeps the value. With no waiter, the value grows by 1.
+    #[test]
+    fn signal_and_modify_by_waiting_count_follows_the_waiters() {
+        assert_eq!(modified_by_waiting_count(7, 1, 0), 8);
+        assert_eq!(modified_by_waiting_count(7, 0, 0), 8);
+        assert_eq!(modified_by_waiting_count(7, -1, 3), 5);
+        assert_eq!(modified_by_waiting_count(7, 0, 1), 5);
+        assert_eq!(modified_by_waiting_count(7, 3, 3), 6);
+        assert_eq!(modified_by_waiting_count(7, 4, 3), 6);
+        assert_eq!(modified_by_waiting_count(7, 2, 3), 7);
+        assert_eq!(modified_by_waiting_count(0, 1, 1), u32::MAX);
+    }
 
     /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
     /// read.

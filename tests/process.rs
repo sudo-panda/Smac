@@ -988,6 +988,38 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSignalToAddress SignalAndModifyByWaitingCountIfEqual with no waiting
+// thread, at the heap word at 0x300, which holds 7: the value 7 with count
+// 1 (X22), the value 7 again (X23), then the value 8 with count 0 (X24).
+// X25 is the word.
+guest_program!(
+    signal_and_modify_by_waiting_count,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    add  x21, x19, #0x300",
+    "    mov  w9, #7",
+    "    str  w9, [x21]",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #7",
+    "    mov  w3, #1",
+    "    svc  #0x35",
+    "    mov  x22, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #7",
+    "    mov  w3, #1",
+    "    svc  #0x35",
+    "    mov  x23, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #8",
+    "    mov  w3, #0",
+    "    svc  #0x35",
+    "    mov  x24, x0",
+    "    ldr  w25, [x21]",
+    "    svc  #0x07",
+);
+
 // Thread B waits for the address of the heap word at 0x200, which holds 0
 // (WaitIfEqual), and stores the Result after the word. The main thread
 // sleeps 1 ms, then signals the address: X22 is the Result of
@@ -2856,6 +2888,15 @@ mod needs_vm {
             run.result.unwrap_err().to_string(),
             "unimplemented svcWaitForAddress of the ArbitrationType 3 (WaitIfEqual64)"
         );
+    }
+
+    /// With no waiting thread, SignalAndModifyByWaitingCountIfEqual adds 1
+    /// to the word if it is the value, and gives InvalidState if not.
+    #[test]
+    fn signal_and_modify_by_waiting_count_with_no_waiter() {
+        let run = run_nro(&nro(super::signal_and_modify_by_waiting_count())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[22..26], [0, 0xfa01, 0, 9]);
     }
 
     /// svcSignalToAddress checks the value and the type, increments the
