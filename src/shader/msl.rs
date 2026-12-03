@@ -18,8 +18,8 @@ use std::fmt::Write as _;
 
 use super::code::{Block, Code, is_end};
 use super::decode::{
-    BoolOp, Cbuf, FloatCmp, Instr, IntCmp, InterpFreq, LodMode, MemType, MufuOp, Op, Operand, Pred,
-    Reg, Round, ShfType, Src, TexDim, TexHandle,
+    BoolOp, Cbuf, FloatCmp, HalfOp, Instr, IntCmp, InterpFreq, LodMode, MemType, MufuOp, Op,
+    Operand, Pred, Reg, Round, ShfType, Src, TexDim, TexHandle,
 };
 use super::sph::{Header, PixelImap};
 use super::{
@@ -37,6 +37,7 @@ const MAX_TEXTURES: usize = 16;
 const ATTR_POINT_SIZE: u16 = 0x06c;
 /// The output attribute of a per-primitive hint (Lichii lower_to_maxwell.h).
 const ATTR_PRIMITIVE_HINT: u16 = 0x05c;
+const ATTR_FRONT_FACE: u16 = 0x3fc;
 const ATTR_POSITION: u16 = 0x070;
 const ATTR_GENERIC: u16 = 0x080;
 const ATTR_GENERIC_END: u16 = 0x280;
@@ -222,6 +223,7 @@ struct Emitter<'a> {
     /// the quad.
     simd_lane: bool,
     quad_lane: bool,
+    front_facing: bool,
     varyings_out: BTreeSet<u8>,
     point_size: bool,
     varyings_in: BTreeMap<u8, Varying>,
@@ -261,6 +263,7 @@ impl<'a> Emitter<'a> {
             instance_id: false,
             simd_lane: false,
             quad_lane: false,
+            front_facing: false,
             varyings_out: BTreeSet::new(),
             point_size: header.point_size_out,
             varyings_in: BTreeMap::new(),
@@ -365,6 +368,25 @@ impl<'a> Emitter<'a> {
         } else {
             bits
         })
+    }
+
+    /// A source as two halves with the swizzle of an `Op::Half` and its
+    /// modifiers.
+    fn half2(&mut self, src: &Src, swizzle: u8) -> Result<String, String> {
+        let bits = self.bits(src.operand)?;
+        let mut value = match swizzle {
+            0 => format!("as_type<half2>({bits})"),
+            1 => format!("half2(half(as_type<float>({bits})))"),
+            2 => format!("half2(as_type<half2>({bits}).x)"),
+            _ => format!("half2(as_type<half2>({bits}).y)"),
+        };
+        if src.abs {
+            value = format!("abs({value})");
+        }
+        if src.neg {
+            value = format!("(-{value})");
+        }
+        Ok(value)
     }
 
     /// A source as a float, with its modifiers.
@@ -566,8 +588,20 @@ impl<'a> Emitter<'a> {
                 src,
                 signed,
                 rz,
+                src_bits,
+                select,
             } => {
-                let x = self.int(src)?;
+                let mut x = self.int(src)?;
+                if *src_bits < 32 {
+                    // The part of the register, sign-extended or not.
+                    let shift = 32 - u32::from(*src_bits) * (u32::from(*select) + 1);
+                    let down = 32 - u32::from(*src_bits);
+                    x = if *signed {
+                        format!("uint(int({x} << {shift}u) >> {down}u)")
+                    } else {
+                        format!("(({x} << {shift}u) >> {down}u)")
+                    };
+                }
                 let v = match (signed, rz) {
                     (false, false) => format!("smac_u(float({x}))"),
                     (true, false) => format!("smac_u(float(int({x})))"),
@@ -738,6 +772,50 @@ impl<'a> Emitter<'a> {
                     other => return Err(format!("S2R of special register {other:#x}")),
                 };
                 self.assign(&mut out, *dst, v);
+            }
+            Op::Half {
+                op,
+                dst,
+                srcs,
+                sat,
+                f32,
+            } => {
+                let mut values = Vec::new();
+                for (src, swizzle) in srcs {
+                    values.push(self.half2(src, *swizzle)?);
+                }
+                let v = match op {
+                    HalfOp::Add => format!("({} + {})", values[0], values[1]),
+                    HalfOp::Mul => format!("({} * {})", values[0], values[1]),
+                    HalfOp::Fma => format!("fma({}, {}, {})", values[0], values[1], values[2]),
+                };
+                out.push(format!("half2 h = {v};"));
+                if *sat {
+                    out.push("h = clamp(h, half2(0.0h), half2(1.0h));".into());
+                }
+                let v = if *f32 {
+                    "smac_u(float(h.x))"
+                } else {
+                    "as_type<uint>(h)"
+                };
+                self.assign(&mut out, *dst, v.into());
+            }
+            Op::R2p { src, mask, byte } => {
+                let src = self.reg(*src);
+                for i in 0..7u8 {
+                    if mask >> i & 1 == 0 {
+                        continue;
+                    }
+                    let p = self.pred(Pred {
+                        index: i,
+                        uniform: false,
+                        not: false,
+                    });
+                    out.push(format!(
+                        "{p} = (({src} >> {}u) & 1u) != 0u;",
+                        u32::from(*byte) * 8 + u32::from(i)
+                    ));
+                }
             }
             Op::Plop3 { dsts, srcs, luts } => {
                 let [a, b, c] = srcs.map(|p| self.pred(p));
@@ -1207,17 +1285,12 @@ impl<'a> Emitter<'a> {
         if self.stage != Stage::Pixel {
             return Err("IPA outside the pixel stage".into());
         }
+        // Smac renders without multisampling, so the centroid of a pixel
+        // is its center.
+        let _ = centroid;
         match addr {
-            0x70..0x7c => {
-                if centroid {
-                    return Err("IPA of the position at the centroid".into());
-                }
-                Ok(format!("smac_u(in.position[{}])", (addr / 4) % 4))
-            }
+            0x70..0x7c => Ok(format!("smac_u(in.position[{}])", (addr / 4) % 4)),
             0x7c => {
-                if centroid {
-                    return Err("IPA of the position at the centroid".into());
-                }
                 self.inv_w = true;
                 Ok("smac_u(in.smac_inv_w)".into())
             }
@@ -1250,6 +1323,12 @@ impl<'a> Emitter<'a> {
                 } else {
                     format!("smac_u(in.v{n}[{c}])")
                 })
+            }
+            // NAK_ATTR_FRONT_FACE (nak_private.h): all ones for a front
+            // face.
+            ATTR_FRONT_FACE => {
+                self.front_facing = true;
+                Ok("(smac_front_facing ? 0xffffffffu : 0u)".into())
             }
             _ => Err(format!("IPA of attribute {addr:#x}")),
         }
@@ -1841,6 +1920,9 @@ fn finish(mut e: Emitter<'_>, body: String, dispatch: bool, code: &Code) -> Tran
         }
         if e.quad_lane {
             params.push("uint smac_quad_lane [[thread_index_in_quadgroup]]".into());
+        }
+        if e.front_facing {
+            params.push("bool smac_front_facing [[front_facing]]".into());
         }
     }
     let constant_buffers: Vec<u32> = e.cbufs.iter().map(|&i| u32::from(i)).collect();

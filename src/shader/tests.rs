@@ -291,6 +291,21 @@ fn pixel_gather() -> Vec<u8> {
                 .set(53, 58, 1)
                 .set(58, 60, 3)
                 .set(81, 84, 7),
+            // HADD2 R32, R4.H0_H0, R5; HFMA2 R33, R4, R5, 1.0, 1.0.
+            alu(0x030, 1, 32, 4).set(32, 40, r(5)).set(74, 76, 2),
+            alu(0x031, 2, 33, 4)
+                .set(32, 64, 0x3c00_3c00)
+                .set(64, 72, r(5)),
+            // R2P PR, R4.B1, 0x3; I2F.F32.U8 R34, R4.B1; IPA R35, a[0x3fc].
+            Builder::new(0x804)
+                .set(24, 32, r(4))
+                .set(32, 64, 0x3)
+                .set(76, 78, 1),
+            alu(0x106, 1, 34, 0)
+                .set(32, 40, r(4))
+                .set(60, 62, 1)
+                .set(75, 77, 2),
+            ipa(35, 0x3fc),
             // IMAD.X R28, R4, R5, ~R6, P0.
             alu(0x024, 1, 28, 4)
                 .set(32, 40, r(5))
@@ -683,6 +698,13 @@ fn gathers_offsets_and_the_new_memory_forms() {
         "float4 t = t0.read(uint2(r4, r5), 0u);",
         "r28 = (r4 * r5 + ~r6 + (p0 ? 1u : 0u));",
         "uint v = quad_shuffle(r4, ushort(ok ? j : lane));",
+        "half2 h = (half2(as_type<half2>(r4).x) + as_type<half2>(r5));",
+        "r32 = as_type<uint>(h);",
+        "half2 h = fma(as_type<half2>(r4), as_type<half2>(r5), as_type<half2>(0x3c003c00u));",
+        "p0 = ((r4 >> 8u) & 1u) != 0u;",
+        "p1 = ((r4 >> 9u) & 1u) != 0u;",
+        "r34 = smac_u(float(((r4 << 16u) >> 24u)));",
+        "(smac_front_facing ? 0xffffffffu : 0u)",
         "uint smac_quad_lane [[thread_index_in_quadgroup]]",
     ] {
         assert!(t.msl.contains(text), "missing {text:?} in\n{}", t.msl);

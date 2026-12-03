@@ -256,6 +256,14 @@ impl TexDim {
     }
 }
 
+/// The operation of a half-precision `Op::Half`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfOp {
+    Add,
+    Mul,
+    Fma,
+}
+
 /// The level of detail of a texture sample (NAK `set_tex_lod_mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LodMode {
@@ -371,6 +379,10 @@ pub enum Op {
         signed: bool,
         /// Round toward zero instead of to nearest even.
         rz: bool,
+        /// The bits of the source (8, 16 or 32) and which of them in the
+        /// register.
+        src_bits: u8,
+        select: u8,
     },
     Mov {
         dst: Reg,
@@ -418,6 +430,24 @@ pub enum Op {
         op: BoolOp,
         acc: Pred,
         low: Option<Pred>,
+    },
+    /// HADD2, HMUL2 (two sources) and HFMA2 (three): operations on two
+    /// halves packed in a register. Each source has its swizzle (0 both
+    /// halves, 1 a 32-bit float to both, 2 H0 to both, 3 H1 to both);
+    /// with `f32` the result is the low half as a 32-bit float.
+    Half {
+        op: HalfOp,
+        dst: Reg,
+        srcs: Vec<(Src, u8)>,
+        sat: bool,
+        f32: bool,
+    },
+    /// R2P: predicate i, for each bit i of `mask`, from bit i of byte
+    /// `byte` of `src`.
+    R2p {
+        src: Reg,
+        mask: u8,
+        byte: u8,
     },
     /// SHFL: `src` from the lane that `mode` (0 IDX, 1 UP, 2 DOWN, 3 BFLY)
     /// picks with `lane` and the clamp and segment mask `c`;
@@ -844,6 +874,57 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
     let n = Mods::None;
     let fp = Mods::NegAbs;
     Ok(match op9 {
+        // HADD2, HFMA2, HMUL2: NAK `OpHAdd2`, `OpHFma2` and `OpHMul2`, lines
+        // 1315 to 1395, with the F16v2 sources of `encode_alu_base`: A at
+        // 24..32 (neg 72, abs 73, swizzle 74..76), B at 32..40 (abs 62, neg
+        // 63, swizzle 60..62), C at 64..72 (abs 83, neg 84, swizzle 81..83);
+        // .SAT at 77, .F32 at 78, .FTZ at 80.
+        0x030..=0x032 => {
+            let dst = alu.dst(word);
+            let a = alu.a(word, fp);
+            let a_swizzle = word.field(74, 76) as u8;
+            let immediate = matches!(alu.form, 2 | 4);
+            let b = alu.b(word, fp)?;
+            let b_swizzle = if immediate {
+                0
+            } else {
+                word.field(60, 62) as u8
+            };
+            let op = match op9 {
+                0x030 => HalfOp::Add,
+                0x031 => HalfOp::Fma,
+                _ => HalfOp::Mul,
+            };
+            let srcs = if op == HalfOp::Fma {
+                let c = Src {
+                    operand: Operand::Reg(Reg::Gpr(word.field(64, 72) as u8)),
+                    abs: word.bit(83),
+                    neg: word.bit(84),
+                };
+                let c_swizzle = word.field(81, 83) as u8;
+                if matches!(alu.form, 2 | 3 | 7) {
+                    vec![(a, a_swizzle), (c, c_swizzle), (b, b_swizzle)]
+                } else {
+                    vec![(a, a_swizzle), (b, b_swizzle), (c, c_swizzle)]
+                }
+            } else {
+                word.ignore(64, 72);
+                vec![(a, a_swizzle), (b, b_swizzle)]
+            };
+            let sat = word.bit(77);
+            let f32 = word.bit(78);
+            word.ignore(76, 77);
+            expect(word, 79, 80, 0, "half-precision .RELU")?;
+            word.ignore(80, 81);
+            expect(word, 85, 86, 0, "half-precision .BF16_V2")?;
+            Op::Half {
+                op,
+                dst,
+                srcs,
+                sat,
+                f32,
+            }
+        }
         // MOV: NAK `OpMov`, lines 2421 to 2450 (quad lanes in 72..76).
         0x002 => {
             let dst = alu.dst(word);
@@ -1191,12 +1272,20 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
             let dst = alu.dst(word);
             let src = alu.second(word, n)?;
             word.ignore(24, 32);
-            if alu.form == 1 {
-                // I2F sub-operation (NAK `OpI2F`, line 2367).
-                expect(word, 60, 62, 0, "I2F sub-operation")?;
+            // The source size, log2 of its bytes, in 84..86, and in form 1
+            // the part of the register in 60..62, in units of the source
+            // size (Lichii lower_to_maxwell.h, "I2F.U16/S16 Rd, Rs(.H1)").
+            let src_bits = 8u8 << word.field(84, 86);
+            let select = if alu.form == 1 {
+                word.field(60, 62) as u8
+            } else {
+                0
+            };
+            if src_bits > 32 || u32::from(select) * u32::from(src_bits) >= 32 {
+                return Err(format!("I2F of {src_bits} bits, part {select}"));
             }
             let signed = word.bit(74);
-            sizes_32(word)?;
+            expect(word, 75, 77, 2, "I2F destination size")?;
             let rz = match word.field(78, 80) {
                 0 => false,
                 3 => true,
@@ -1207,6 +1296,8 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
                 src,
                 signed,
                 rz,
+                src_bits,
+                select,
             }
         }
         // F2I: NAK `OpF2I`, lines 2286 to 2331.
@@ -1279,8 +1370,8 @@ fn decode_alu(word: &mut Word, op9: u16, alu: &Alu) -> Result<Op, String> {
 fn alu_kind(op9: u16) -> Option<bool> {
     match op9 {
         0x002 | 0x007 | 0x008 | 0x009 | 0x00a | 0x00b | 0x00c | 0x010 | 0x011 | 0x012 | 0x013
-        | 0x016 | 0x017 | 0x019 | 0x020 | 0x021 | 0x023 | 0x024 | 0x025 | 0x045 | 0x105 | 0x106
-        | 0x107 | 0x108 => Some(false),
+        | 0x016 | 0x017 | 0x019 | 0x020 | 0x021 | 0x023 | 0x024 | 0x025 | 0x030 | 0x031 | 0x032
+        | 0x045 | 0x105 | 0x106 | 0x107 | 0x108 => Some(false),
         0x082 | 0x087 | 0x08c | 0x090 | 0x091 | 0x092 | 0x096 | 0x099 | 0x0a4 | 0x0a5 => Some(true),
         _ => None,
     }
@@ -1334,6 +1425,20 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
                 c,
                 mode,
                 in_bounds,
+            }
+        }
+        // R2P with an immediate mask: Lichii lower_to_maxwell.h ("R2P PR,
+        // register, immediate mask, byte select (76-77)").
+        0x804 => {
+            let src = gpr(word, 24);
+            let mask = word.field(32, 64);
+            if mask > 0x7f {
+                return Err(format!("R2P mask {mask:#x}"));
+            }
+            Op::R2p {
+                src,
+                mask: mask as u8,
+                byte: word.field(76, 78) as u8,
             }
         }
         // S2R: NAK `OpS2R`, lines 4408 to 4423 (the register at 72..80).
@@ -1616,6 +1721,8 @@ fn decode_other(word: &mut Word, opcode: u16, offset: u32) -> Result<Option<Op>,
             let (handle, handle_ureg) = if opcode == 0xf60 {
                 let ureg = word.field(40, 46) as u8;
                 expect(word, 46, 59, 0, "TEX uniform handle mode")?;
+                // Bit 91 marks the uniform register operand.
+                word.ignore(91, 92);
                 (TexHandle { offset: 0, cbuf: 0 }, Some(ureg))
             } else {
                 let handle = TexHandle {
