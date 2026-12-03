@@ -71,6 +71,8 @@ pub mod acc;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod audio;
 
+pub mod audio_update;
+
 pub mod audio_work_buffer;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
