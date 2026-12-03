@@ -295,6 +295,14 @@ const IDEAL_CORE_NO_UPDATE: i32 = -3;
 /// handle whose object signaled.
 pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
 
+/// svcCancelSynchronization (`svc 0x19` in libnx svc.s): W0 is the handle of
+/// a thread. W0 returns a Result code.
+pub const SVC_CANCEL_SYNCHRONIZATION: u16 = 0x19;
+
+/// The Result Cancelled of the kernel (Eden svc_results.h, ResultCancelled:
+/// module 1, description 118).
+const RESULT_CANCELLED: u32 = 118 << 9 | 1;
+
 /// The most handles that svcWaitSynchronization takes (Switchbrew SVC page:
 /// "Works with HandlesNum <= 0x40").
 const WAIT_HANDLE_LIMIT: u32 = 0x40;
@@ -689,6 +697,7 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
+        SVC_CANCEL_SYNCHRONIZATION => "CancelSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
@@ -761,6 +770,9 @@ struct Thread {
     /// The number of handles that name the thread. The kernel frees a
     /// thread without handles that exited or never started.
     handles: u32,
+    /// True after svcCancelSynchronization of a thread that did not wait in
+    /// svcWaitSynchronization: its next one gives Cancelled.
+    wait_cancelled: bool,
 }
 
 /// What a core does after an SVC.
@@ -969,6 +981,7 @@ impl<M: UserMemory> Kernel<M> {
             wait_order: 0,
             tls: MAIN_THREAD_TLS,
             handles: 1,
+            wait_cancelled: false,
         };
         let mut kernel = Kernel {
             memory,
@@ -1978,6 +1991,7 @@ impl<M: UserMemory> Kernel<M> {
             wait_order: 0,
             tls,
             handles: 1,
+            wait_cancelled: false,
         };
         self.threads.insert(id, thread);
         self.scheduler.add(id, priority as u8, core);
@@ -2254,10 +2268,46 @@ impl<M: UserMemory> Kernel<M> {
         if timeout == 0 {
             return continue_with(vcpu, RESULT_TIMED_OUT);
         }
+        // A cancel that came before the wait, as in Eden
+        // (k_synchronization_object.cpp, KSynchronizationObject::Wait).
+        if let Some(thread) = self
+            .scheduler
+            .running(core)
+            .and_then(|id| self.threads.get_mut(&id))
+            && std::mem::take(&mut thread.wait_cancelled)
+        {
+            return continue_with(vcpu, RESULT_CANCELLED);
+        }
         let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
         let id = self.switch_out(vcpu, core, State::Waiting)?;
         self.begin_wait(id, Some(objects), deadline);
         Ok(Next::Switch)
+    }
+
+    /// svcCancelSynchronization: the thread of the handle in W0 (or the
+    /// thread that calls, for `CURRENT_THREAD_HANDLE`) stops its wait in
+    /// svcWaitSynchronization with Cancelled; a thread that does not wait
+    /// there gives Cancelled at its next one. Another handle gives
+    /// InvalidHandle (Eden svc_synchronization.cpp, CancelSynchronization;
+    /// k_thread.cpp, KThread::WaitCancel).
+    fn cancel_synchronization(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        core: usize,
+    ) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let thread = self.threads.get_mut(&id).unwrap();
+        if thread.waits_for.take().is_some() {
+            thread.deadline = None;
+            thread.context.as_mut().unwrap().x[0] = RESULT_CANCELLED.into();
+            self.make_runnable(id);
+        } else {
+            thread.wait_cancelled = true;
+        }
+        reply(vcpu, RESULT_SUCCESS)
     }
 
     /// svcSignalEvent: signals the writable event of the handle in W0, and
@@ -2554,6 +2604,7 @@ impl<M: UserMemory> Kernel<M> {
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
+            SVC_CANCEL_SYNCHRONIZATION => self.cancel_synchronization(vcpu, core)?,
             SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
@@ -3186,6 +3237,7 @@ mod tests {
             wait_order,
             tls: 0,
             handles: 1,
+            wait_cancelled: false,
         };
         kernel.threads.insert(id, thread);
     }

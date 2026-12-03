@@ -1144,6 +1144,92 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcCancelSynchronization of the current thread (X19), then
+// svcWaitSynchronization for a thread that never starts, with a timeout of
+// 1 ms, twice (X20 and X21), then svcCancelSynchronization of handle 0x1234
+// (X22).
+guest_program!(
+    cancel_synchronization,
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the heap, as the stack",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    sub  sp, sp, #0x10",
+    "    str  w1, [sp]",
+    "    mov  w0, #0xffff8000     // the current thread",
+    "    svc  #0x19",
+    "    mov  x19, x0",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16",
+    "    svc  #0x18",
+    "    mov  x21, x0",
+    "    mov  w0, #0x1234",
+    "    svc  #0x19",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+    "1:  brk  #0",
+);
+
+// svcCancelSynchronization of a thread that waits: thread B waits with no
+// timeout for thread C, which never starts. The main thread sleeps 1 ms,
+// cancels the wait of B (X19), and waits for B to exit (X20). B writes the
+// result of its wait at heap + 0x100 (X21).
+guest_program!(
+    cancel_a_waiting_thread,
+    "    adr  x1, 2f",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the heap",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08               // C",
+    "    mov  w2, w1              // the argument of B: the handle of C",
+    "    adr  x1, 1f",
+    "    movz x3, #0x20, lsl #32",
+    "    add  x3, x3, #0x8, lsl #12 // the stack of B",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08               // B",
+    "    mov  w23, w1",
+    "    mov  w0, w23",
+    "    svc  #0x09               // svcStartThread",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x0b               // svcSleepThread",
+    "    mov  w0, w23",
+    "    svc  #0x19",
+    "    mov  x19, x0",
+    "    sub  sp, sp, #0x10",
+    "    str  w23, [sp]",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    movz x9, #0x20, lsl #32",
+    "    ldr  w21, [x9, #0x100]",
+    "    svc  #0x07",
+    "1:  sub  sp, sp, #0x10",
+    "    str  w0, [sp]",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    movz x9, #0x20, lsl #32",
+    "    str  w0, [x9, #0x100]",
+    "    svc  #0x0a               // svcExitThread",
+    "2:  brk  #0",
+);
+
 // svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64.
 guest_program!(
     wait_for_address_if_equal_64,
@@ -2877,6 +2963,25 @@ mod needs_vm {
             registers.x[20..25],
             [0xfa01, 0xea01, 0xea01, 0xcc01, 0xf001]
         );
+    }
+
+    /// svcCancelSynchronization before a wait makes the next
+    /// svcWaitSynchronization give Cancelled (0xec01) once; a bad handle
+    /// gives InvalidHandle.
+    #[test]
+    fn cancel_synchronization_cancels_the_next_wait() {
+        let run = run_nro(&nro(super::cancel_synchronization())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..23], [0, 0xec01, 0xea01, 0xe401]);
+    }
+
+    /// svcCancelSynchronization of a thread in svcWaitSynchronization ends
+    /// its wait with Cancelled (0xec01).
+    #[test]
+    fn cancel_synchronization_ends_a_wait() {
+        let run = run_nro(&nro(super::cancel_a_waiting_thread())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..22], [0, 0, 0xec01]);
     }
 
     /// The ArbitrationType WaitIfEqual64 ([19.0.0+]) is unimplemented, and
