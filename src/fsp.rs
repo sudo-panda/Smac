@@ -7,7 +7,8 @@
 //!
 //! The command IDs come from the Switchbrew Filesystem_services page. A
 //! process reads its RomFS (`crate::romfs`) through
-//! OpenDataStorageByCurrentProcess.
+//! OpenDataStorageByCurrentProcess, and opens its save data
+//! (`crate::save_data`) through OpenSaveDataFileSystem.
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::RESULT_SUCCESS;
 use crate::romfs::RomFs;
+use crate::save_data::{ATTRIBUTE_SIZE, Attribute, Saves};
 use crate::service::{Command, Context, Registry, Service};
 
 /// File system Result codes (module 2) from Eden
@@ -27,6 +29,8 @@ pub const RESULT_INVALID_SIZE: u32 = 6062 << 9 | 2;
 pub struct FspSrv {
     /// The RomFS of the process, if the program has one.
     romfs: Option<Arc<RomFs>>,
+    /// The save data of the process.
+    saves: Arc<Saves>,
 }
 
 impl FspSrv {
@@ -36,6 +40,32 @@ impl FspSrv {
     /// (fsp_srv.cpp).
     fn set_current_process(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// OpenSaveDataFileSystem (51): takes the u8 SaveDataSpaceId, 7 bytes
+    /// of padding and the 0x40-byte SaveDataAttribute (libnx
+    /// fsOpenSaveDataFileSystem), and gives an IFileSystem of the save
+    /// (crate::save_data).
+    fn open_save_data_file_system(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some([space]), Some(attribute)) =
+            (request.bytes::<1>(0), request.bytes::<ATTRIBUTE_SIZE>(8))
+        else {
+            return Err(Error::Unsupported(format!(
+                "OpenSaveDataFileSystem with {} bytes of input, not 0x48",
+                request.data.len()
+            )));
+        };
+        match self.saves.open(space, &Attribute::parse(&attribute))? {
+            Ok(file_system) => {
+                context.output_object(Box::new(file_system));
+                Ok(Reply::with_result(RESULT_SUCCESS))
+            }
+            Err(result) => Ok(Reply::with_result(result)),
+        }
     }
 
     /// GetGlobalAccessLogMode (1005): the u32 AccessLogMode of the file
@@ -79,6 +109,11 @@ impl Service for FspSrv {
             handler: FspSrv::set_current_process,
         },
         Command {
+            id: 51,
+            name: "OpenSaveDataFileSystem",
+            handler: FspSrv::open_save_data_file_system,
+        },
+        Command {
             id: 200,
             name: "OpenDataStorageByCurrentProcess",
             handler: FspSrv::open_data_storage_by_current_process,
@@ -92,11 +127,13 @@ impl Service for FspSrv {
 }
 
 /// Adds fsp-srv to `registry`. Its sessions give `romfs` as the RomFS of
-/// the process.
-pub fn register(registry: &mut Registry, romfs: Option<RomFs>) {
+/// the process, and open the save data of `saves`.
+pub fn register(registry: &mut Registry, romfs: Option<RomFs>, saves: Saves) {
     let romfs = romfs.map(Arc::new);
+    let saves = Arc::new(saves);
     registry.register_with(move || FspSrv {
         romfs: romfs.clone(),
+        saves: Arc::clone(&saves),
     });
 }
 
@@ -262,6 +299,11 @@ mod tests {
         }
     }
 
+    /// Saves without a data folder or a program ID.
+    fn no_saves() -> Arc<Saves> {
+        Arc::new(Saves::new(Err("no data folder".into()), None))
+    }
+
     fn storage() -> (TestFolder, Storage) {
         let folder = TestFolder::new();
         folder.write("hello.txt", b"Hello, storage.");
@@ -288,7 +330,10 @@ mod tests {
 
     #[test]
     fn the_global_access_log_mode_is_none() {
-        let mut fsp = FspSrv { romfs: None };
+        let mut fsp = FspSrv {
+            romfs: None,
+            saves: no_saves(),
+        };
         let request = Request {
             message_type: 4,
             command: 1005,
@@ -355,13 +400,17 @@ mod tests {
         let (_folder, storage) = storage();
         let mut fsp = FspSrv {
             romfs: Some(storage.romfs),
+            saves: no_saves(),
         };
         let mut context = Recorder::default();
         fsp.open_data_storage_by_current_process(&mut context, &Request::default())
             .unwrap();
         assert_eq!(context.objects.len(), 1);
         assert_eq!(context.objects[0].service_name(), "IStorage");
-        let mut without = FspSrv { romfs: None };
+        let mut without = FspSrv {
+            romfs: None,
+            saves: no_saves(),
+        };
         let error = without
             .open_data_storage_by_current_process(&mut context, &Request::default())
             .unwrap_err();
@@ -369,5 +418,47 @@ mod tests {
             error.to_string(),
             "unsupported: OpenDataStorageByCurrentProcess for a program without a romfs folder"
         );
+    }
+
+    /// OpenSaveDataFileSystem takes the space ID in the first byte and the
+    /// attribute at 8 (libnx fsOpenSaveDataFileSystem), and gives an
+    /// IFileSystem, or TargetNotFound for a missing save of another
+    /// program.
+    #[test]
+    fn open_save_data_file_system_gives_a_file_system() {
+        let folder = std::env::temp_dir().join(format!("smac-fsp-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut fsp = FspSrv {
+            romfs: None,
+            saves: Arc::new(Saves::new(Ok(folder.clone()), Some(0x0100_0000_0000_1000))),
+        };
+        // Space 1 (User), then the Device save data (type 3) of the program.
+        let mut data = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        data.extend_from_slice(&[0; ATTRIBUTE_SIZE]);
+        data[8 + 0x20] = 3;
+        let mut request = Request {
+            message_type: 4,
+            command: 51,
+            data,
+            ..Request::default()
+        };
+        let mut context = Recorder::default();
+        let reply = Session::invoke(&mut fsp, &mut context, &request).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(context.objects.len(), 1);
+        assert_eq!(context.objects[0].service_name(), "IFileSystem");
+        assert!(folder.join("save/0100000000001000/device").is_dir());
+        // The save of another program.
+        request.data[8] = 0x20;
+        let reply = Session::invoke(&mut fsp, &mut context, &request).unwrap();
+        assert_eq!(reply.result, 0x7d402);
+        assert_eq!(context.objects.len(), 1);
+        request.data.truncate(0x47);
+        let error = Session::invoke(&mut fsp, &mut context, &request).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported: OpenSaveDataFileSystem with 71 bytes of input, not 0x48"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

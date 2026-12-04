@@ -27,7 +27,7 @@ use crate::ipc::{
 };
 use crate::kernel::UserMemory;
 use crate::memory_map::Permission;
-use crate::service::{Context, Registry, Session};
+use crate::service::{Context, Deferral, Registry, Session};
 use crate::shared_memory::SharedMemories;
 
 /// The ID of a session.
@@ -300,6 +300,8 @@ impl Sessions {
             events,
             debug_texts,
             warnings,
+            thread,
+            deferral,
         } = server;
         let mut service = self
             .objects
@@ -326,7 +328,10 @@ impl Sessions {
                 events,
                 debug_texts: &mut *debug_texts,
                 warnings: &mut *warnings,
+                thread,
+                deferral: &mut *deferral,
                 objects: Vec::new(),
+                label: format!("{} {}", service.service_name(), request.command),
             };
             service
                 .invoke(&mut context, request)
@@ -497,6 +502,10 @@ pub struct Server<'a> {
     pub debug_texts: &'a mut Vec<String>,
     /// The warnings of the services, in order.
     pub warnings: &'a mut Vec<String>,
+    /// The thread that sent the request.
+    pub thread: u64,
+    /// Set if the service defers the request (`Context::defer`).
+    pub deferral: &'a mut Option<Deferral>,
 }
 
 /// The kernel as services see it.
@@ -510,8 +519,13 @@ struct ServiceContext<'a> {
     events: &'a mut Events,
     debug_texts: &'a mut Vec<String>,
     warnings: &'a mut Vec<String>,
+    thread: u64,
+    deferral: &'a mut Option<Deferral>,
     /// The output objects of the request, in order.
     objects: Vec<Box<dyn Session>>,
+    /// The service and the command of the request, the label of the
+    /// events that it creates.
+    label: String,
 }
 
 impl Context for ServiceContext<'_> {
@@ -544,8 +558,19 @@ impl Context for ServiceContext<'_> {
         self.clock.elapsed()
     }
 
+    fn thread(&self) -> u64 {
+        self.thread
+    }
+
+    fn defer(&mut self, deferral: Deferral) -> Result<(), Error> {
+        *self.deferral = Some(deferral);
+        Ok(())
+    }
+
     fn create_event(&mut self) -> EventId {
-        self.events.create()
+        let id = self.events.create();
+        self.events.set_label(id, self.label.clone());
+        id
     }
 
     fn event_handle(&mut self, id: EventId) -> Result<u32, Error> {
@@ -862,6 +887,8 @@ mod tests {
                 events: &mut self.events,
                 debug_texts: &mut Vec::new(),
                 warnings: &mut Vec::new(),
+                thread: 1,
+                deferral: &mut None,
             };
             self.sessions.request(id, message, 0x51, server, None)
         }
@@ -1196,7 +1223,8 @@ mod tests {
         folder.write("hello.txt", b"Hello, client.");
         let romfs = crate::romfs::RomFs::build(&folder.0).unwrap();
         let mut kernel = TestKernel::new();
-        crate::fsp::register(&mut kernel.registry, Some(romfs));
+        let saves = crate::save_data::Saves::new(Err("no data folder".into()), None);
+        crate::fsp::register(&mut kernel.registry, Some(romfs), saves);
         let service = kernel.registry.open("fsp-srv").unwrap();
         let handle = kernel
             .sessions

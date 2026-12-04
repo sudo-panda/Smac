@@ -62,6 +62,13 @@ const INFO_TYPE_USED_MEMORY_SIZE: u32 = 7;
 const INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL: u32 = 16;
 const INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED: u32 = 17;
 
+/// svcGetInfo UserExceptionContextAddress ([5.0.0+], Switchbrew SVC page,
+/// InfoType): the address of the process-local region, the thread-local
+/// region that the process keeps for user-mode exception handling (Eden
+/// svc_info.cpp, GetProcessLocalRegionAddress): the first one of
+/// `THREAD_LOCAL_AREA`.
+const INFO_TYPE_USER_EXCEPTION_CONTEXT_ADDRESS: u32 = 20;
+
 /// svcGetInfo TotalNonSystemMemorySize and UsedNonSystemMemorySize
 /// ([6.0.0+], Switchbrew SVC page, InfoType): the total and used memory
 /// without the system resource.
@@ -175,19 +182,23 @@ pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
 /// SignalAndIncrementIfEqual and 2 SignalAndModifyByWaitingCountIfEqual).
 const SIGNAL: u32 = 0;
 const SIGNAL_AND_INCREMENT_IF_EQUAL: u32 = 1;
+const SIGNAL_AND_MODIFY_BY_WAITING_COUNT_IF_EQUAL: u32 = 2;
 
 /// The ArbitrationType WaitIfEqual of svcWaitForAddress (libnx svc.h; the
 /// types are 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan, 2 WaitIfEqual
 /// and, [19.0.0+], 3 WaitIfEqual64).
 const ARBITRATION_WAIT_IF_EQUAL: u32 = 2;
 
+/// The ArbitrationType WaitIfEqual64 of svcWaitForAddress: as
+/// WaitIfEqual, with the s64 at an 8-byte aligned address and the whole X2
+/// (Lichii and Eglantine svc_address_arbiter.cpp and k_address_arbiter.cpp,
+/// WaitIfEqual with is_64_bit).
+const ARBITRATION_WAIT_IF_EQUAL_64: u32 = 3;
+
 /// The names of the other ArbitrationTypes of svcWaitForAddress, which
 /// Smac does not implement, by type (libnx svc.h).
-const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 3] = [
-    (0, "WaitIfLessThan"),
-    (1, "DecrementAndWaitIfLessThan"),
-    (3, "WaitIfEqual64"),
-];
+const UNIMPLEMENTED_ARBITRATION_TYPES: [(u32, &str); 2] =
+    [(0, "WaitIfLessThan"), (1, "DecrementAndWaitIfLessThan")];
 
 /// The bit of a lock that threads wait for (HandleWaitMask in Eden
 /// src/core/hle/kernel/svc_types.h).
@@ -253,6 +264,21 @@ pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 /// code.
 pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0f;
 
+/// svcGetThreadCoreMask (`svc 0xe` in libnx svc.s).
+pub const SVC_GET_THREAD_CORE_MASK: u16 = 0x0e;
+
+/// svcSynchronizePreemptionState (`svc 0x36` in libnx svc.s). No
+/// arguments, and no return.
+pub const SVC_SYNCHRONIZE_PREEMPTION_STATE: u16 = 0x36;
+
+/// The u16 count of the thread local region that is not 0 while the thread
+/// disables its preemption, and the u16 flag that the kernel sets when it
+/// pinned the thread instead of preempting it (Switchbrew Thread Local
+/// Region: DisableCounter at 0x100 and InterruptFlag at 0x102; Eden
+/// KThread::GetUserDisableCount and SetInterruptFlag).
+const TLS_DISABLE_COUNT: u64 = 0x100;
+const TLS_INTERRUPT_FLAG: u64 = 0x102;
+
 /// svcSetThreadPriority (`svc 0xd` in libnx svc.s). W0 is the thread
 /// handle and W1 the priority. W0 returns a Result code.
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
@@ -286,6 +312,14 @@ const IDEAL_CORE_NO_UPDATE: i32 = -3;
 /// (Switchbrew SVC page). W0 returns a Result code, and W1 the index of the
 /// handle whose object signaled.
 pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
+
+/// svcCancelSynchronization (`svc 0x19` in libnx svc.s): W0 is the handle of
+/// a thread. W0 returns a Result code.
+pub const SVC_CANCEL_SYNCHRONIZATION: u16 = 0x19;
+
+/// The Result Cancelled of the kernel (Eden svc_results.h, ResultCancelled:
+/// module 1, description 118).
+const RESULT_CANCELLED: u32 = 118 << 9 | 1;
 
 /// The most handles that svcWaitSynchronization takes (Switchbrew SVC page:
 /// "Works with HandlesNum <= 0x40").
@@ -620,7 +654,8 @@ impl<T: UserMemory + ?Sized> UserMemory for &T {
 
 /// The trace lines that the kernel writes. `Kernel::new` reads them from
 /// the environment: `SMAC_TRACE_SVC=1` writes a line for each SVC, and
-/// `SMAC_TRACE_IPC=1` a line for each IPC request.
+/// `SMAC_TRACE_IPC=1` a line for each IPC request. On the standard error,
+/// each line starts with the seconds since the kernel started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
     pub svc: bool,
@@ -678,8 +713,11 @@ fn svc_name(number: u16) -> Option<&'static str> {
         SVC_SET_THREAD_PRIORITY => "SetThreadPriority",
         SVC_GET_CURRENT_PROCESSOR_NUMBER => "GetCurrentProcessorNumber",
         SVC_SET_THREAD_CORE_MASK => "SetThreadCoreMask",
+        SVC_GET_THREAD_CORE_MASK => "GetThreadCoreMask",
+        SVC_SYNCHRONIZE_PREEMPTION_STATE => "SynchronizePreemptionState",
         SVC_EXIT_THREAD => "ExitThread",
         SVC_WAIT_SYNCHRONIZATION => "WaitSynchronization",
+        SVC_CANCEL_SYNCHRONIZATION => "CancelSynchronization",
         SVC_SLEEP_THREAD => "SleepThread",
         SVC_CLOSE_HANDLE => "CloseHandle",
         SVC_CONNECT_TO_NAMED_PORT => "ConnectToNamedPort",
@@ -752,6 +790,13 @@ struct Thread {
     /// The number of handles that name the thread. The kernel frees a
     /// thread without handles that exited or never started.
     handles: u32,
+    /// True after svcCancelSynchronization of a thread that did not wait in
+    /// svcWaitSynchronization: its next one gives Cancelled.
+    wait_cancelled: bool,
+    /// True while the thread waits for a deferred request
+    /// (`Context::defer`): it sends the request again when it wakes, so
+    /// its wake leaves its registers as they are.
+    restarts: bool,
 }
 
 /// What a core does after an SVC.
@@ -785,6 +830,10 @@ pub struct Kernel<M> {
     /// The cores that must stop their running thread for a thread of a
     /// higher priority.
     preempt: Vec<usize>,
+    /// The thread that each core keeps although a thread of a higher
+    /// priority waits, because the thread disabled its preemption (Eden
+    /// KProcess::PinCurrentThread).
+    pinned: [Option<ThreadId>; CORE_COUNT],
     /// The settings of the process. The core of the main thread is also the
     /// core of processor ID -2 (`DEFAULT_PROCESSOR`).
     settings: ProcessSettings,
@@ -909,12 +958,13 @@ impl<M: UserMemory> Kernel<M> {
     ///
     /// The registry has the services that do not depend on the program:
     /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, auddmg:u, audsmx:u, hwopus,
-    /// acc:u0, appletOE with the vertical sync task of its graphics and the
-    /// sync point server task, hid with
+    /// nifm:a, nifm:s and nifm:u (offline), acc:u0, appletOE with the
+    /// vertical sync task of its graphics and the sync point server task,
+    /// hid with
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
-        registry.register::<crate::time::StaticService>();
+        crate::time::register(&mut registry);
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
         let audio_task = crate::audio::register(&mut registry);
@@ -924,6 +974,19 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<2>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<3>>();
+        registry.register::<crate::nifm::StaticService<0>>();
+        registry.register::<crate::nifm::StaticService<1>>();
+        registry.register::<crate::nifm::StaticService<2>>();
+        crate::bsd::register(&mut registry);
+        registry.register::<crate::nsd::Manager<0>>();
+        registry.register::<crate::nsd::Manager<1>>();
+        registry.register::<crate::prepo::PlayReport<0>>();
+        registry.register::<crate::prepo::PlayReport<1>>();
+        registry.register::<crate::prepo::PlayReport<2>>();
+        registry.register::<crate::prepo::PlayReport<3>>();
+        registry.register::<crate::prepo::PlayReport<4>>();
+        registry.register::<crate::ssl::SslService<0>>();
+        registry.register::<crate::ssl::SslService<1>>();
         let graphics = crate::gsv::Graphics::default();
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();
@@ -956,6 +1019,8 @@ impl<M: UserMemory> Kernel<M> {
             wait_order: 0,
             tls: MAIN_THREAD_TLS,
             handles: 1,
+            wait_cancelled: false,
+            restarts: false,
         };
         let mut kernel = Kernel {
             memory,
@@ -966,6 +1031,7 @@ impl<M: UserMemory> Kernel<M> {
             outcome: None,
             exit_context: None,
             preempt: Vec::new(),
+            pinned: [None; CORE_COUNT],
             settings,
             wakeup: false,
             handles: HandleTable::new(MAIN_THREAD),
@@ -976,7 +1042,10 @@ impl<M: UserMemory> Kernel<M> {
             exited: false,
             svc_history: VecDeque::new(),
             trace: Trace::from_env(),
-            trace_sink: Box::new(|line| eprintln!("{line}")),
+            trace_sink: {
+                let start = Instant::now();
+                Box::new(move |line| eprintln!("{}", timed_line(start.elapsed(), line)))
+            },
             debug_sink: None,
             modules: Modules::default(),
             warnings: VecDeque::new(),
@@ -1293,12 +1362,16 @@ impl<M: UserMemory> Kernel<M> {
     fn wait_for_address(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let kind = vcpu.reg(Reg::x(1))? as u32;
-        let value = vcpu.reg(Reg::x(2))? as u32;
+        let value = vcpu.reg(Reg::x(2))?;
         let timeout = vcpu.reg(Reg::x(3))? as i64;
         if let Some(result) = check_lock_address(address) {
             return continue_with(vcpu, result);
         }
-        if kind != ARBITRATION_WAIT_IF_EQUAL {
+        let wide = kind == ARBITRATION_WAIT_IF_EQUAL_64;
+        if wide && !address.is_multiple_of(8) {
+            return continue_with(vcpu, RESULT_INVALID_ADDRESS);
+        }
+        if kind != ARBITRATION_WAIT_IF_EQUAL && !wide {
             let name = UNIMPLEMENTED_ARBITRATION_TYPES
                 .iter()
                 .find(|&&(number, _)| number == kind);
@@ -1309,9 +1382,20 @@ impl<M: UserMemory> Kernel<M> {
                 "svcWaitForAddress of the ArbitrationType {kind} ({name})"
             )));
         }
-        let Some(current) = self.read_u32(address) else {
+        let current = if wide {
+            // An aligned 8-byte read of one page.
+            let mut bytes = [0; 8];
+            self.memory
+                .read(address, &mut bytes)
+                .ok()
+                .map(|()| u64::from_le_bytes(bytes))
+        } else {
+            self.read_u32(address).map(u64::from)
+        };
+        let Some(current) = current else {
             return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
         };
+        let value = if wide { value } else { value & 0xffff_ffff };
         if current != value {
             return continue_with(vcpu, RESULT_INVALID_STATE);
         }
@@ -1334,7 +1418,9 @@ impl<M: UserMemory> Kernel<M> {
     /// changes the u32 at the address from the value to the value plus 1,
     /// in one atomic step: InvalidCurrentMemory if it cannot, and
     /// InvalidState if the u32 is not the value, with no thread woken.
-    /// SignalAndModifyByWaitingCountIfEqual gives an error that names it.
+    /// SignalAndModifyByWaitingCountIfEqual changes it in the same way to a
+    /// value that depends on the waiting threads (Eden k_address_arbiter.cpp,
+    /// SignalAndModifyByWaitingCountIfEqual).
     fn signal_to_address(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Next, Error> {
         let address = vcpu.reg(Reg::x(0))?;
         let kind = vcpu.reg(Reg::x(1))? as u32;
@@ -1343,35 +1429,37 @@ impl<M: UserMemory> Kernel<M> {
         if let Some(result) = check_lock_address(address) {
             return continue_with(vcpu, result);
         }
-        match kind {
-            SIGNAL => {}
-            SIGNAL_AND_INCREMENT_IF_EQUAL => {
-                let increment = &mut |old: u32| {
-                    if old == value {
-                        value.wrapping_add(1)
-                    } else {
-                        old
-                    }
-                };
-                match self.memory.update_u32(address, increment) {
-                    Ok(old) if old == value => {}
-                    Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
-                    Err(Error::InvalidUserWrite { .. }) => {
-                        return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            2 => {
-                return Err(Error::Unimplemented(
-                    "svcSignalToAddress of the SignalType 2".to_string(),
-                ));
-            }
-            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
-        }
         let mut waiters = self.arbitration_waiters(|arbitration| {
             matches!(arbitration, Arbitration::Address { address: waits } if waits == address)
         });
+        // The new value of the u32 at the address, if the type changes it
+        // (Eden k_address_arbiter.cpp, SignalAndIncrementIfEqual and
+        // SignalAndModifyByWaitingCountIfEqual): the value plus 1 with no
+        // waiter; with waiters, the value minus 2 for a count that is not
+        // positive, minus 1 if all of them wake, and the value itself if
+        // some stay.
+        let new_value = match kind {
+            SIGNAL => None,
+            SIGNAL_AND_INCREMENT_IF_EQUAL => Some(value.wrapping_add(1)),
+            SIGNAL_AND_MODIFY_BY_WAITING_COUNT_IF_EQUAL => {
+                Some(modified_by_waiting_count(value, count, waiters.len()))
+            }
+            _ => return continue_with(vcpu, RESULT_INVALID_ENUM_VALUE),
+        };
+        if let Some(new_value) = new_value {
+            // The new value replaces the u32 if the u32 is the value. Eden
+            // only reads the u32 when the new value equals the value; Smac
+            // writes the same value back.
+            let update = &mut |old: u32| if old == value { new_value } else { old };
+            match self.memory.update_u32(address, update) {
+                Ok(old) if old == value => {}
+                Ok(_) => return continue_with(vcpu, RESULT_INVALID_STATE),
+                Err(Error::InvalidUserWrite { .. }) => {
+                    return continue_with(vcpu, RESULT_INVALID_CURRENT_MEMORY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if count > 0 {
             waiters.truncate(count as usize);
         }
@@ -1542,9 +1630,13 @@ impl<M: UserMemory> Kernel<M> {
     /// frame pointer that is 0, not aligned to 8, not above the last one,
     /// or that EL0 cannot read.
     fn stop_site(&self, vcpu: &Vcpu<'_>, at: u64) -> Result<Vec<String>, Error> {
-        let link = vcpu.reg(Reg::x(30))?;
+        Ok(self.places(at, vcpu.reg(Reg::x(30))?, vcpu.reg(Reg::x(29))?))
+    }
+
+    /// The places of `stop_site` for the instruction `at`, the link
+    /// register `link` and the frame pointer `frame`.
+    fn places(&self, at: u64, link: u64, mut frame: u64) -> Vec<String> {
         let mut returns = vec![link];
-        let mut frame = vcpu.reg(Reg::x(29))?;
         while returns.len() < FRAME_LIMIT && frame != 0 && frame.is_multiple_of(8) {
             let Ok(record) = read_user_bytes(&self.memory, frame, 16) else {
                 break;
@@ -1563,10 +1655,64 @@ impl<M: UserMemory> Kernel<M> {
             .into_iter()
             .filter(|&address| address != 0)
             .map(|address| address.wrapping_sub(4));
-        Ok(std::iter::once(at)
+        std::iter::once(at)
             .chain(calls)
             .map(|address| self.modules.describe(address))
-            .collect())
+            .collect()
+    }
+
+    /// A report of each thread, for debugging a program that stops making
+    /// progress: its ID, state, priority and core, what it waits for (the
+    /// handles of svcWaitSynchronization with the service and command that
+    /// made each event, the lock, condition variable or address, and the
+    /// deadline), and the places of its saved context, as `stop_site`
+    /// gives them. A thread that a core runs has no saved context.
+    pub fn thread_report(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut lines = Vec::new();
+        for (&id, thread) in &self.threads {
+            let state = self.scheduler.state(id);
+            let mut line = format!(
+                "thread {} {state:?} priority {:?} core {:?}",
+                id.0,
+                self.scheduler.priority(id),
+                self.scheduler.core(id)
+            );
+            if let Some(waits) = &thread.waits_for {
+                let objects: Vec<String> = waits
+                    .iter()
+                    .map(|waitable| match waitable {
+                        Waitable::Thread(thread) => format!("thread {}", thread.0),
+                        Waitable::Event(event) => format!(
+                            "event {} ({}, {})",
+                            event.0,
+                            self.events.label(*event).unwrap_or("kernel"),
+                            if self.events.is_signaled(*event) {
+                                "signaled"
+                            } else {
+                                "clear"
+                            }
+                        ),
+                    })
+                    .collect();
+                line += &format!(", waits for [{}]", objects.join(", "));
+            }
+            if let Some(arbitration) = &thread.arbitration {
+                line += &format!(", arbitration {arbitration:x?}");
+            }
+            if let Some(deadline) = thread.deadline {
+                line += &format!(", wakes in {:?}", deadline.saturating_duration_since(now));
+            }
+            if let Some(context) = &thread.context {
+                line += &format!(
+                    "; at {}",
+                    self.places(context.pc, context.x[30], context.x[29])
+                        .join(" <- ")
+                );
+            }
+            lines.push(line);
+        }
+        lines
     }
 
     /// The places of the thread at a guest exception: the instruction at
@@ -1805,6 +1951,7 @@ impl<M: UserMemory> Kernel<M> {
             INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL => Some(self.settings.system_resource_size),
             INFO_TYPE_SYSTEM_RESOURCE_SIZE_USED => Some(0),
             INFO_TYPE_USED_MEMORY_SIZE => Some(self.used_memory()),
+            INFO_TYPE_USER_EXCEPTION_CONTEXT_ADDRESS => Some(THREAD_LOCAL_AREA.start),
             // Eden (k_process.cpp, GetTotalNonSystemUserPhysicalMemorySize
             // and GetUsedNonSystemUserPhysicalMemorySize) takes the system
             // resource away from both.
@@ -1904,6 +2051,8 @@ impl<M: UserMemory> Kernel<M> {
             wait_order: 0,
             tls,
             handles: 1,
+            wait_cancelled: false,
+            restarts: false,
         };
         self.threads.insert(id, thread);
         self.scheduler.add(id, priority as u8, core);
@@ -1997,6 +2146,22 @@ impl<M: UserMemory> Kernel<M> {
     /// moves to the highest core of the mask, as in Eden; Horizon can move
     /// such a thread between the cores of the mask later. The affinity
     /// mask is checked, and Smac does not keep it.
+    /// svcGetThreadCoreMask: W2 is a thread handle. W1 returns the ideal
+    /// core and X2 the affinity mask (Switchbrew SVC; libnx svc.s, where X0
+    /// and X1 keep the output pointers; Eden KThread::GetCoreMask).
+    fn get_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(2))? as u32;
+        let Some((ideal, mask)) = self
+            .thread_of(handle, core)
+            .and_then(|id| self.scheduler.core_mask(id))
+        else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        vcpu.set_reg(Reg::x(1), ideal as u32 as u64)?;
+        vcpu.set_reg(Reg::x(2), mask)?;
+        reply(vcpu, RESULT_SUCCESS)
+    }
+
     fn set_thread_core_mask(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Control, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let mut ideal = vcpu.reg(Reg::x(1))? as u32 as i32;
@@ -2021,11 +2186,13 @@ impl<M: UserMemory> Kernel<M> {
         };
         let new_core = match ideal {
             IDEAL_CORE_NO_UPDATE => {
-                let current = self.scheduler.core(id).unwrap();
-                if mask & 1 << current == 0 {
+                // Eden KThread::SetCoreMask keeps the ideal core.
+                let (kept, _) = self.scheduler.core_mask(id).unwrap();
+                if kept < 0 || mask & 1 << kept == 0 {
                     return reply(vcpu, RESULT_INVALID_COMBINATION);
                 }
-                current
+                ideal = kept;
+                kept as usize
             }
             IDEAL_CORE_DONT_CARE => {
                 let current = self.scheduler.core(id).unwrap();
@@ -2039,6 +2206,7 @@ impl<M: UserMemory> Kernel<M> {
             ideal => ideal as usize,
         };
         self.move_thread(id, new_core);
+        self.scheduler.set_affinity(id, ideal, mask);
         reply(vcpu, RESULT_SUCCESS)
     }
 
@@ -2120,9 +2288,11 @@ impl<M: UserMemory> Kernel<M> {
             else {
                 continue;
             };
-            let context = thread.context.as_mut().unwrap();
-            context.x[0] = RESULT_SUCCESS.into();
-            context.x[1] = index as u64;
+            if !std::mem::take(&mut thread.restarts) {
+                let context = thread.context.as_mut().unwrap();
+                context.x[0] = RESULT_SUCCESS.into();
+                context.x[1] = index as u64;
+            }
             thread.waits_for = None;
             thread.deadline = None;
             woken.push((thread.wait_order, waiter));
@@ -2180,10 +2350,46 @@ impl<M: UserMemory> Kernel<M> {
         if timeout == 0 {
             return continue_with(vcpu, RESULT_TIMED_OUT);
         }
+        // A cancel that came before the wait, as in Eden
+        // (k_synchronization_object.cpp, KSynchronizationObject::Wait).
+        if let Some(thread) = self
+            .scheduler
+            .running(core)
+            .and_then(|id| self.threads.get_mut(&id))
+            && std::mem::take(&mut thread.wait_cancelled)
+        {
+            return continue_with(vcpu, RESULT_CANCELLED);
+        }
         let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_nanos(timeout as u64));
         let id = self.switch_out(vcpu, core, State::Waiting)?;
         self.begin_wait(id, Some(objects), deadline);
         Ok(Next::Switch)
+    }
+
+    /// svcCancelSynchronization: the thread of the handle in W0 (or the
+    /// thread that calls, for `CURRENT_THREAD_HANDLE`) stops its wait in
+    /// svcWaitSynchronization with Cancelled; a thread that does not wait
+    /// there gives Cancelled at its next one. Another handle gives
+    /// InvalidHandle (Eden svc_synchronization.cpp, CancelSynchronization;
+    /// k_thread.cpp, KThread::WaitCancel).
+    fn cancel_synchronization(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        core: usize,
+    ) -> Result<Control, Error> {
+        let handle = vcpu.reg(Reg::x(0))? as u32;
+        let Some(id) = self.thread_of(handle, core) else {
+            return reply(vcpu, RESULT_INVALID_HANDLE);
+        };
+        let thread = self.threads.get_mut(&id).unwrap();
+        if thread.waits_for.take().is_some() {
+            thread.deadline = None;
+            thread.context.as_mut().unwrap().x[0] = RESULT_CANCELLED.into();
+            self.make_runnable(id);
+        } else {
+            thread.wait_cancelled = true;
+        }
+        reply(vcpu, RESULT_SUCCESS)
     }
 
     /// svcSignalEvent: signals the writable event of the handle in W0, and
@@ -2275,6 +2481,9 @@ impl<M: UserMemory> Kernel<M> {
     ) -> Result<ThreadId, Error> {
         let context = ThreadContext::save(vcpu)?;
         let id = self.scheduler.stop_running(core, state);
+        if self.pinned[core] == Some(id) {
+            self.pinned[core] = None;
+        }
         self.threads.get_mut(&id).unwrap().context = Some(context);
         // A thread that moved while it ran, and yields, runs on its new
         // core.
@@ -2328,7 +2537,10 @@ impl<M: UserMemory> Kernel<M> {
             // A condition variable wait can time out before or after the
             // signal, as in Eden (ThreadQueueImplForKConditionVariable-
             // WaitConditionVariable::CancelWait).
-            if thread.waits_for.take().is_some() || thread.arbitration.take().is_some() {
+            let restarts = std::mem::take(&mut thread.restarts);
+            if (thread.waits_for.take().is_some() || thread.arbitration.take().is_some())
+                && !restarts
+            {
                 thread.context.as_mut().unwrap().x[0] = RESULT_TIMED_OUT.into();
             }
             due.push((deadline, thread.wait_order, id));
@@ -2348,9 +2560,61 @@ impl<M: UserMemory> Kernel<M> {
     }
 
     /// True if the running thread of `core` must stop: a runnable thread of
-    /// a higher priority must preempt it, or it moved to another core.
-    pub fn should_preempt(&self, core: usize) -> bool {
-        self.scheduler.should_preempt(core)
+    /// a higher priority must preempt it, or it moved to another core. A
+    /// pinned thread keeps its core. A thread that disabled its preemption
+    /// becomes pinned instead, with its interrupt flag set, as Horizon pins
+    /// it on an interrupt (Eden KInterruptManager::HandleInterrupt); it
+    /// unpins itself with svcSynchronizePreemptionState.
+    pub fn should_preempt(&mut self, core: usize) -> bool {
+        if !self.scheduler.should_preempt(core) {
+            return false;
+        }
+        let Some(id) = self.scheduler.running(core) else {
+            return false;
+        };
+        if self.pinned[core] == Some(id) {
+            return false;
+        }
+        let tls = self.threads[&id].tls;
+        let mut count = [0; 2];
+        let disabled = self
+            .memory
+            .read(tls + TLS_DISABLE_COUNT, &mut count)
+            .is_ok()
+            && u16::from_le_bytes(count) != 0;
+        if disabled
+            && self
+                .memory
+                .write(tls + TLS_INTERRUPT_FLAG, &1u16.to_le_bytes())
+                .is_ok()
+        {
+            self.pinned[core] = Some(id);
+            return false;
+        }
+        true
+    }
+
+    /// svcSynchronizePreemptionState: if the thread that calls is pinned,
+    /// clears its interrupt flag and unpins it, and then a thread of a
+    /// higher priority can preempt it (Eden svc_synchronization.cpp).
+    fn synchronize_preemption_state(
+        &mut self,
+        vcpu: &mut Vcpu<'_>,
+        core: usize,
+    ) -> Result<Next, Error> {
+        if let Some(id) = self.scheduler.running(core)
+            && self.pinned[core] == Some(id)
+        {
+            let tls = self.threads[&id].tls;
+            self.memory
+                .write(tls + TLS_INTERRUPT_FLAG, &0u16.to_le_bytes())?;
+            self.pinned[core] = None;
+            if self.scheduler.should_preempt(core) {
+                self.switch_out(vcpu, core, State::Runnable)?;
+                return Ok(Next::Switch);
+            }
+        }
+        Ok(Next::Continue)
     }
 
     /// The cores that must stop their running thread, since the last call.
@@ -2373,6 +2637,14 @@ impl<M: UserMemory> Kernel<M> {
         let home = self.scheduler.core(id).unwrap();
         if home != core {
             self.wake_core(home);
+        }
+    }
+
+    /// Keeps `context` as the context of the thread that `core` runs, for
+    /// the thread report after the run ended.
+    pub fn note_running_context(&mut self, core: usize, context: ThreadContext) {
+        if let Some(id) = self.scheduler.running(core) {
+            self.threads.get_mut(&id).unwrap().context = Some(context);
         }
     }
 
@@ -2416,7 +2688,8 @@ impl<M: UserMemory> Kernel<M> {
         }
         let call = SvcCall { number, args };
         if self.trace.svc {
-            (self.trace_sink)(&svc_trace_line(&call));
+            let thread = self.scheduler.running(core).map_or(0, |id| id.0);
+            (self.trace_sink)(&format!("{} thread {thread}", svc_trace_line(&call)));
         }
         self.record(call);
         let control = match number {
@@ -2469,12 +2742,17 @@ impl<M: UserMemory> Kernel<M> {
             // numbers its cores as the cores of the NPDM.
             SVC_GET_CURRENT_PROCESSOR_NUMBER => reply(vcpu, core as u32)?,
             SVC_SET_THREAD_CORE_MASK => self.set_thread_core_mask(vcpu, core)?,
+            SVC_GET_THREAD_CORE_MASK => self.get_thread_core_mask(vcpu, core)?,
+            SVC_SYNCHRONIZE_PREEMPTION_STATE => {
+                return self.synchronize_preemption_state(vcpu, core);
+            }
             SVC_EXIT_THREAD => return self.exit_thread(vcpu, core),
             SVC_SLEEP_THREAD => return self.sleep_thread(vcpu, core),
             SVC_WAIT_SYNCHRONIZATION => return self.wait_synchronization(vcpu, core),
+            SVC_CANCEL_SYNCHRONIZATION => self.cancel_synchronization(vcpu, core)?,
             SVC_CLOSE_HANDLE => self.close_handle(vcpu)?,
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(vcpu)?,
-            SVC_SEND_SYNC_REQUEST => self.send_sync_request(vcpu)?,
+            SVC_SEND_SYNC_REQUEST => return self.send_sync_request(vcpu, core),
             _ => return Err(Error::UnimplementedSvc { number }),
         };
         Ok(match control {
@@ -2569,12 +2847,14 @@ impl<M: UserMemory> Kernel<M> {
         Ok(Control::Continue)
     }
 
-    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>) -> Result<Control, Error> {
+    fn send_sync_request(&mut self, vcpu: &mut Vcpu<'_>, core: usize) -> Result<Next, Error> {
         let handle = vcpu.reg(Reg::x(0))? as u32;
         let Some(&mut Object::Session(id)) = self.handles.get_mut(handle) else {
             vcpu.set_reg(Reg::x(0), RESULT_INVALID_HANDLE.into())?;
-            return Ok(Control::Continue);
+            return Ok(Next::Continue);
         };
+        let thread = self.scheduler.running(core).map_or(0, |id| id.0);
+        let mut deferral = None;
         let tls = vcpu.sys_reg(SysReg::TPIDRRO_EL0)?;
         let mut message = [0; MESSAGE_SIZE];
         self.memory.read(tls, &mut message)?;
@@ -2594,6 +2874,8 @@ impl<M: UserMemory> Kernel<M> {
             events: &mut self.events,
             debug_texts: &mut debug_texts,
             warnings: &mut warnings,
+            thread,
+            deferral: &mut deferral,
         };
         let outcome = self
             .sessions
@@ -2607,6 +2889,18 @@ impl<M: UserMemory> Kernel<M> {
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));
         }
+        if let Some(deferral) = deferral {
+            // The thread waits, and then runs the SVC again: its PC goes
+            // back to the `svc` instruction, and X0 keeps the handle.
+            let id = self.switch_out(vcpu, core, State::Waiting)?;
+            let thread = self.threads.get_mut(&id).unwrap();
+            let context = thread.context.as_mut().unwrap();
+            context.pc -= 4;
+            thread.restarts = true;
+            let events = deferral.events.into_iter().map(Waitable::Event).collect();
+            self.begin_wait(id, Some(events), deferral.until);
+            return Ok(Next::Switch);
+        }
         let result = match outcome {
             Outcome::Reply(reply) => {
                 self.memory.write(tls, reply.as_ref())?;
@@ -2618,7 +2912,7 @@ impl<M: UserMemory> Kernel<M> {
             Outcome::Closed => RESULT_PORT_REMOTE_CLOSED,
         };
         vcpu.set_reg(Reg::x(0), result.into())?;
-        Ok(Control::Continue)
+        Ok(Next::Continue)
     }
 
     /// svcGetInfo RandomEntropy (11, Switchbrew SVC page): a handle of 0
@@ -2658,6 +2952,29 @@ impl<M: UserMemory> Kernel<M> {
         vcpu.set_reg(Reg::x(0), RESULT_SUCCESS.into())?;
         Ok(Control::Continue)
     }
+}
+
+/// The new value of SignalAndModifyByWaitingCountIfEqual for `waiters`
+/// threads that wait at the address (Eden k_address_arbiter.cpp): the value
+/// plus 1 with no waiter; with waiters, the value minus 2 for a `count` that
+/// is not positive, minus 1 if all of them wake, and the value itself if
+/// some stay.
+fn modified_by_waiting_count(value: u32, count: i32, waiters: usize) -> u32 {
+    if waiters == 0 {
+        value.wrapping_add(1)
+    } else if count <= 0 {
+        value.wrapping_sub(2)
+    } else if waiters <= count as usize {
+        value.wrapping_sub(1)
+    } else {
+        value
+    }
+}
+
+/// A trace line on the standard error: the seconds since the kernel
+/// started, to the millisecond, then the line.
+fn timed_line(elapsed: Duration, line: &str) -> String {
+    format!("[{:9.3}] {line}", elapsed.as_secs_f64())
 }
 
 /// Four random u64 values from the host's /dev/urandom.
@@ -2810,6 +3127,29 @@ mod tests {
     use super::*;
     use crate::console::Console;
     use crate::loader::NRO_SETTINGS;
+
+    #[test]
+    fn a_trace_line_starts_with_the_seconds_since_the_start() {
+        assert_eq!(
+            timed_line(Duration::from_millis(12_345), "svc 0x29"),
+            "[   12.345] svc 0x29"
+        );
+    }
+
+    /// With waiters, a count that is not positive takes 2 off the value; a
+    /// count that wakes all of them takes 1 off; a count that leaves some
+    /// keeps the value. With no waiter, the value grows by 1.
+    #[test]
+    fn signal_and_modify_by_waiting_count_follows_the_waiters() {
+        assert_eq!(modified_by_waiting_count(7, 1, 0), 8);
+        assert_eq!(modified_by_waiting_count(7, 0, 0), 8);
+        assert_eq!(modified_by_waiting_count(7, -1, 3), 5);
+        assert_eq!(modified_by_waiting_count(7, 0, 1), 5);
+        assert_eq!(modified_by_waiting_count(7, 3, 3), 6);
+        assert_eq!(modified_by_waiting_count(7, 4, 3), 6);
+        assert_eq!(modified_by_waiting_count(7, 2, 3), 7);
+        assert_eq!(modified_by_waiting_count(0, 1, 1), u32::MAX);
+    }
 
     /// `size` bytes at `base`, where byte `i` is `i % 251`. It records each
     /// read.
@@ -3058,6 +3398,8 @@ mod tests {
             wait_order,
             tls: 0,
             handles: 1,
+            wait_cancelled: false,
+            restarts: false,
         };
         kernel.threads.insert(id, thread);
     }
@@ -3127,6 +3469,33 @@ mod tests {
             })
             .collect();
         assert_eq!(order, [4, 3, 2]);
+    }
+
+    /// The report names the state, priority and core of a thread, the
+    /// events that it waits for with the label of each, and its deadline.
+    #[test]
+    fn the_thread_report_names_what_a_thread_waits_for() {
+        let mut kernel = Kernel::new(FakeMemory::new(0, 0), NRO_SETTINGS);
+        add_waiting_thread(&mut kernel, 2, Instant::now() + Duration::from_secs(60), 1);
+        let labeled = kernel.events.create();
+        kernel.events.set_label(labeled, "hid 100".to_string());
+        let unlabeled = kernel.events.create();
+        kernel.events.signal(unlabeled);
+        kernel.threads.get_mut(&ThreadId(2)).unwrap().waits_for =
+            Some(vec![Waitable::Event(labeled), Waitable::Event(unlabeled)]);
+        let report = kernel.thread_report();
+        let line = report
+            .iter()
+            .find(|line| line.starts_with("thread 2 "))
+            .unwrap();
+        assert!(
+            line.starts_with(
+                "thread 2 Some(Waiting) priority Some(44) core Some(1), waits for [event 0 (hid 100, clear), \
+                 event 1 (kernel, signaled)], wakes in "
+            ),
+            "{line}"
+        );
+        assert!(line.contains("; at "), "{line}");
     }
 
     #[test]

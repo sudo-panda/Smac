@@ -45,6 +45,10 @@ const RESULT_NO_MESSAGES: u32 = 0x680;
 /// parameters has no data (Eden am_results.h, ResultNoDataInChannel).
 const RESULT_NO_DATA_IN_CHANNEL: u32 = 2 << 9 | 128;
 
+/// The display version of an application without a NACP (Eden
+/// application_functions.cpp, GetDisplayVersion).
+const DEFAULT_DISPLAY_VERSION: &str = "1.0.0";
+
 /// The launch parameter kinds of the user channel and of the preselected
 /// user (Eden am_types.h, LaunchParameterKind).
 const LAUNCH_PARAMETER_USER_CHANNEL: u32 = 1;
@@ -216,6 +220,9 @@ struct AppletState {
     handheld: bool,
     /// True after PopLaunchParameter gave the preselected user.
     preselected_user_popped: bool,
+    /// The IdleTimeDetectionExtension: 0 disabled, 1 extended, 2 extended
+    /// unsafe (Eden am_types.h); disabled until the application sets it.
+    idle_time_detection_extension: u32,
 }
 
 impl AppletState {
@@ -624,6 +631,38 @@ impl Interface for SelfController {
 }
 
 impl SelfController {
+    /// SetIdleTimeDetectionExtension (62): takes a u32
+    /// IdleTimeDetectionExtension, which Eden keeps
+    /// (am/service/self_controller.cpp). Smac has no idle detection.
+    fn set_idle_time_detection_extension(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let extension = request.bytes::<4>(0).map(u32::from_le_bytes);
+        let Some(extension @ 0..=2) = extension else {
+            return Err(Error::Unsupported(format!(
+                "ISelfController SetIdleTimeDetectionExtension with {extension:?}"
+            )));
+        };
+        self.applet.lock().idle_time_detection_extension = extension;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetIdleTimeDetectionExtension (63): the u32 that the application
+    /// set.
+    fn idle_time_detection_extension(
+        &mut self,
+        _: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let extension = self.applet.lock().idle_time_detection_extension;
+        Ok(Reply {
+            data: extension.to_le_bytes().to_vec(),
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
     /// GetGraphicsSupervisor (2000, [S2]): a handle to a new TIPC session
     /// of the graphics supervisor (Switchbrew Applet_Manager_services page;
     /// `crate::gsv`): a session, not an output object. Switchbrew does not
@@ -734,6 +773,16 @@ impl Service for SelfController {
     const NAME: &'static str = "ISelfController";
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
+            id: 62,
+            name: "SetIdleTimeDetectionExtension",
+            handler: SelfController::set_idle_time_detection_extension,
+        },
+        Command {
+            id: 63,
+            name: "GetIdleTimeDetectionExtension",
+            handler: SelfController::idle_time_detection_extension,
+        },
+        Command {
             id: 11,
             name: "SetOperationModeChangedNotification",
             handler: SelfController::set_mode_changed_notification,
@@ -792,6 +841,15 @@ impl Interface for ApplicationFunctions {
 const LANGUAGE_CODE_EN_US: [u8; 8] = *b"en-US\0\0\0";
 
 impl ApplicationFunctions {
+    /// NotifyRunning (40): a bool, true when the application became
+    /// running; Eden gives true (am/service/application_functions.cpp).
+    fn notify_running(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: vec![1],
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
     /// PopLaunchParameter (1): takes a u32 LaunchParameterKind and gives an
     /// IStorage with the next launch parameter of the kind. Eden gives the
     /// user channel data of the application that launched this one, and
@@ -835,6 +893,20 @@ impl ApplicationFunctions {
                 "IApplicationFunctions PopLaunchParameter of the kind {kind}"
             ))),
         }
+    }
+
+    /// GetDisplayVersion (23, [3.0.0+]): the DisplayVersion of the NACP, a
+    /// NUL-terminated string of 0x10 bytes (Switchbrew
+    /// Applet_Manager_services). Eden gives "1.0.0" for an application
+    /// without a NACP (application_functions.cpp, GetDisplayVersion); Smac
+    /// reads no NACP, so it gives the same.
+    fn get_display_version(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        let mut data = vec![0; 0x10];
+        data[..DEFAULT_DISPLAY_VERSION.len()].copy_from_slice(DEFAULT_DISPLAY_VERSION.as_bytes());
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
     }
 
     /// GetDesiredLanguage (21): the LanguageCode (u64) of the language that
@@ -902,9 +974,19 @@ impl Service for ApplicationFunctions {
             handler: ApplicationFunctions::pop_launch_parameter,
         },
         Command {
+            id: 40,
+            name: "NotifyRunning",
+            handler: ApplicationFunctions::notify_running,
+        },
+        Command {
             id: 21,
             name: "GetDesiredLanguage",
             handler: ApplicationFunctions::get_desired_language,
+        },
+        Command {
+            id: 23,
+            name: "GetDisplayVersion",
+            handler: ApplicationFunctions::get_display_version,
         },
         Command {
             id: 130,
@@ -1127,6 +1209,26 @@ mod tests {
         );
     }
 
+    /// The idle time detection extension is disabled until the
+    /// application sets it, and stays as it set it.
+    #[test]
+    fn the_idle_time_detection_extension_is_kept() {
+        let mut controller = SelfController::new(Applet::default());
+        let mut context = TestContext::default();
+        let reply = Session::invoke(&mut controller, &mut context, &request(63)).unwrap();
+        assert_eq!(reply.data, 0u32.to_le_bytes());
+        for (extension, accepted) in [(1u32, true), (3, false)] {
+            let set = Request {
+                data: extension.to_le_bytes().to_vec(),
+                ..request(62)
+            };
+            let reply = Session::invoke(&mut controller, &mut context, &set);
+            assert_eq!(reply.is_ok(), accepted);
+        }
+        let reply = Session::invoke(&mut controller, &mut context, &request(63)).unwrap();
+        assert_eq!(reply.data, 1u32.to_le_bytes());
+    }
+
     #[test]
     fn notification_and_suspension_settings_take_a_bool() {
         let mut controller = SelfController::new(Applet::default());
@@ -1322,6 +1424,26 @@ mod tests {
             Session::invoke(&mut functions, &mut TestContext::default(), &request(21)).unwrap();
         assert_eq!(reply.result, RESULT_SUCCESS);
         assert_eq!(reply.data, b"en-US\0\0\0");
+    }
+
+    /// NotifyRunning gives true, as Eden gives it.
+    #[test]
+    fn notify_running_gives_true() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(40)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, [1]);
+    }
+
+    /// Without a NACP, the display version is "1.0.0", as in Eden.
+    #[test]
+    fn the_display_version_is_1_0_0() {
+        let mut functions = ApplicationFunctions::new(Applet::default());
+        let reply =
+            Session::invoke(&mut functions, &mut TestContext::default(), &request(23)).unwrap();
+        assert_eq!(reply.result, RESULT_SUCCESS);
+        assert_eq!(reply.data, b"1.0.0\0\0\0\0\0\0\0\0\0\0\0");
     }
 
     #[test]

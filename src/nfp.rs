@@ -115,6 +115,8 @@ struct Shared {
     /// The activate and the deactivate event, once the program asks.
     activate: Option<EventId>,
     deactivate: Option<EventId>,
+    /// The availability change event, once the program asks.
+    availability: Option<EventId>,
     /// True if a tag went since the task ran, which signals it.
     lost: bool,
 }
@@ -174,6 +176,7 @@ impl Default for Shared {
             state: DeviceState::Initialized,
             activate: None,
             deactivate: None,
+            availability: None,
             lost: false,
         }
     }
@@ -593,6 +596,27 @@ impl User {
         })
     }
 
+    /// AttachAvailabilityChangeEvent (23, [3.0.0+]): a copy handle to an
+    /// event that the reader signals when NFC becomes available or not
+    /// (Switchbrew NFC_services; Eden nfc_interface.cpp and
+    /// device_manager.cpp). NFC in Smac is always available, so the event
+    /// stays clear.
+    fn availability_change_event(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let event = *self
+            .reader
+            .lock()
+            .availability
+            .get_or_insert_with(|| context.create_event());
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
     /// GetState: 1 after Initialize, else 0 (libnx NfcState).
     fn state(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
         let initialized = self.reader.lock().initialized;
@@ -923,6 +947,11 @@ impl Service for User {
     const NAME: &'static str = "IUser";
     const COMMANDS: &'static [Command<Self>] = &[
         Command {
+            id: 23,
+            name: "AttachAvailabilityChangeEvent",
+            handler: User::availability_change_event,
+        },
+        Command {
             id: 0,
             name: "Initialize",
             handler: User::initialize,
@@ -1191,6 +1220,28 @@ mod tests {
             ..Request::default()
         };
         user.invoke(client, &request).unwrap().result
+    }
+
+    /// AttachAvailabilityChangeEvent gives the same event each time, and
+    /// NFC stays available, so the event stays clear.
+    #[test]
+    fn the_availability_change_event_stays_clear() {
+        let mut user = User {
+            reader: Reader::default(),
+            input: hid::Input::default(),
+        };
+        let mut client = Client::default();
+        let attach = Request {
+            message_type: 4,
+            command: 23,
+            ..Request::default()
+        };
+        let first = Session::invoke(&mut user, &mut client, &attach).unwrap();
+        let second = Session::invoke(&mut user, &mut client, &attach).unwrap();
+        assert_eq!(first.result, RESULT_SUCCESS);
+        assert_eq!(first.copy_handles, [1]);
+        assert_eq!(second.copy_handles, [1]);
+        assert_eq!(client.events, HashMap::from([(1, false)]));
     }
 
     /// The host puts another amiibo on the reader while the program has the

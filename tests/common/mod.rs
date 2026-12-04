@@ -38,7 +38,8 @@ use smac::nso::Nso;
 use smac::process::{Process, ProcessMemory};
 use smac::program::Program;
 use smac::romfs::RomFs;
-use smac::service::{Command, Context, Registry, Service};
+use smac::save_data::Saves;
+use smac::service::{Command, Context, Deferral, Registry, Service};
 use smac::syndrome::SystemRegisterAccess;
 use smac::{boot, vectors};
 
@@ -408,15 +409,40 @@ pub fn run_nro(bytes: &[u8]) -> Result<Run, Error> {
 /// a u64 address and writes 4 bytes there through the mapping of the
 /// service. Command 10 (KeepTransferMemory) takes a copy handle to transfer
 /// memory and keeps the memory. It has no other command.
+/// Command 11 (Wait) takes a u32 count of milliseconds, and waits for them
+/// with `Context::defer` before it gives the u32 count of its calls, 2.
 #[derive(Default)]
 pub struct AddOne {
     event: Option<EventId>,
+    /// The end of the wait of command 11, and the count of its calls.
+    wait: Option<Instant>,
+    wait_calls: u32,
 }
 
 pub const TEST_SHARED_MEMORY_SIZE: u64 = 0x8000;
 pub const TEST_SHARED_MEMORY_TEXT: &str = "Hello from the shared memory of smac:t.";
 
 impl AddOne {
+    fn wait(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        self.wait_calls += 1;
+        let milliseconds = u32::from_le_bytes(request.bytes::<4>(0).unwrap());
+        let end = *self
+            .wait
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(milliseconds.into()));
+        if Instant::now() < end {
+            context.defer(Deferral {
+                until: Some(end),
+                events: Vec::new(),
+            })?;
+            return Ok(Reply::default());
+        }
+        self.wait = None;
+        Ok(Reply {
+            data: std::mem::take(&mut self.wait_calls).to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
     /// The event of the session, which the first use creates.
     fn event_of(&mut self, context: &mut dyn Context) -> EventId {
         *self.event.get_or_insert_with(|| context.create_event())
@@ -567,6 +593,11 @@ impl Service for AddOne {
             name: "KeepTransferMemory",
             handler: AddOne::keep_transfer_memory,
         },
+        Command {
+            id: 11,
+            name: "Wait",
+            handler: AddOne::wait,
+        },
     ];
 }
 
@@ -702,7 +733,7 @@ pub fn run_image(
 }
 
 /// Like `run_image` for `program`, with fsp-srv and the RomFS of the
-/// program.
+/// program. The run has no data folder, so it has no save data.
 pub fn run_program(
     program: &Program,
     trace: Trace,
@@ -712,8 +743,12 @@ pub fn run_program(
         .romfs
         .as_ref()
         .map(|tree| RomFs::from_tree(tree).unwrap());
+    let saves = Saves::new(
+        Err("the tests have no data folder".into()),
+        program.program_id,
+    );
     run_image_with(&program.image, trace, limit, |kernel| {
-        fsp::register(kernel.registry_mut(), romfs)
+        fsp::register(kernel.registry_mut(), romfs, saves)
     })
 }
 

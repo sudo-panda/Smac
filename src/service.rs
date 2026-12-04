@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::EventId;
 use crate::hv::Error;
@@ -103,6 +103,22 @@ impl<S: Service> Session for S {
 /// warning (the exception for undocumented Switch 2 calls in the rules of
 /// Smac).
 pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Result<Reply, Error> {
+    undocumented_from(context, call, data, "Lichii and Eglantine")
+}
+
+/// As `undocumented`, for a value that only `sources` give, for example
+/// "Lichii".
+pub fn undocumented_from(
+    context: &mut dyn Context,
+    call: &str,
+    data: Vec<u8>,
+    sources: &str,
+) -> Result<Reply, Error> {
+    let do_ = if sources.contains(" and ") {
+        "do"
+    } else {
+        "does"
+    };
     let value = if data.is_empty() {
         "no output".to_string()
     } else if data.iter().all(|&byte| byte == 0) {
@@ -113,7 +129,7 @@ pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Res
     };
     context.warn(format!(
         "{call} has no public documentation of its arguments and output; Smac gives {value}, \
-         as Lichii and Eglantine do"
+         as {sources} {do_}"
     ));
     Ok(Reply {
         data,
@@ -127,6 +143,14 @@ pub fn undocumented(context: &mut dyn Context, call: &str, data: Vec<u8>) -> Res
 pub const STUB_REPLY_ZEROED_SIZE: usize = 32 * 4;
 
 /// What a service can ask the kernel to do.
+/// A request that waits (`Context::defer`): until `until`, if it is set,
+/// or until one of `events` is signaled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Deferral {
+    pub until: Option<Instant>,
+    pub events: Vec<EventId>,
+}
+
 pub trait Context {
     /// Opens a new session to the registered service `name`, and gives its
     /// handle, or `None` if no service has the name. An error stops the
@@ -211,6 +235,24 @@ pub trait Context {
     /// request.
     fn signal_event(&mut self, id: EventId);
 
+    /// The ID of the thread that sent the request.
+    fn thread(&self) -> u64 {
+        0
+    }
+
+    /// Makes the request wait: the kernel drops the reply of the service,
+    /// the thread that sent the request waits until `deferral.until` or
+    /// until one of `deferral.events` is signaled, and then sends the same
+    /// request again. A service that defers changes nothing else in the
+    /// request. This is how Horizon services reply late (for example a
+    /// present that waits for the vertical blank); the contexts of tests
+    /// cannot wait.
+    fn defer(&mut self, deferral: Deferral) -> Result<(), Error> {
+        Err(Error::Unsupported(format!(
+            "a request that waits ({deferral:?}) in a context that cannot wait"
+        )))
+    }
+
     /// Clears the event `id`.
     fn clear_event(&mut self, id: EventId);
 
@@ -289,6 +331,8 @@ pub(crate) mod testing {
         pub transfer_memories: BTreeMap<u32, (u64, u64)>,
         /// The handles of the transfer memories that the service keeps.
         pub kept_transfer_memories: Vec<u32>,
+        /// The deferrals of the requests that waited, in order.
+        pub deferrals: Vec<super::Deferral>,
     }
 
     /// The handle that `TestContext` gives for event `id`.
@@ -333,6 +377,11 @@ pub(crate) mod testing {
     impl Context for TestContext {
         fn open_service(&mut self, _: &str) -> Result<Option<u32>, Error> {
             Ok(None)
+        }
+
+        fn defer(&mut self, deferral: super::Deferral) -> Result<(), Error> {
+            self.deferrals.push(deferral);
+            Ok(())
         }
 
         fn output_object(&mut self, object: Box<dyn Session>) {

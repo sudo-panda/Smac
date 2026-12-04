@@ -25,8 +25,9 @@ use crate::process::{Process, ProcessMemory};
 use crate::profile::{InputConfig, Profile, Profiles};
 use crate::program::Program;
 use crate::romfs::RomFs;
+use crate::save_data::Saves;
 use crate::window::Mailbox;
-use crate::{cores, dsu, fsp, nfp};
+use crate::{cores, data_dir, dsu, fsp, nfp};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -172,13 +173,20 @@ pub fn emulate(
     let process = Process::new(&vm, &program.image)?;
     let mut kernel = Kernel::new(process.memory(), program.image.settings);
     kernel.set_modules(program.modules.clone());
-    fsp::register(kernel.registry_mut(), romfs);
+    let saves = Saves::new(data_dir::data_dir(), program.program_id);
+    fsp::register(kernel.registry_mut(), romfs, saves);
     // The application areas of amiibo keep the program ID.
     kernel.nfc_reader().set_program_id(program.program_id);
     kernel.set_debug_sink(|text| println!("{text}"));
     kernel.set_warning_sink(|text| eprintln!("smac: warning: {text}"));
     setup(&mut kernel)?;
     let (kernel, result) = cores::run(&process, kernel, limit);
+    // SMAC_THREAD_REPORT=1 writes a report of the threads at the end.
+    if std::env::var_os("SMAC_THREAD_REPORT").is_some_and(|value| value == "1") {
+        for line in kernel.thread_report() {
+            eprintln!("smac: {line}");
+        }
+    }
     // The kernel has the sink of the screen.
     drop(kernel);
     Ok(result?)

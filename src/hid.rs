@@ -57,7 +57,7 @@ use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_SUCCESS, Task, TaskContext};
 use crate::memory_map::Permission;
-use crate::service::{Command, Context, Registry, Service};
+use crate::service::{Command, Context, Registry, Service, undocumented};
 
 /// The size of the shared memory of hid (libnx hid.c, hidInitialize).
 pub const SHARED_MEMORY_SIZE: u64 = 0x4_0000;
@@ -439,6 +439,10 @@ struct Shared {
     mouse_active: bool,
     /// True after ActivateKeyboard: the update writes the keyboard.
     keyboard_active: bool,
+    /// The NpadJoyHoldType: 0 vertical, 1 horizontal (Eden
+    /// npad_types.h). It is vertical until the program sets it (Eden
+    /// npad_data.cpp).
+    hold_type: u64,
 }
 
 impl Default for Shared {
@@ -458,6 +462,7 @@ impl Default for Shared {
             second_sensor: [false; PLAYERS],
             vibration: [[Vibration::default(); VIBRATION_DEVICES]; PLAYERS],
             rumble_waker: None,
+            hold_type: 0,
             mouse: None,
             mouse_active: false,
             keyboard_active: false,
@@ -717,7 +722,7 @@ pub fn register(registry: &mut Registry, input: &Input) -> Task {
                 let published = std::mem::take(&mut npad.published);
                 *npad = new;
                 npad.published = published;
-            } else if type_now.is_none() {
+            } else if type_now.is_none() && npad.published == npad.words {
                 continue;
             }
             if let Some((controller, state, motion)) = now {
@@ -953,10 +958,15 @@ impl DerefMut for Npad {
 }
 
 impl Npad {
-    /// An npad without a controller: all zeros.
+    /// An npad without a controller: zeros, but for the total entries of
+    /// each LIFO, which the shared memory of Eden has for every npad (its
+    /// Lifo type starts with total_buffer_count = the entries; the SDK of
+    /// Switch 2 programs reads the LIFOs of npads with no controller too).
     fn empty() -> Npad {
+        let mut image = Image::new(NPAD_ENTRY_SIZE, Lifo::all().collect());
+        image.set_buffer_counts();
         Npad {
-            image: Image::new(NPAD_ENTRY_SIZE, Lifo::all().collect()),
+            image,
             orientations: [Orientation::default(); SENSORS],
         }
     }
@@ -1131,12 +1141,17 @@ impl Image {
     /// below 16.
     fn push(&mut self, lifo: Lifo, state: impl FnOnce(&mut Image, usize, u64)) {
         let tail = self.get64(lifo.offset + LIFO_TAIL);
-        let sampling = self.get64(lifo.entry(tail)) + 1;
+        let sampling = (self.get64(lifo.entry(tail)) >> 1) + 1;
         let index = (tail + 1) % ENTRIES;
         let entry = lifo.entry(index);
         self.words[entry / 8..(entry + lifo.entry_size) / 8].fill(0);
-        // The atomic storage: the sampling number, then the state.
-        self.put64(entry, sampling);
+        // The atomic storage: the sampling number times 2, then the state.
+        // The storage number is a sequence lock: the SDK reads it, and
+        // reads the entry again while its bit 0 is set (a write in
+        // progress); Eden and Lichii write the sampling number shifted left
+        // by 1 (hid_core/resources/ring_lifo.h, WriteNextEntry). libnx only
+        // compares it before and after its copy.
+        self.put64(entry, sampling << 1);
         state(self, entry + 8, sampling);
         self.put64(lifo.offset + LIFO_TAIL, index);
         let count = self.get64(lifo.offset + LIFO_ENTRY_COUNT);
@@ -1211,6 +1226,84 @@ impl Hid {
     fn stop_six_axis(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         six_axis_handle("StopSixAxisSensor", request)?;
         Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// DisconnectNpad (107): takes a u32 npad ID and the applet resource
+    /// user ID (libnx hid.c, hidDisconnectNpad), and disconnects the
+    /// controller of the npad, as Eden does (npad.cpp, DisconnectNpad): a
+    /// player loses its controller, and Handheld loses the handheld
+    /// controller of player 1.
+    fn disconnect_npad(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let npad = input_u32("DisconnectNpad", request)?;
+        let mut shared = self.input.lock();
+        let player = match npad {
+            NPAD_ID_HANDHELD => {
+                (shared.players[0].0 == Some(ControllerType::Handheld)).then_some(0)
+            }
+            npad if (npad as usize) < PLAYERS => Some(npad as usize),
+            npad => {
+                return Err(Error::Unsupported(format!(
+                    "hid DisconnectNpad of the npad ID {npad:#x}"
+                )));
+            }
+        };
+        if let Some(player) = player {
+            shared.players[player].0 = None;
+        }
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// SetNpadJoyHoldType (120): takes the applet resource user ID and the
+    /// u64 NpadJoyHoldType (libnx hid.c, _hidCmdInU64AruidNoOut). Smac
+    /// keeps it for GetNpadJoyHoldType; the controllers of Smac do not
+    /// depend on it.
+    fn set_hold_type(&mut self, _: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let hold_type = request.bytes::<8>(8).map(u64::from_le_bytes);
+        let Some(hold_type @ 0..=1) = hold_type else {
+            return Err(Error::Unsupported(format!(
+                "hid SetNpadJoyHoldType with the hold type {hold_type:?}"
+            )));
+        };
+        self.input.lock().hold_type = hold_type;
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// GetNpadJoyHoldType (121): takes the applet resource user ID, and
+    /// gives the u64 NpadJoyHoldType.
+    fn hold_type(&mut self, _: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Ok(Reply {
+            data: self.input.lock().hold_type.to_le_bytes().to_vec(),
+            ..Reply::with_result(RESULT_SUCCESS)
+        })
+    }
+
+    /// SetGyroscopeZeroDriftMode: takes a six-axis sensor handle, a drift
+    /// mode (0 loose, 1 standard, 2 tight: Eden hid_types.h,
+    /// GyroscopeZeroDriftMode) and the applet resource user ID. Smac gives
+    /// host motion without drift correction, so the mode has no effect.
+    fn set_zero_drift_mode(
+        &mut self,
+        _: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const COMMAND: &str = "SetGyroscopeZeroDriftMode";
+        six_axis_handle(COMMAND, request)?;
+        let mode = request.bytes::<4>(4).map(u32::from_le_bytes);
+        if !matches!(mode, Some(0..=2)) {
+            return Err(Error::Unsupported(format!(
+                "hid {COMMAND} with the drift mode {mode:?}"
+            )));
+        }
+        Ok(Reply::with_result(RESULT_SUCCESS))
+    }
+
+    /// Command 214: Switchbrew gives no arguments. Lichii and Eglantine
+    /// call it SendVibrationValuesInMode, know its layout only from
+    /// captures, and give success without output in all cases
+    /// (hid_server.cpp: Lichii SendNx2VibrationValues, Eglantine
+    /// SendVibrationValuesInMode). Smac does the same and sends no rumble.
+    fn unknown_214(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "hid 214", Vec::new())
     }
 
     /// GetVibrationDeviceInfo: takes a vibration device handle, and gives
@@ -1366,6 +1459,31 @@ impl Service for Hid {
             id: 67,
             name: "StopSixAxisSensor",
             handler: Hid::stop_six_axis,
+        },
+        Command {
+            id: 79,
+            name: "SetGyroscopeZeroDriftMode",
+            handler: Hid::set_zero_drift_mode,
+        },
+        Command {
+            id: 107,
+            name: "DisconnectNpad",
+            handler: Hid::disconnect_npad,
+        },
+        Command {
+            id: 120,
+            name: "SetNpadJoyHoldType",
+            handler: Hid::set_hold_type,
+        },
+        Command {
+            id: 121,
+            name: "GetNpadJoyHoldType",
+            handler: Hid::hold_type,
+        },
+        Command {
+            id: 214,
+            name: "214",
+            handler: Hid::unknown_214,
         },
         Command {
             id: 31,
@@ -1552,6 +1670,22 @@ mod tests {
         }
     }
 
+    /// An npad without a controller has the total entries (17) in each of
+    /// its 13 LIFOs, the 7 of the styles and the 6 six-axis LIFOs, and
+    /// zeros in all other words.
+    #[test]
+    fn an_empty_npad_has_the_buffer_counts() {
+        let npad = Npad::empty();
+        let counts: Vec<usize> = (0..7)
+            .map(|lifo| 0x28 + 0x350 * lifo + 8)
+            .chain((0..6).map(|lifo| 0x1758 + 0x708 * lifo + 8))
+            .collect();
+        for (index, &word) in npad.words.iter().enumerate() {
+            let expected = if counts.contains(&(8 * index)) { 17 } else { 0 };
+            assert_eq!(word, expected, "word at {:#x}", 8 * index);
+        }
+    }
+
     /// Each update writes the next entry of each LIFO. The count stops at
     /// 16, and the index wraps after the 17 entries.
     #[test]
@@ -1570,7 +1704,8 @@ mod tests {
         assert_eq!(npad.get64(full_key + 0x10), 20 % 17);
         assert_eq!(npad.get64(full_key + 0x18), 16);
         let newest = full_key + 0x20 + 0x30 * (20 % 17);
-        assert_eq!(npad.get64(newest), 20);
+        // The storage number is the sampling number times 2.
+        assert_eq!(npad.get64(newest), 40);
         assert_eq!(npad.get64(newest + 8), 20);
         assert_eq!(npad.get64(newest + 0x10), 1 << 10);
         // x in the low word, y in the high word.
@@ -1585,7 +1720,7 @@ mod tests {
             npad.words[newest / 8..newest / 8 + 6]
         );
         let handheld = 0x28 + 0x350 + 0x20 + 0x30 * 3;
-        assert_eq!(npad.get64(handheld), 20);
+        assert_eq!(npad.get64(handheld), 40);
         assert!(
             npad.words[handheld / 8 + 2..handheld / 8 + 6]
                 .iter()
@@ -1766,7 +1901,7 @@ mod tests {
         let entry = |lifo: usize| 0x1758 + 0x708 * lifo + 0x20 + 0x68 * 2;
         for (lifo, motion) in [(2, left), (3, right)] {
             let at = entry(lifo);
-            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            assert_eq!(npad.get64(at), 4, "LIFO {lifo}");
             // The delta time in nanoseconds and the sampling number.
             assert_eq!(npad.get64(at + 8), 4_000_000);
             assert_eq!(npad.get64(at + 0x10), 2);
@@ -1778,7 +1913,7 @@ mod tests {
         }
         for lifo in [0, 1, 4, 5] {
             let at = entry(lifo);
-            assert_eq!(npad.get64(at), 2, "LIFO {lifo}");
+            assert_eq!(npad.get64(at), 4, "LIFO {lifo}");
             assert_eq!(npad.get64(at + 0x10), 2);
             let state = &npad.words[at / 8 + 1..(at + 0x68) / 8];
             assert_eq!(state.iter().filter(|&&word| word != 0).count(), 1);
@@ -2085,6 +2220,91 @@ mod tests {
             hid.invoke(&mut Client(Vec::new()), &request(3150, &[], None))
                 .is_err()
         );
+    }
+
+    /// DisconnectNpad takes the controller of a player away; the Handheld
+    /// npad takes the handheld controller of player 1 away.
+    #[test]
+    fn disconnect_npad_takes_the_controller_away() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        hid.input.lock().players[1].0 = Some(ControllerType::ProController);
+        hid.input.lock().players[0].0 = Some(ControllerType::Handheld);
+        let disconnect = |hid: &mut Hid, npad: u32| {
+            let mut data = npad.to_le_bytes().to_vec();
+            data.extend([0; 12]);
+            hid.invoke(&mut Client(Vec::new()), &request(107, &data, None))
+        };
+        let success = Reply::with_result(RESULT_SUCCESS);
+        assert_eq!(disconnect(&mut hid, 1).unwrap(), success);
+        assert_eq!(hid.input.lock().players[1].0, None);
+        assert_eq!(disconnect(&mut hid, NPAD_ID_HANDHELD).unwrap(), success);
+        assert_eq!(hid.input.lock().players[0].0, None);
+        assert!(disconnect(&mut hid, 0x30).is_err());
+    }
+
+    /// The hold type is vertical until the program sets it; Set takes
+    /// the applet resource user ID first, then the hold type.
+    #[test]
+    fn the_hold_type_is_kept() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let get = |hid: &mut Hid| {
+            hid.invoke(&mut Client(Vec::new()), &request(121, &[0; 8], None))
+                .unwrap()
+                .data
+        };
+        assert_eq!(get(&mut hid), 0u64.to_le_bytes());
+        let mut data = 0x55u64.to_le_bytes().to_vec();
+        data.extend(1u64.to_le_bytes());
+        let reply = hid
+            .invoke(&mut Client(Vec::new()), &request(120, &data, None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(get(&mut hid), 1u64.to_le_bytes());
+        data[8] = 2;
+        assert!(
+            hid.invoke(&mut Client(Vec::new()), &request(120, &data, None))
+                .is_err()
+        );
+    }
+
+    /// SetGyroscopeZeroDriftMode (79) takes the modes 0 to 2 for a
+    /// six-axis sensor handle, and has no effect.
+    #[test]
+    fn set_gyroscope_zero_drift_mode_takes_the_three_modes() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let handle: u32 = 3;
+        for mode in [0u32, 1, 2, 3] {
+            let mut data = handle.to_le_bytes().to_vec();
+            data.extend(mode.to_le_bytes());
+            data.extend([0; 8]);
+            let reply = hid.invoke(&mut Client(Vec::new()), &request(79, &data, None));
+            if mode < 3 {
+                assert_eq!(reply.unwrap(), Reply::with_result(RESULT_SUCCESS));
+            } else {
+                assert!(reply.is_err());
+            }
+        }
+    }
+
+    /// Command 214 gives success with no output and a warning, as Lichii
+    /// and Eglantine answer it.
+    #[test]
+    fn command_214_succeeds_with_a_warning() {
+        let mut hid = Hid {
+            input: Input::default(),
+        };
+        let mut context = crate::service::testing::TestContext::default();
+        let reply = hid
+            .invoke(&mut context, &request(214, &[0; 16], None))
+            .unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(context.warnings.len(), 1);
     }
 
     /// SendVibrationValues changes no value if one of its handles is

@@ -329,6 +329,21 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcGetInfo UserExceptionContextAddress (20, [5.0.0+], Switchbrew SVC
+// page, InfoType).
+guest_program!(
+    get_user_exception_context_address,
+    "    movz x9, #0xffff, lsl #16",
+    "    movk x9, #0x8001         // CUR_PROCESS_HANDLE",
+    "    mov  x1, #20",
+    "    mov  x2, x9",
+    "    mov  x3, #0",
+    "    svc  #0x29",
+    "    mov  x19, x0",
+    "    mov  x20, x1",
+    "    svc  #0x07",
+);
+
 // svcGetInfo of the Switch 2 info types 29 to 33 (Switchbrew SVC page,
 // [S2]): RemoteRegionAddress, RemoteRegionSize, RemoteMemoryUsage,
 // RemoteMemoryUsagePeak and ProcessPageSize.
@@ -613,6 +628,58 @@ guest_program!(
     "    str  w10, [x9, #32]",
     "    mov  x0, x20",
     "    svc  #0x21",
+    "    svc  #0x07",
+    "    .p2align 3",
+    "8:  .ascii \"smac:t\"",
+    "    .byte 0, 0",
+    "9:  .asciz \"sm:\"",
+);
+
+// Gets a session to smac:t, then sends it a CMIF Wait(20) request, which
+// waits 20 ms, and reads the counter before and after the request.
+guest_program!(
+    deferred_request,
+    "    adr  x1, 9f",
+    "    svc  #0x1f",
+    "    mov  x19, x1             // the sm: session",
+    "    mrs  x9, tpidrro_el0",
+    "    mov  w10, #16            // RegisterClient, the process ID",
+    "    str  w10, [x9]",
+    "    mov  w10, #0x80000000",
+    "    str  w10, [x9, #4]",
+    "    mov  w10, #1",
+    "    str  w10, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    mov  w10, #17            // GetServiceHandle \"smac:t\"",
+    "    str  w10, [x9]",
+    "    mov  w10, #2",
+    "    str  w10, [x9, #4]",
+    "    adr  x11, 8f",
+    "    ldr  x11, [x11]",
+    "    str  x11, [x9, #8]",
+    "    mov  x0, x19",
+    "    svc  #0x21",
+    "    ldr  w20, [x9, #12]      // the moved handle",
+    "    mov  w10, #4             // CMIF Wait(20): type 4, 9 raw words",
+    "    str  w10, [x9]",
+    "    mov  w10, #9",
+    "    str  w10, [x9, #4]",
+    "    movz w10, #0x4653",
+    "    movk w10, #0x4943, lsl #16 // \"SFCI\"",
+    "    str  w10, [x9, #16]",
+    "    mov  w10, #11",
+    "    str  w10, [x9, #24]",
+    "    mov  w10, #20",
+    "    str  w10, [x9, #32]",
+    "    mrs  x22, cntvct_el0",
+    "    mov  x0, x20",
+    "    svc  #0x21",
+    "    mov  x23, x0             // the Result of the SVC",
+    "    mrs  x24, cntvct_el0",
+    "    sub  x24, x24, x22       // the counter ticks of the request",
+    "    ldr  w25, [x9, #24]      // the Result of the reply",
+    "    ldr  w26, [x9, #32]      // the output: the count of calls",
     "    svc  #0x07",
     "    .p2align 3",
     "8:  .ascii \"smac:t\"",
@@ -973,6 +1040,38 @@ guest_program!(
     "    svc  #0x07",
 );
 
+// svcSignalToAddress SignalAndModifyByWaitingCountIfEqual with no waiting
+// thread, at the heap word at 0x300, which holds 7: the value 7 with count
+// 1 (X22), the value 7 again (X23), then the value 8 with count 0 (X24).
+// X25 is the word.
+guest_program!(
+    signal_and_modify_by_waiting_count,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    add  x21, x19, #0x300",
+    "    mov  w9, #7",
+    "    str  w9, [x21]",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #7",
+    "    mov  w3, #1",
+    "    svc  #0x35",
+    "    mov  x22, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #7",
+    "    mov  w3, #1",
+    "    svc  #0x35",
+    "    mov  x23, x0",
+    "    mov  x0, x21",
+    "    mov  w1, #2",
+    "    mov  w2, #8",
+    "    mov  w3, #0",
+    "    svc  #0x35",
+    "    mov  x24, x0",
+    "    ldr  w25, [x21]",
+    "    svc  #0x07",
+);
+
 // Thread B waits for the address of the heap word at 0x200, which holds 0
 // (WaitIfEqual), and stores the Result after the word. The main thread
 // sleeps 1 ms, then signals the address: X22 is the Result of
@@ -1097,15 +1196,122 @@ guest_program!(
     "    svc  #0x07",
 );
 
-// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64.
+// svcCancelSynchronization of the current thread (X19), then
+// svcWaitSynchronization for a thread that never starts, with a timeout of
+// 1 ms, twice (X20 and X21), then svcCancelSynchronization of handle 0x1234
+// (X22).
+guest_program!(
+    cancel_synchronization,
+    "    adr  x1, 1f",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the heap, as the stack",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    sub  sp, sp, #0x10",
+    "    str  w1, [sp]",
+    "    mov  w0, #0xffff8000     // the current thread",
+    "    svc  #0x19",
+    "    mov  x19, x0",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    movz x3, #0x4240",
+    "    movk x3, #0xf, lsl #16",
+    "    svc  #0x18",
+    "    mov  x21, x0",
+    "    mov  w0, #0x1234",
+    "    svc  #0x19",
+    "    mov  x22, x0",
+    "    svc  #0x07",
+    "1:  brk  #0",
+);
+
+// svcCancelSynchronization of a thread that waits: thread B waits with no
+// timeout for thread C, which never starts. The main thread sleeps 1 ms,
+// cancels the wait of B (X19), and waits for B to exit (X20). B writes the
+// result of its wait at heap + 0x100 (X21).
+guest_program!(
+    cancel_a_waiting_thread,
+    "    adr  x1, 2f",
+    "    mov  x2, #0",
+    "    movz x3, #0x20, lsl #32  // the heap",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08               // C",
+    "    mov  w2, w1              // the argument of B: the handle of C",
+    "    adr  x1, 1f",
+    "    movz x3, #0x20, lsl #32",
+    "    add  x3, x3, #0x8, lsl #12 // the stack of B",
+    "    mov  w4, #0x2c",
+    "    mov  w5, #0",
+    "    svc  #0x08               // B",
+    "    mov  w23, w1",
+    "    mov  w0, w23",
+    "    svc  #0x09               // svcStartThread",
+    "    movz x0, #0x4240",
+    "    movk x0, #0xf, lsl #16   // 1 ms",
+    "    svc  #0x0b               // svcSleepThread",
+    "    mov  w0, w23",
+    "    svc  #0x19",
+    "    mov  x19, x0",
+    "    sub  sp, sp, #0x10",
+    "    str  w23, [sp]",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    mov  x20, x0",
+    "    movz x9, #0x20, lsl #32",
+    "    ldr  w21, [x9, #0x100]",
+    "    svc  #0x07",
+    "1:  sub  sp, sp, #0x10",
+    "    str  w0, [sp]",
+    "    mov  x1, sp",
+    "    mov  w2, #1",
+    "    mov  x3, #-1",
+    "    svc  #0x18",
+    "    movz x9, #0x20, lsl #32",
+    "    str  w0, [x9, #0x100]",
+    "    svc  #0x0a               // svcExitThread",
+    "2:  brk  #0",
+);
+
+// svcWaitForAddress with the ArbitrationType 3, WaitIfEqual64, on the
+// s64 0x1_0000_0002 at the start of the heap: with the low word only
+// (InvalidState), with the whole value and no timeout (TimedOut), and at an
+// address that is not 8-byte aligned (InvalidAddress).
 guest_program!(
     wait_for_address_if_equal_64,
-    "    movz x0, #0x20, lsl #32  // the heap",
+    "    movz x9, #0x20, lsl #32  // the heap",
+    "    movz x10, #2",
+    "    movk x10, #1, lsl #32",
+    "    str  x10, [x9]",
+    "    mov  x0, x9",
+    "    mov  w1, #3",
+    "    mov  x2, #2",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x19, x0",
+    "    mov  x0, x9",
+    "    mov  w1, #3",
+    "    mov  x2, x10",
+    "    mov  x3, #0",
+    "    svc  #0x34",
+    "    mov  x20, x0",
+    "    add  x0, x9, #4",
     "    mov  w1, #3",
     "    mov  x2, #0",
     "    mov  x3, #0",
     "    svc  #0x34",
+    "    mov  x21, x0",
     "    svc  #0x07",
+    "1:  brk  #0",
 );
 
 // svcBreak with Panic and a Result code of 4 bytes.
@@ -1614,6 +1820,7 @@ guest_program!(
 // A thread S of priority 0x20 spins on core 1 until a flag at heap + 8 is
 // set. Then svcSetThreadCoreMask of the main thread (core 0) with no ideal
 // core (-1) and the cores 1 and 2: on core 1, S would never let it run.
+// svcGetThreadCoreMask then gives the ideal core -1 and the mask.
 // Then a thread of priority 0x3f on core 0 sets a flag, while the main
 // thread spins until it sees the flag. Then it sets the flag of S.
 guest_program!(
@@ -1634,6 +1841,12 @@ guest_program!(
     "    mov  x2, #0b110",
     "    svc  #0x0f",
     "    mov  x20, x0",
+    "    movz x2, #0xffff, lsl #16",
+    "    movk x2, #0x8000         // CUR_THREAD_HANDLE",
+    "    svc  #0x0e",
+    "    mov  x21, x0",
+    "    mov  x22, x1",
+    "    mov  x23, x2",
     "    adr  x1, 2f",
     "    mov  x2, x19",
     "    add  x3, x19, #0x10, lsl #12",
@@ -1653,6 +1866,39 @@ guest_program!(
     "    svc  #0x0a",
     "3:  ldar x9, [x0]",
     "    cbz  x9, 3b",
+    "    svc  #0x0a",
+);
+
+// The main thread (core 0) disables its preemption (TLS + 0x100), and
+// starts a thread H of a higher priority on core 0. Then it sets a marker
+// at heap + 8, reads its interrupt flag (TLS + 0x102), enables its
+// preemption and calls svcSynchronizePreemptionState (0x36). H keeps the
+// marker that it sees at heap.
+guest_program!(
+    pinned_thread,
+    "    movz x19, #0x20, lsl #32 // the heap",
+    "    stp  xzr, xzr, [x19]",
+    "    mrs  x20, tpidrro_el0",
+    "    mov  w9, #1",
+    "    strh w9, [x20, #0x100]   // preemption disabled",
+    "    adr  x1, 2f",
+    "    mov  x2, x19",
+    "    add  x3, x19, #0x10, lsl #12",
+    "    mov  w4, #0x20",
+    "    mov  w5, #0",
+    "    svc  #0x08",
+    "    mov  w0, w1",
+    "    svc  #0x09",
+    "    mov  x9, #1",
+    "    str  x9, [x19, #8]       // the marker",
+    "    ldrh w21, [x20, #0x102]  // the interrupt flag",
+    "    strh wzr, [x20, #0x100]  // preemption enabled",
+    "    svc  #0x36",
+    "    ldrh w23, [x20, #0x102]  // the flag after the SVC",
+    "    ldr  x22, [x19]          // the marker that H saw",
+    "    svc  #0x07",
+    "2:  ldr  x9, [x0, #8]",
+    "    str  x9, [x0]",
     "    svc  #0x0a",
 );
 
@@ -2409,7 +2655,7 @@ mod needs_vm {
     use smac::layout::{
         CODE_START, HEAP_REGION, KERNEL_CODE, KERNEL_MAP_REGION, REMOTE_REGION, STACK_REGION,
     };
-    use smac::loader::{self, HEAP_SIZE, STACK_SIZE};
+    use smac::loader::{self, HEAP_SIZE, STACK_SIZE, THREAD_LOCAL_AREA};
     use smac::nro::Nro;
     use smac::process::Process;
     use smac::syndrome::{FaultStatus, Syndrome};
@@ -2687,6 +2933,16 @@ mod needs_vm {
         assert_eq!(run.result.unwrap().x[19], 0xfa01);
     }
 
+    /// UserExceptionContextAddress is the first thread-local region of
+    /// the process, which it keeps for user exception handling (Eden
+    /// svc_info.cpp, GetProcessLocalRegionAddress).
+    #[test]
+    fn get_info_gives_the_user_exception_context_address() {
+        let run = run_nro(&nro(super::get_user_exception_context_address())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..21], [0, THREAD_LOCAL_AREA.start]);
+    }
+
     #[test]
     fn get_info_gives_the_switch_2_info_types() {
         let run = run_nro(&nro(super::get_switch_2_info())).unwrap();
@@ -2773,6 +3029,23 @@ mod needs_vm {
         assert_eq!(run.debug_output, ["smac:t says 7"]);
     }
 
+    /// A service that defers a request makes the thread wait, and then the
+    /// thread sends the request again: the reply comes after the wait, from
+    /// the second call, and the registers of the thread stay.
+    #[test]
+    fn a_deferred_request_waits_and_is_sent_again() {
+        let run = run_nro(&nro(super::deferred_request())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[23], 0);
+        assert_eq!(registers.x[25..27], [0, 2]);
+        // At least 20 ms of the 19.2 MHz counter, and less than 1 s.
+        assert!(
+            (384_000..19_200_000).contains(&registers.x[24]),
+            "{} ticks",
+            registers.x[24]
+        );
+    }
+
     /// The warning of a service goes to the warnings of the kernel, not to
     /// the debug output.
     #[test]
@@ -2822,15 +3095,42 @@ mod needs_vm {
         );
     }
 
-    /// The ArbitrationType WaitIfEqual64 ([19.0.0+]) is unimplemented, and
-    /// the error names it.
+    /// svcCancelSynchronization before a wait makes the next
+    /// svcWaitSynchronization give Cancelled (0xec01) once; a bad handle
+    /// gives InvalidHandle.
     #[test]
-    fn wait_for_address_names_wait_if_equal_64() {
+    fn cancel_synchronization_cancels_the_next_wait() {
+        let run = run_nro(&nro(super::cancel_synchronization())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..23], [0, 0xec01, 0xea01, 0xe401]);
+    }
+
+    /// svcCancelSynchronization of a thread in svcWaitSynchronization ends
+    /// its wait with Cancelled (0xec01).
+    #[test]
+    fn cancel_synchronization_ends_a_wait() {
+        let run = run_nro(&nro(super::cancel_a_waiting_thread())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[19..22], [0, 0, 0xec01]);
+    }
+
+    /// The ArbitrationType WaitIfEqual64 compares the whole s64 at an
+    /// 8-byte aligned address.
+    #[test]
+    fn wait_for_address_if_equal_64() {
         let run = run_nro(&nro(super::wait_for_address_if_equal_64())).unwrap();
-        assert_eq!(
-            run.result.unwrap_err().to_string(),
-            "unimplemented svcWaitForAddress of the ArbitrationType 3 (WaitIfEqual64)"
-        );
+        let registers = run.result.unwrap();
+        // InvalidState, TimedOut and InvalidAddress.
+        assert_eq!(registers.x[19..22], [0xfa01, 0xea01, 0xcc01]);
+    }
+
+    /// With no waiting thread, SignalAndModifyByWaitingCountIfEqual adds 1
+    /// to the word if it is the value, and gives InvalidState if not.
+    #[test]
+    fn signal_and_modify_by_waiting_count_with_no_waiter() {
+        let run = run_nro(&nro(super::signal_and_modify_by_waiting_count())).unwrap();
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[22..26], [0, 0xfa01, 0, 9]);
     }
 
     /// svcSignalToAddress checks the value and the type, increments the
@@ -2976,9 +3276,10 @@ mod needs_vm {
             "{}",
             lines[0]
         );
+        // The thread that made the SVC comes last: the main thread is 1.
         assert_eq!(
             lines[1],
-            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0"
+            "svc 0x21 SendSyncRequest x0=0x2 x1=0x2 x2=0x0 x3=0x0 thread 1"
         );
         assert_eq!(lines[2], "ipc sm: close");
         assert!(lines[3].starts_with("svc 0x21 SendSyncRequest x0=0x2"));
@@ -3227,7 +3528,21 @@ mod needs_vm {
     #[test]
     fn a_thread_without_an_ideal_core_moves_into_its_mask() {
         let run = run_nro(&nro(super::set_thread_core_mask_without_an_ideal_core())).unwrap();
-        assert_eq!(run.result.unwrap().x[20], 0);
+        let registers = run.result.unwrap();
+        assert_eq!(registers.x[20..24], [0, 0, 0xffff_ffff, 0b110]);
+    }
+
+    /// A thread that disabled its preemption keeps its core when a thread of
+    /// a higher priority becomes runnable: the kernel sets its interrupt
+    /// flag instead, and svcSynchronizePreemptionState clears the flag and
+    /// lets the other thread run (Eden KInterruptManager::HandleInterrupt
+    /// and SynchronizePreemptionState).
+    #[test]
+    fn a_thread_that_disabled_its_preemption_keeps_its_core() {
+        let run = run_nro(&nro(super::pinned_thread())).unwrap();
+        let registers = run.result.unwrap();
+        // The flag was set, H saw the marker, and the SVC cleared the flag.
+        assert_eq!(registers.x[21..24], [1, 1, 0]);
     }
 
     /// The checks of Eden: InvalidAddress (0xcc01) for an unaligned lock,
