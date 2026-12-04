@@ -935,6 +935,28 @@ impl Channel {
         Ok(true)
     }
 
+    /// END on `subchannel`: `draw` runs if render enable allows it, while
+    /// the registers still hold the state of the draw. Then END ends the
+    /// indexed draw of DRAW_INDEX_BUFFER, as Eden DrawManager::DrawEnd does
+    /// after its draw.
+    fn end(
+        &mut self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+        draw: impl FnOnce(&Self, &mut dyn GpuMemory),
+    ) -> Result<(), Error> {
+        let drawn = self
+            .render_enabled(subchannel, mappings, memory)
+            .map(|enabled| {
+                if enabled {
+                    draw(self, memory);
+                }
+            });
+        self.indexed = false;
+        drawn
+    }
+
     /// The ID of the sample counter of the channel.
     fn sample_counter(&self) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1340,14 +1362,9 @@ impl Channel {
                 self.indexed = true;
                 Ok(())
             }
-            (AMPERE_B, END) => {
-                let enabled = self.render_enabled(subchannel, mappings, memory);
-                self.indexed = false;
-                if enabled? {
-                    self.metal_draw(subchannel, mappings, memory);
-                }
-                Ok(())
-            }
+            (AMPERE_B, END) => self.end(subchannel, mappings, memory, |channel, memory| {
+                channel.metal_draw(subchannel, mappings, memory)
+            }),
             (AMPERE_B, CLEAR_REPORT_VALUE) => {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if value & 0x1f == 1
@@ -3642,6 +3659,30 @@ mod tests {
         assert!(enabled(&[(RENDER_ENABLE_A, 4)], 6).unwrap());
         assert!(!enabled(&[(GLOBAL_RENDER_ENABLE_A, 0), (RENDER_ENABLE_A, 1)], 0).unwrap());
         assert!(enabled(&[(RENDER_ENABLE_A, 2)], 0).is_err());
+    }
+
+    /// The draw at END is indexed after DRAW_INDEX_BUFFER; END then ends
+    /// the indexed draw, so the next END draws the vertex array.
+    #[test]
+    fn end_draws_with_the_index_buffer_and_then_forgets_it() {
+        let words = [
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, DRAW_INDEX_BUFFER, 1),
+            6,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let mut indexed = Vec::new();
+        for _ in 0..2 {
+            channel
+                .end(0, &mappings, &mut memory, |channel, _| {
+                    indexed.push(channel.indexed)
+                })
+                .unwrap();
+        }
+        assert_eq!(indexed, [true, false]);
     }
 
     /// Each LOAD_CONSTANT_BUFFER write gives the constant buffer a new
