@@ -8,9 +8,9 @@
 //! no public documentation; Lichii describes them (NX2_NOTES.md and
 //! src/core/hle/service/nx2_gsv.h).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::EventId;
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
@@ -18,7 +18,9 @@ use crate::hv::Error;
 use crate::ipc::{Reply, Request};
 use crate::kernel::{RESULT_OUT_OF_RESOURCE, Task, TaskContext};
 use crate::nvdrv::{self, Nvmap};
-use crate::service::{Command, Context, STUB_REPLY_ZEROED_SIZE, Service, undocumented};
+use crate::service::{
+    Command, Context, Deferral, STUB_REPLY_ZEROED_SIZE, Service, undocumented, undocumented_from,
+};
 use crate::syncpoint::{SYNCPOINT_COUNT, SyncPoints};
 
 /// The parts of the kernel that the graphics sessions share: the nvmap
@@ -35,6 +37,40 @@ pub struct Graphics {
     pub gpu_mappings: GpuMappings,
     pub native: NativeObjects,
     pub channels: crate::null_gpu::Channels,
+    pub slot_waits: SlotWaits,
+}
+
+/// A request of SyncptSession 201: signal `event` once the sync point
+/// `syncpoint` reaches `value`.
+#[derive(Clone, Copy, Debug)]
+struct SlotWait {
+    event: EventId,
+    syncpoint: u32,
+    value: u32,
+}
+
+/// The requests of SyncptSession 201 that wait, which the GPU task checks.
+#[derive(Clone, Default)]
+pub struct SlotWaits(Arc<Mutex<Vec<SlotWait>>>);
+
+impl SlotWaits {
+    fn lock(&self) -> MutexGuard<'_, Vec<SlotWait>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Takes the requests whose sync points reached their values, and gives
+    /// their events.
+    fn take_reached(&self, syncpoints: &SyncPoints) -> Vec<EventId> {
+        let mut reached = Vec::new();
+        self.lock().retain(|wait| {
+            let done = syncpoints.reached(wait.syncpoint, wait.value);
+            if done {
+                reached.push(wait.event);
+            }
+            !done
+        });
+        reached
+    }
 }
 
 /// The period of the GPU task, which runs the work of the channels that
@@ -49,7 +85,11 @@ impl Graphics {
         Box::new(move |context: &mut TaskContext<'_>| {
             graphics
                 .channels
-                .pump_all(&graphics.gpu_mappings, context, &graphics.syncpoints)
+                .pump_all(&graphics.gpu_mappings, context, &graphics.syncpoints)?;
+            for event in graphics.slot_waits.take_reached(&graphics.syncpoints) {
+                context.signal_event(event);
+            }
+            Ok(())
         })
     }
 }
@@ -68,6 +108,61 @@ struct NativeState {
     last_memory: u32,
     /// The ID of the next native image pool.
     next_image: u32,
+    /// Each decoder image of command 911, by ID.
+    decoder_images: BTreeMap<u32, DecoderImage>,
+}
+
+/// A decoder image: its layout and its offset in its native memory.
+#[derive(Clone, Copy, Debug)]
+struct DecoderImage {
+    layout: DecoderLayout,
+    offset: u64,
+}
+
+/// The layout of a decoder image, as Lichii and Eglantine compute it
+/// (nx2_gsv.h, Nx2CalculateDecoderImageLayout): word 1 of the preference
+/// is a code (1 and 4 NV12, 2 and 5 BGRA8, others RGBA8), word 2 the width
+/// less 1 (bits 15:0) and the height less 1 (bits 31:16). Rows have a
+/// 64-byte aligned pitch, in blocks of 128 rows, and the chroma plane of
+/// NV12 follows the luma plane.
+#[derive(Clone, Copy, Debug)]
+struct DecoderLayout {
+    nv12: bool,
+    bgra: bool,
+    pitch: u64,
+    chroma_offset: u64,
+    size: u64,
+}
+
+impl DecoderLayout {
+    fn new(code: u32, extent: u32) -> DecoderLayout {
+        const BLOCK_ROWS: u64 = 128;
+        let width = u64::from(extent & 0xffff) + 1;
+        let height = u64::from(extent >> 16) + 1;
+        let nv12 = matches!(code, 1 | 4);
+        let pitch = (width * if nv12 { 1 } else { 4 }).next_multiple_of(64);
+        let chroma_offset = pitch * height.next_multiple_of(BLOCK_ROWS);
+        let chroma = if nv12 {
+            pitch * height.div_ceil(2).next_multiple_of(BLOCK_ROWS)
+        } else {
+            0
+        };
+        DecoderLayout {
+            nv12,
+            bgra: matches!(code, 2 | 5),
+            pitch,
+            chroma_offset,
+            size: chroma_offset + chroma,
+        }
+    }
+
+    /// The layout of the preference at the start of the input of `call`.
+    fn of(call: &str, request: &Request) -> Result<DecoderLayout, Error> {
+        Ok(DecoderLayout::new(
+            tipc_word(call, request, 1)?,
+            tipc_word(call, request, 2)?,
+        ))
+    }
 }
 
 /// A native memory: its size, and its address after a bind (command 423),
@@ -97,6 +192,11 @@ impl Vsync {
         if !events.contains(&event) {
             events.push(event);
         }
+    }
+
+    /// Removes `event` from the list.
+    pub fn remove(&self, event: EventId) {
+        self.lock().retain(|&listed| listed != event);
     }
 
     /// The task that signals the events, for each vertical sync.
@@ -376,7 +476,97 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 202",
             "a sync point session",
-            Box::new(SyncptSession),
+            Box::new(SyncptSession {
+                graphics: self.graphics.clone(),
+                events: BTreeMap::new(),
+            }),
+        )
+    }
+
+    /// Command 991 (CalculateDecoderImagePoolBuffer in Lichii and
+    /// Eglantine): takes an image preference of 16 u32s and a u32 count,
+    /// and gives the u64 size and the u64 alignment of a pool of decoder
+    /// images, as Lichii and Eglantine compute them (nx2_gsv.h,
+    /// Nx2CalculateDecoderImageLayout): word 1 of the preference is a code
+    /// (1 and 4 NV12, 2 and 5 BGRA8, others RGBA8), word 2 the width less 1
+    /// (bits 15:0) and the height less 1 (bits 31:16); rows of 64-byte
+    /// aligned pitch, in blocks of 128 rows, then the chroma plane of NV12;
+    /// times the count (at least 1); 8 KiB alignment (NX2_NOTES.md row 96).
+    fn command_991(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 991";
+        let layout = DecoderLayout::of(CALL, request)?;
+        let count = u64::from(tipc_word(CALL, request, 16)?.max(1));
+        let size = layout.size * count;
+        const ALIGNMENT: u64 = 64 * 128;
+        let mut data = size.to_le_bytes().to_vec();
+        data.extend_from_slice(&ALIGNMENT.to_le_bytes());
+        undocumented(context, CALL, data)
+    }
+
+    /// Command 901 (VideoInitialize in Lichii, a guess): the SDK sends it
+    /// first when it starts the video decoder
+    /// (nn::codec::video::detail::ipc::Initialize, NX2_NOTES.md row 105).
+    /// Lichii and Eglantine (CreateVideoDecoderContext) give success
+    /// without output (nx2_gsv.h, Stub).
+    fn command_901(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 901", Vec::new())
+    }
+
+    /// Command 903 (VideoFinalize in Lichii, a guess): the end of the video
+    /// decoder that 901 started. Lichii gives success without output
+    /// (nx2_gsv.h, Stub).
+    fn command_903(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented_from(context, "GraphicsSupervisor 903", Vec::new(), "Lichii")
+    }
+
+    /// Command 1003 (DestroyVideoEncoderContext in Eglantine): the end of
+    /// 1001. Lichii and Eglantine give StubReplyZeroed, 128 zero bytes.
+    fn command_1003(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            "GraphicsSupervisor 1003",
+            vec![0; STUB_REPLY_ZEROED_SIZE],
+        )
+    }
+
+    /// Command 1001: the SDK sends it before 1002, as it sends 901 before
+    /// 902 (NX2_NOTES.md row 105). Lichii and Eglantine
+    /// (CreateVideoEncoderContext) give success without output (nx2_gsv.h,
+    /// Stub).
+    fn command_1001(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented(context, "GraphicsSupervisor 1001", Vec::new())
+    }
+
+    /// Command 1002: a copy handle to a new video session, the creator
+    /// session of the video encoder in Lichii and Eglantine (nx2_gsv.h,
+    /// OpenVideoSession).
+    fn command_1002(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 1002",
+            "a video session",
+            Box::new(VideoSession::new(self.graphics.clone())),
+        )
+    }
+
+    /// Commands 902, 905 and 906 (OpenVideoDecoderSession in Lichii): a
+    /// copy handle to a new TIPC session of the video decoder. Lichii and
+    /// Eglantine give the same session for the three (nx2_gsv.h,
+    /// OpenVideoSession; NX2_NOTES.md row 105).
+    fn open_video_session(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "GraphicsSupervisor 902, 905 or 906",
+            "a video decoder session",
+            Box::new(VideoSession::new(self.graphics.clone())),
         )
     }
 
@@ -489,30 +679,74 @@ impl GraphicsSupervisor {
         context: &mut dyn Context,
         request: &Request,
     ) -> Result<Reply, Error> {
-        let (Some(id), Some(address), Some(size), Some(_), Some(_)) = (
+        if request.data.len() < 0x20 {
+            return Err(Error::Unsupported(format!(
+                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                request.data.len()
+            )));
+        }
+        self.bind_native_memory("GraphicsSupervisor 423", context, request)
+    }
+
+    /// Command 112 (DestroyNativeMemory in Lichii and Eglantine): takes the
+    /// u32 ID of a native memory (command 111) and forgets it (nx2_gsv.h,
+    /// DestroyNativeMemory, which also unmaps the decoder images in it; the
+    /// null GPU maps none).
+    fn command_112(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 112";
+        let id = tipc_word(CALL, request, 0)?;
+        if self.graphics.native.lock().memories.remove(&id).is_none() {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown native memory {id}"
+            )));
+        }
+        undocumented(context, CALL, Vec::new())
+    }
+
+    /// Command 114 (BindNativeMemory in Lichii, CreateNativeMemoryBlock in
+    /// Eglantine): as command 423, without the GPU accessible memory
+    /// (nx2_gsv.h, BindNativeMemory).
+    fn command_114(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        self.bind_native_memory("GraphicsSupervisor 114", context, request)
+    }
+
+    /// Binds the native memory of the u32 ID at offset 0 to the u64 address
+    /// at offset 4, with the u64 size at offset 12 if the memory has none
+    /// (Lichii nx2_gsv.h, BindMemory).
+    fn bind_native_memory(
+        &mut self,
+        call: &str,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(id), Some(address), Some(size)) = (
             request.bytes::<4>(0).map(u32::from_le_bytes),
             request.bytes::<8>(4).map(u64::from_le_bytes),
             request.bytes::<8>(12).map(u64::from_le_bytes),
-            request.bytes::<4>(0x14),
-            request.bytes::<8>(0x18),
         ) else {
             return Err(Error::Unsupported(format!(
-                "GraphicsSupervisor 423 with {} bytes of input, less than 0x20",
+                "{call} with {} bytes of input",
                 request.data.len()
             )));
         };
         let mut native = self.graphics.native.lock();
         let memory = native.memories.get_mut(&id).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "GraphicsSupervisor 423 with the unknown native memory {id}"
-            ))
+            Error::Unsupported(format!("{call} with the unknown native memory {id}"))
         })?;
         memory.address = Some(address);
         if memory.size == 0 {
             memory.size = size;
         }
         drop(native);
-        undocumented(context, "GraphicsSupervisor 423", Vec::new())
+        undocumented(context, call, Vec::new())
     }
 
     /// Command 429 (CreateNativeImage in Lichii): takes the preference of an
@@ -551,6 +785,113 @@ impl GraphicsSupervisor {
         })?;
         drop(native);
         undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
+    }
+
+    /// Command 911 (CreateDecoderImage in Lichii, InitializeDecoderImagePool
+    /// in Eglantine): takes the preference of
+    /// a decoder image (16 u32s, as command 991), a u32 count at 0x40 and
+    /// the u32 ID of a native memory at 0x44, and gives the u32 ID of the
+    /// first of `count` decoder images, whose IDs follow it (nx2_gsv.h).
+    /// The null GPU draws nothing, so Smac keeps only the IDs, as for
+    /// command 429.
+    fn command_911(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 911";
+        let layout = DecoderLayout::of(CALL, request)?;
+        let count = tipc_word(CALL, request, 16)?.max(1);
+        let memory = tipc_word(CALL, request, 17)?;
+        let mut native = self.graphics.native.lock();
+        if !native.memories.contains_key(&memory) {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown native memory {memory}"
+            )));
+        }
+        let id = native.next_image.max(1);
+        native.next_image = id.checked_add(count).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{CALL} with {count} images, more than the IDs after {id}"
+            ))
+        })?;
+        for index in 0..count {
+            let offset = layout.size * u64::from(index);
+            native
+                .decoder_images
+                .insert(id + index, DecoderImage { layout, offset });
+        }
+        drop(native);
+        undocumented(context, CALL, id.to_le_bytes().to_vec())
+    }
+
+    /// Command 912 (DestroyDecoderImage in Lichii, FinalizeDecoderImagePool
+    /// in Eglantine): takes the u32 ID of a decoder image and forgets it
+    /// (nx2_gsv.h, DestroyNativeImage).
+    fn command_912(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 912";
+        let id = tipc_word(CALL, request, 0)?;
+        if self
+            .graphics
+            .native
+            .lock()
+            .decoder_images
+            .remove(&id)
+            .is_none()
+        {
+            return Err(Error::Unsupported(format!(
+                "{CALL} with the unknown decoder image {id}"
+            )));
+        }
+        undocumented(context, CALL, Vec::new())
+    }
+
+    /// Command 961 (GetCpuUserImageDescriptor in Lichii and Eglantine): takes
+    /// the u32 ID of a
+    /// decoder image, and gives the 128-byte CpuUserImageDescriptor with
+    /// which the SDK copies the image out (nx2_gsv.h): the kind at 0 (8
+    /// RGBA, 9 BGRA, 10 NV12), the offset of the plane in the native memory
+    /// at 8 and its pitch at 0x10, and for NV12 those of the chroma plane at
+    /// 0x18 and 0x20. Lichii and Eglantine give zeros for an image that is
+    /// not a decoder image; Smac gives an error.
+    fn command_961(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "GraphicsSupervisor 961";
+        let id = tipc_word(CALL, request, 0)?;
+        let image = self
+            .graphics
+            .native
+            .lock()
+            .decoder_images
+            .get(&id)
+            .copied()
+            .ok_or_else(|| {
+                Error::Unsupported(format!("{CALL} with the unknown decoder image {id}"))
+            })?;
+        let layout = image.layout;
+        let mut words = [0u32; 32];
+        words[0] = if layout.nv12 {
+            0xa
+        } else if layout.bgra {
+            0x9
+        } else {
+            0x8
+        };
+        words[2] = image.offset as u32;
+        words[4] = layout.pitch as u32;
+        if layout.nv12 {
+            words[6] = (image.offset + layout.chroma_offset) as u32;
+            words[8] = layout.pitch as u32;
+        }
+        let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        undocumented(context, CALL, data)
     }
 
     /// Command 315 (CreateNativeWindowAliasImagePool in Lichii): takes the
@@ -732,9 +1073,79 @@ impl Service for GraphicsSupervisor {
             handler: GraphicsSupervisor::no_output,
         },
         Command {
+            id: 112,
+            name: "DestroyNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_112,
+        },
+        Command {
+            id: 114,
+            name: "BindNativeMemory (Lichii's name)",
+            handler: GraphicsSupervisor::command_114,
+        },
+        Command {
             id: 202,
             name: "OpenSyncptSession (Lichii's name)",
             handler: GraphicsSupervisor::command_202,
+        },
+        Command {
+            id: 911,
+            name: "CreateDecoderImage (Lichii's name)",
+            handler: GraphicsSupervisor::command_911,
+        },
+        Command {
+            id: 912,
+            name: "DestroyDecoderImage (Lichii's name)",
+            handler: GraphicsSupervisor::command_912,
+        },
+        Command {
+            id: 961,
+            name: "GetCpuImageDescriptor (Lichii's name)",
+            handler: GraphicsSupervisor::command_961,
+        },
+        Command {
+            id: 991,
+            name: "CalculateDecoderImagePoolBuffer (Lichii's name)",
+            handler: GraphicsSupervisor::command_991,
+        },
+        Command {
+            id: 901,
+            name: "VideoInitialize (Lichii's guess)",
+            handler: GraphicsSupervisor::command_901,
+        },
+        Command {
+            id: 902,
+            name: "OpenVideoDecoderSession (Lichii's guess)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 903,
+            name: "VideoFinalize (Lichii's guess)",
+            handler: GraphicsSupervisor::command_903,
+        },
+        Command {
+            id: 905,
+            name: "OpenVideoDecoderSessionWithFlag (Lichii's name)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 906,
+            name: "OpenVideoDecoderSessionWithVersion (Lichii's name)",
+            handler: GraphicsSupervisor::open_video_session,
+        },
+        Command {
+            id: 1001,
+            name: "Unknown1001",
+            handler: GraphicsSupervisor::command_1001,
+        },
+        Command {
+            id: 1002,
+            name: "Unknown1002",
+            handler: GraphicsSupervisor::command_1002,
+        },
+        Command {
+            id: 1003,
+            name: "DestroyVideoEncoderContext (Eglantine's name)",
+            handler: GraphicsSupervisor::command_1003,
         },
         Command {
             id: 204,
@@ -888,6 +1299,17 @@ fn give_session(
     })
 }
 
+/// Input word `index` of a TIPC request of `call` without buffers: TIPC
+/// word `index + 2` in Lichii's numbering.
+fn tipc_word(call: &str, request: &Request, index: usize) -> Result<u32, Error> {
+    request
+        .bytes::<4>(index * 4)
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| {
+            Error::Unsupported(format!("{call} with {} bytes of input", request.data.len()))
+        })
+}
+
 /// The handshake of the TIPC sessions of the Switch 2 graphics (command 0):
 /// a u64 token, which the reply gives back. Lichii says that newer SDKs
 /// send it first and stop unless the reply has the token (nx2_gsv.h,
@@ -905,7 +1327,11 @@ fn handshake(context: &mut dyn Context, request: &Request, session: &str) -> Res
 /// The TIPC session of the sync points of the GPU, from GraphicsSupervisor
 /// 202. Its commands have no public documentation; Lichii describes them
 /// (nx2_gsv.h, INx2SyncptSession).
-pub struct SyncptSession;
+pub struct SyncptSession {
+    graphics: Graphics,
+    /// The event of each slot, which its first use creates.
+    events: BTreeMap<u32, EventId>,
+}
 
 /// The number of sync points that Lichii gives (GetCount, "returning 32").
 const SYNCPT_COUNT: u32 = 32;
@@ -923,6 +1349,93 @@ impl SyncptSession {
             "SyncptSession 1",
             SYNCPT_COUNT.to_le_bytes().to_vec(),
         )
+    }
+
+    /// The event of `slot`.
+    fn slot_event(&mut self, context: &mut dyn Context, slot: u32) -> EventId {
+        *self
+            .events
+            .entry(slot)
+            .or_insert_with(|| context.create_event())
+    }
+
+    /// Command 22 (GetSlotEvent in Lichii, a guess): takes a u32 slot, and
+    /// gives a copy handle to the event of the slot, which NVN waits for
+    /// (nx2_gsv.h, INx2SyncptSession; Eglantine gives the same).
+    fn command_22(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let slot = tipc_word("SyncptSession 22", request, 0)?;
+        let event = self.slot_event(context, slot);
+        context.warn(
+            "SyncptSession 22 has no public documentation of its arguments and output; Smac \
+             gives the event of the slot, as Lichii and Eglantine do"
+                .to_string(),
+        );
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// Command 201 (RequestSlotEvent in Lichii, a guess): takes a u32
+    /// slot, a u32 counter (the bitwise NOT of a sync point), a u64 value
+    /// and a u32 mode. It clears the event of the slot, and the GPU task
+    /// signals it once the sync point reaches the low 32 bits of the value,
+    /// as Lichii and Eglantine do for both modes (nx2_gsv.h,
+    /// RequestSlotEvent). A sync point that Smac does not have signals it
+    /// at once, as in both.
+    fn command_201(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "SyncptSession 201";
+        let slot = tipc_word(CALL, request, 0)?;
+        let syncpoint = !tipc_word(CALL, request, 1)?;
+        let value = tipc_word(CALL, request, 2)?;
+        let event = self.slot_event(context, slot);
+        context.warn(format!(
+            "{CALL} has no public documentation of its arguments and output; Smac signals the \
+             event of the slot when the sync point reaches the value, as Lichii and Eglantine do"
+        ));
+        let mut waits = self.graphics.slot_waits.lock();
+        waits.retain(|wait| wait.event != event);
+        context.clear_event(event);
+        if syncpoint as usize >= SYNCPOINT_COUNT
+            || self.graphics.syncpoints.reached(syncpoint, value)
+        {
+            context.signal_event(event);
+        } else {
+            waits.push(SlotWait {
+                event,
+                syncpoint,
+                value,
+            });
+        }
+        Ok(Reply::default())
+    }
+
+    /// Command 202 (CancelSlotEvent in Lichii, a guess): takes a u32 slot,
+    /// ends its request, and signals its event, as Lichii and Eglantine do:
+    /// the SDK waits for the event after a cancel (nx2_gsv.h,
+    /// CancelSlotEvent).
+    fn command_202(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "SyncptSession 202";
+        let slot = tipc_word(CALL, request, 0)?;
+        let event = self.slot_event(context, slot);
+        context.warn(format!(
+            "{CALL} has no public documentation of its arguments and output; Smac ends the \
+             request of the slot and signals its event, as Lichii and Eglantine do"
+        ));
+        self.graphics
+            .slot_waits
+            .lock()
+            .retain(|wait| wait.event != event);
+        context.signal_event(event);
+        Ok(Reply::default())
     }
 
     /// Command 21: Lichii gives its zeroed reply, for "firmware commands
@@ -949,6 +1462,380 @@ impl Service for SyncptSession {
             id: 21,
             name: "Unknown21",
             handler: SyncptSession::command_21,
+        },
+        Command {
+            id: 22,
+            name: "GetSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_22,
+        },
+        Command {
+            id: 201,
+            name: "RequestSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_201,
+        },
+        Command {
+            id: 202,
+            name: "CancelSlotEvent (Lichii's guess)",
+            handler: SyncptSession::command_202,
+        },
+    ];
+    const TIPC: bool = true;
+}
+
+/// A TIPC session of the video decoder, from GraphicsSupervisor 902, 905,
+/// 906 or 1002, or from command 1 of another video session. Its commands
+/// have no public documentation; Lichii and Eglantine describe them
+/// (nx2_gsv.h, INx2VideoSession), and Smac follows the word layouts of
+/// Eglantine. Smac decodes no video: each input gives at once a frame with
+/// no picture, which goes to the next output image that the client hands
+/// out, and the image keeps its contents. One sync point counts the frames:
+/// each image that the client hands out gets the next fence value, which
+/// completes when a frame goes into the image, as in Lichii and Eglantine
+/// (HandOut).
+pub struct VideoSession {
+    graphics: Graphics,
+    /// The event that tells the client that the decoder takes input.
+    event: Option<EventId>,
+    /// The size of the frames, from Configure.
+    width: u32,
+    height: u32,
+    /// The sync point of the frames, which the first image allocates.
+    syncpoint: Option<u32>,
+    /// The output images that the client handed out, which wait for frames.
+    free: VecDeque<u32>,
+    /// The frames that wait for an image: their presentation times in
+    /// microseconds, and true for the end of the stream.
+    decoded: VecDeque<(u64, bool)>,
+    /// The finished outputs, which command 213 gives in order.
+    outputs: VecDeque<[u32; 16]>,
+    /// The number of inputs.
+    submitted: u64,
+}
+
+impl VideoSession {
+    fn new(graphics: Graphics) -> VideoSession {
+        VideoSession {
+            graphics,
+            event: None,
+            width: 0,
+            height: 0,
+            syncpoint: None,
+            free: VecDeque::new(),
+            decoded: VecDeque::new(),
+            outputs: VecDeque::new(),
+            submitted: 0,
+        }
+    }
+
+    /// Command 1 (CreateVideoDecoderService in Lichii): a copy handle to a
+    /// new video session.
+    fn command_1(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        give_session(
+            context,
+            "VideoSession 1",
+            "a video decoder service session",
+            Box::new(VideoSession::new(self.graphics.clone())),
+        )
+    }
+
+    /// Puts the frames that wait into the images that wait, in order, and
+    /// completes the fence of each image.
+    fn fill(&mut self) {
+        let Some(syncpoint) = self.syncpoint else {
+            return;
+        };
+        while !self.free.is_empty() && !self.decoded.is_empty() {
+            let image = self.free.pop_front().unwrap();
+            let (pts, end) = self.decoded.pop_front().unwrap();
+            // Eglantine GetOutputInfo: the image, the width and the height
+            // twice, 0, the time in nanoseconds, the end flag, then zeros.
+            let pts = pts.wrapping_mul(1000);
+            let mut words = [0; 16];
+            words[..9].copy_from_slice(&[
+                image,
+                self.width,
+                self.height,
+                self.width,
+                self.height,
+                0,
+                pts as u32,
+                (pts >> 32) as u32,
+                u32::from(end),
+            ]);
+            self.outputs.push_back(words);
+            self.graphics.syncpoints.complete(syncpoint, 1);
+        }
+    }
+
+    /// Completes the fences of all images that wait, with no frames
+    /// (Eglantine CompleteHandedFences).
+    fn complete_handed_fences(&mut self) {
+        if let Some(syncpoint) = self.syncpoint {
+            let waiting = self.free.len() as u32;
+            self.free.clear();
+            self.graphics.syncpoints.complete(syncpoint, waiting);
+        }
+    }
+
+    /// Hands out the output image of `call` for the next frame, and gives
+    /// the NativeSyncHandle words of its fence: the bitwise NOT of the sync
+    /// point, 0, the value and 0 (Eglantine HandOut).
+    fn hand_out(&mut self, call: &str, request: &Request) -> Result<Reply, Error> {
+        let image = tipc_word(call, request, 0)?;
+        let syncpoint = match self.syncpoint {
+            Some(syncpoint) => syncpoint,
+            None => {
+                let syncpoint = self.graphics.syncpoints.allocate().ok_or_else(|| {
+                    Error::Unsupported(format!("{call} with all sync points in use"))
+                })?;
+                self.syncpoint = Some(syncpoint);
+                syncpoint
+            }
+        };
+        let value = self.graphics.syncpoints.submit(syncpoint, 1);
+        self.free.retain(|&free| free != image);
+        self.free.push_back(image);
+        self.fill();
+        let mut data = Vec::new();
+        for word in [!syncpoint, 0, value, 0] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
+    /// Warns that `call` has no public documentation, and that Smac does
+    /// `what`.
+    fn warn(context: &mut dyn Context, call: &str, what: &str) {
+        context.warn(format!(
+            "{call} has no public documentation of its arguments and output; Smac {what}, as \
+             Lichii and Eglantine do"
+        ));
+    }
+
+    /// Command 3 (GetEvent in Lichii): a copy handle to the event that
+    /// tells the client that the decoder takes input. The decoder of Smac
+    /// always takes input, so the event is signaled now and after each
+    /// input (Eglantine signals it every 4 ms while there is room).
+    fn command_3(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(context, "VideoSession 3", "gives the input event, signaled");
+        let event = *self.event.get_or_insert_with(|| context.create_event());
+        context.signal_event(event);
+        Ok(Reply {
+            copy_handles: vec![context.event_handle(event)?],
+            ..Reply::default()
+        })
+    }
+
+    /// Commands 6 (Start), 8 (Flush) and 207 (Stop). Flush and Stop drop the
+    /// frames that wait for images; Stop also completes the fences of the
+    /// images that wait, as Eglantine does (Flush).
+    fn control(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(context, &call, "starts, flushes or stops the decoder");
+        if request.command != 6 {
+            self.decoded.clear();
+        }
+        if request.command == 207 {
+            self.complete_handed_fences();
+        }
+        if let Some(event) = self.event {
+            context.signal_event(event);
+        }
+        Ok(Reply::default())
+    }
+
+    /// Command 101 (Configure in Lichii): takes the name of the codec in a
+    /// buffer, then the u32 width, height and frame rate. Smac keeps the
+    /// size.
+    fn command_101(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "VideoSession 101";
+        Self::warn(context, CALL, "keeps the size of the frames");
+        self.width = tipc_word(CALL, request, 0)?;
+        self.height = tipc_word(CALL, request, 1)?;
+        Ok(Reply::default())
+    }
+
+    /// Commands 109 and 400 (SubmitInputBuffer in Lichii): take the
+    /// compressed frame in a buffer, then the u64 presentation time in
+    /// microseconds and an end flag in the low byte of the next word
+    /// (Eglantine SubmitInput), and give the u64 count of inputs. Each
+    /// input gives a frame with no picture.
+    fn submit(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(
+            context,
+            &call,
+            "takes the input and gives a frame with no picture",
+        );
+        let pts = u64::from(tipc_word(&call, request, 0)?)
+            | u64::from(tipc_word(&call, request, 1)?) << 32;
+        let end = tipc_word(&call, request, 2)? & 0xff != 0;
+        self.decoded.push_back((pts, end));
+        self.fill();
+        self.submitted += 1;
+        if let Some(event) = self.event {
+            context.signal_event(event);
+        }
+        Ok(Reply {
+            data: self.submitted.to_le_bytes().to_vec(),
+            ..Reply::default()
+        })
+    }
+
+    /// Command 115 (Finalize in Lichii): completes the fences of the images
+    /// that wait (Eglantine Finalize).
+    fn command_115(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(
+            context,
+            "VideoSession 115",
+            "completes the fences of the images",
+        );
+        self.complete_handed_fences();
+        Ok(Reply::default())
+    }
+
+    /// Command 212 (UnregisterBuffer in Lichii): takes a u32 image, which no
+    /// longer waits for a frame.
+    fn command_212(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        const CALL: &str = "VideoSession 212";
+        Self::warn(context, CALL, "forgets the image");
+        let image = tipc_word(CALL, request, 0)?;
+        self.free.retain(|&free| free != image);
+        Ok(Reply::default())
+    }
+
+    /// Command 213 (GetOutputInfo in Lichii): the next finished output, 16
+    /// words, or the Result 0x1c286f that the client's acquire uses for an
+    /// empty ring, as Eglantine gives it.
+    fn command_213(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        Self::warn(context, "VideoSession 213", "gives the next frame");
+        const RESULT_NO_OUTPUT: u32 = 0x1c286f;
+        let Some(words) = self.outputs.pop_front() else {
+            return Ok(Reply::with_result(RESULT_NO_OUTPUT));
+        };
+        let mut data = Vec::new();
+        for word in words {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(Reply {
+            data,
+            ..Reply::default()
+        })
+    }
+
+    /// Commands 311 (RegisterBuffer in Lichii) and 314 (ReleaseBuffer):
+    /// take a u32 image (314 also the fence of the client's last use, which
+    /// the null GPU has completed), and hand it out for the next frame.
+    fn image(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let call = format!("VideoSession {}", request.command);
+        Self::warn(context, &call, "hands out the image for the next frame");
+        self.hand_out(&call, request)
+    }
+}
+
+impl VideoSession {
+    /// Commands 200, 201, 202 and 210 (initializations in Lichii and
+    /// Eglantine): success without output (nx2_gsv.h, Succeed).
+    fn initialize(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        undocumented(
+            context,
+            &format!("VideoSession {}", request.command),
+            Vec::new(),
+        )
+    }
+}
+
+/// An initialization command of the video session, `id` and `name`.
+const fn video_initialize(id: u32, name: &'static str) -> Command<VideoSession> {
+    Command {
+        id,
+        name,
+        handler: VideoSession::initialize,
+    }
+}
+
+impl Service for VideoSession {
+    const NAME: &'static str = "VideoSession";
+    const COMMANDS: &'static [Command<Self>] = &[
+        Command {
+            id: 1,
+            name: "CreateVideoDecoderService (Lichii's name)",
+            handler: VideoSession::command_1,
+        },
+        video_initialize(200, "Initialize (Lichii's name)"),
+        video_initialize(201, "InitializeWithFlag (Lichii's name)"),
+        video_initialize(202, "InitializeWithFlagAndValue (Lichii's name)"),
+        video_initialize(210, "Unknown210"),
+        Command {
+            id: 3,
+            name: "GetEvent (Lichii's name)",
+            handler: VideoSession::command_3,
+        },
+        Command {
+            id: 6,
+            name: "Start (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 8,
+            name: "Flush (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 101,
+            name: "Configure (Lichii's name)",
+            handler: VideoSession::command_101,
+        },
+        Command {
+            id: 109,
+            name: "SubmitInputBuffer (Lichii's name)",
+            handler: VideoSession::submit,
+        },
+        Command {
+            id: 115,
+            name: "Finalize (Lichii's name)",
+            handler: VideoSession::command_115,
+        },
+        Command {
+            id: 207,
+            name: "Stop (Lichii's name)",
+            handler: VideoSession::control,
+        },
+        Command {
+            id: 212,
+            name: "UnregisterBuffer (Lichii's name)",
+            handler: VideoSession::command_212,
+        },
+        Command {
+            id: 213,
+            name: "GetOutputInfo (Lichii's name)",
+            handler: VideoSession::command_213,
+        },
+        Command {
+            id: 311,
+            name: "RegisterBuffer (Lichii's name)",
+            handler: VideoSession::image,
+        },
+        Command {
+            id: 314,
+            name: "ReleaseBuffer (Lichii's name)",
+            handler: VideoSession::image,
+        },
+        Command {
+            id: 400,
+            name: "SubmitInputBufferWithInfo (Lichii's name)",
+            handler: VideoSession::submit,
         },
     ];
     const TIPC: bool = true;
@@ -1293,6 +2180,37 @@ impl GpuSession {
         undocumented(context, "GpuSession 211", Vec::new())
     }
 
+    /// Command 212 (NormalModifyMemoryKind4K in Lichii): changes the kind
+    /// of GPU addresses, as a job of a slot. Lichii reads the u32 address
+    /// space, the u64 first and last GPU addresses at the offsets 4 and 12,
+    /// the u8 wanted kind at offset 20, the fallback kind at 24, a sync
+    /// flag at 28 and the u32 slot at offset 32; kinds do not matter to its
+    /// GPU, so it keeps the mapping, signals the event of the slot and
+    /// gives the wanted kind as the applied one (nx2_gsv.h, SubModifyKind).
+    /// Eglantine does the same, and so does Smac.
+    fn modify_memory_kind(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(kind), Some(slot)) = (
+            request.bytes::<4>(20).map(u32::from_le_bytes),
+            request.bytes::<4>(32).map(u32::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "GpuSession 212 with {} bytes of input, less than 0x24",
+                request.data.len()
+            )));
+        };
+        let event = self.event_of_id(context, slot, 212)?;
+        context.signal_event(event);
+        undocumented(
+            context,
+            "GpuSession 212",
+            (kind & 0xff).to_le_bytes().to_vec(),
+        )
+    }
+
     /// Command 213 (NormalUnmapGpuMemory4K in Lichii): unmaps GPU addresses,
     /// as a job of a slot. Lichii reads the u64 first and last GPU addresses
     /// at the offsets 4 and 12 of the input and the u32 slot at offset 0x18;
@@ -1613,6 +2531,11 @@ impl Service for GpuSession {
             handler: GpuSession::map_gpu_memory,
         },
         Command {
+            id: 212,
+            name: "NormalModifyMemoryKind4K (Lichii's name)",
+            handler: GpuSession::modify_memory_kind,
+        },
+        Command {
             id: 213,
             name: "NormalUnmapGpuMemory4K (Lichii's name)",
             handler: GpuSession::unmap_gpu_memory,
@@ -1649,7 +2572,76 @@ pub struct Vi2Session {
     vsync: Vsync,
     /// The native event of each slot, which the first use creates.
     native_events: [Option<EventId>; NATIVE_EVENTS],
+    /// The counter ticks of the last present of each timestamp recorder,
+    /// by the recorder number of the present minus 1.
+    recorded_ticks: [Option<u64>; 15],
+    /// The deadline of the last present (Lichii nx2_present_pacer.h,
+    /// Nx2PresentPacer).
+    last_deadline: Option<Instant>,
+    /// The deadline of the present that waits for it.
+    pending: Option<Instant>,
 }
+
+/// The deadline of the next present, after the present whose deadline was
+/// `last`, with `interval` between presents: the last deadline plus the
+/// interval, or now for the first present and for a present more than one
+/// interval late (Lichii nx2_present_pacer.h, Nx2PresentPacer::Advance).
+fn present_deadline(last: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match last {
+        Some(last) if now <= last + interval + interval => last + interval,
+        _ => now,
+    }
+}
+
+/// The time between presents for the timing word of a present (word 12):
+/// the swap interval in bits 31:16, from 1 to 4 vertical blanks, at the
+/// refresh rate in bits 15:0, from 30 to 240 Hz, else 60 Hz (Lichii
+/// nx2_gsv.h, PresentInterval).
+fn present_interval(timing: u32) -> Duration {
+    let swap_interval = (timing >> 16).clamp(1, 4);
+    let refresh_rate = match timing & 0xffff {
+        rate @ 30..=240 => rate,
+        _ => 60,
+    };
+    Duration::from_nanos(1_000_000_000 * u64::from(swap_interval) / u64::from(refresh_rate))
+}
+
+/// The bytes of the u32 `values`, in order.
+fn words(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// The buffer slots that Lichii gives back after a present or a cancel:
+/// slots 0 to 14 (nx2_gsv.h, PresentClientBuffer and CancelClientBuffer).
+const AVAILABLE_SLOTS: u64 = 0x7fff;
+
+/// The refresh rate of the display in Hz (Lichii nx2_gsv.h,
+/// QueryDisplayRefreshRate).
+const REFRESH_RATE: u32 = 60;
+
+/// The SDR output of Lichii without a monitor with HDR: the peak luminance
+/// of 300 nits, "the Switch 2 HDR calibration's starting value", and the
+/// paper white of (300 * 2 + 2) / 3 = 200 nits (common/display_hdr.cpp,
+/// ResolveHdrOutput).
+const SDR_OUTPUT_FORMAT: u32 = 1;
+const PEAK_LUMINANCE: u32 = 300;
+const PAPER_WHITE: u32 = 200;
+
+/// The buffer resolution mode of the default display when the console is
+/// docked (Lichii nx2_gsv.h, GetBufferMaxResolution: 4 docked, 2 handheld).
+/// Smac's console is docked, as Eden's is by default.
+const DOCKED_MAX_RESOLUTION_MODE: u64 = 4;
+
+/// The u64 name of the default display: "default" (Lichii nx2_gsv.h,
+/// GetBufferMaxResolution).
+const DEFAULT_DISPLAY: u64 = 0x0074_6c75_6166_6564;
+
+/// The result of GetBufferMaxResolution for another display: module VI
+/// (114), description 7 (Lichii nx2_gsv.h).
+const RESULT_VI_7: u32 = 7 << 9 | 114;
 
 /// The number of native event slots of a vi2 session (Lichii nx2_gsv.h,
 /// m_native_events).
@@ -1779,6 +2771,232 @@ impl Vi2Session {
         undocumented(context, "Vi2Session 261", Vec::new())
     }
 
+    /// Commands 263, 265, 267, 269 and 271 (Bind...Event in Lichii: display
+    /// refresh rate, HDR status, HDR paper white, buffer max resolution and
+    /// mode capability): take a u64 display name and a u32 slot. Lichii
+    /// takes the slot off the vertical sync and fires it once, so the game
+    /// reads the current state (nx2_gsv.h, BindChange). The display of Smac
+    /// does not change, so the slot fires only that once.
+    fn bind_change(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let event = self.slot_event(request)?;
+        self.vsync.remove(event);
+        context.signal_event(event);
+        undocumented(
+            context,
+            &format!("Vi2Session {}", request.command),
+            Vec::new(),
+        )
+    }
+
+    /// Commands 262 to 272, even (Unbind...Event in Lichii): take a u64
+    /// display name and a u32 slot, and take the slot off its source
+    /// (nx2_gsv.h, UnbindNativeEvent).
+    fn unbind(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
+        let event = self.slot_event(request)?;
+        self.vsync.remove(event);
+        undocumented(
+            context,
+            &format!("Vi2Session {}", request.command),
+            Vec::new(),
+        )
+    }
+
+    /// The event of the slot at offset 8 of the input of the bind commands.
+    fn slot_event(&self, request: &Request) -> Result<EventId, Error> {
+        let slot = request
+            .bytes::<4>(8)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session {} with {} bytes of input, not 12",
+                    request.command,
+                    request.data.len()
+                ))
+            })?;
+        self.native_event(request.command, slot)
+    }
+
+    /// Command 103 (QueryDisplayRefreshRate in Lichii): a u32 refresh rate
+    /// and a u32 of 0 (nx2_gsv.h).
+    fn query_refresh_rate(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented(context, "Vi2Session 103", words(&[REFRESH_RATE, 0]))
+    }
+
+    /// Command 104 (QueryDisplayHdrStatus in Lichii): a u64 output format
+    /// (1 SDR) and the u16 peak luminance in a u32 (nx2_gsv.h). Eglantine
+    /// gives a peak luminance of 400.
+    fn query_hdr_status(&mut self, context: &mut dyn Context, _: &Request) -> Result<Reply, Error> {
+        undocumented_from(
+            context,
+            "Vi2Session 104",
+            words(&[SDR_OUTPUT_FORMAT, 0, PEAK_LUMINANCE]),
+            "Lichii",
+        )
+    }
+
+    /// Command 105 (QueryDisplayHdrPaperWhite in Lichii): the u32 paper
+    /// white in nits (nx2_gsv.h). Eglantine gives 203.
+    fn query_hdr_paper_white(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        undocumented_from(
+            context,
+            "Vi2Session 105",
+            PAPER_WHITE.to_le_bytes().to_vec(),
+            "Lichii",
+        )
+    }
+
+    /// Command 106 (GetBufferMaxResolution in Lichii): takes a u64 display
+    /// name and gives the u64 resolution mode of the default display, or
+    /// the result VI 7 for another name (nx2_gsv.h).
+    fn get_buffer_max_resolution(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let name = u64_input(request, "Vi2Session 106")?;
+        if name != DEFAULT_DISPLAY {
+            context.warn(format!(
+                "Vi2Session 106 of the display {name:#x}: Smac gives the result {RESULT_VI_7:#x}, as \
+                 Lichii does"
+            ));
+            return Ok(Reply::with_result(RESULT_VI_7));
+        }
+        undocumented(
+            context,
+            "Vi2Session 106",
+            DOCKED_MAX_RESOLUTION_MODE.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Command 53 (GetRecordedTimestamps in Lichii): takes a u32 recorder,
+    /// a u64 mask of checkpoints and a u64 count, and writes the counter
+    /// ticks of the last present of the recorder once for each checkpoint,
+    /// at most the count, to the receive buffer; it gives the u32 size that
+    /// it wrote and two u32 of 0, or 0, 0 and 1 for a recorder without a
+    /// present (nx2_gsv.h).
+    fn get_recorded_timestamps(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let (Some(recorder), Some(checkpoints), Some(count)) = (
+            request.bytes::<4>(0).map(u32::from_le_bytes),
+            request.bytes::<8>(4).map(u64::from_le_bytes),
+            request.bytes::<8>(12).map(u64::from_le_bytes),
+        ) else {
+            return Err(Error::Unsupported(format!(
+                "Vi2Session 53 with {} bytes of input, less than 20",
+                request.data.len()
+            )));
+        };
+        let ticks = self
+            .recorded_ticks
+            .get(recorder as usize)
+            .copied()
+            .flatten();
+        let Some(ticks) = ticks else {
+            let data = [0_u32, 0, 1].iter().flat_map(|word| word.to_le_bytes());
+            return undocumented_from(context, "Vi2Session 53", data.collect(), "Lichii");
+        };
+        let copies = u64::from((checkpoints & 0x1f).count_ones()).min(count) as usize;
+        let mut bytes: Vec<u8> = std::iter::repeat_n(ticks.to_le_bytes(), copies)
+            .flatten()
+            .collect();
+        let buffer = request.receives.first().copied();
+        let size = bytes
+            .len()
+            .min(buffer.map_or(0, |buffer| buffer.size as usize));
+        bytes.truncate(size);
+        if let Some(buffer) = buffer.filter(|_| size > 0) {
+            context.write(buffer.address, &bytes)?;
+        }
+        undocumented_from(
+            context,
+            "Vi2Session 53",
+            words(&[size as u32, 0, 0]),
+            "Lichii",
+        )
+    }
+
+    /// Command 228 (CancelClientBuffer in Lichii): the u64 available slots
+    /// and four u32 of 0 (nx2_gsv.h).
+    fn cancel_client_buffer(
+        &mut self,
+        context: &mut dyn Context,
+        _: &Request,
+    ) -> Result<Reply, Error> {
+        let mut data = AVAILABLE_SLOTS.to_le_bytes().to_vec();
+        data.extend([0; 16]);
+        undocumented(context, "Vi2Session 228", data)
+    }
+
+    /// Command 229 (PresentClientBuffer in Lichii): presents an image. Lichii
+    /// reads the image at offset 12 of the input, the present interval at
+    /// offset 40, the timestamp recorder number in the low 4 bits of
+    /// offset 64, and the fence (the sync point ID inverted at offset 80,
+    /// the value at offset 88); it waits for the fence, draws the image,
+    /// waits for the vertical sync, notes the counter ticks for the
+    /// recorder, and gives the u64 available slots, a release fence (or 0)
+    /// and zeros (nx2_gsv.h, PresentClientBuffer). The null GPU draws
+    /// nothing: Smac notes the ticks and gives the slots with no release
+    /// fence at once.
+    fn present_client_buffer(
+        &mut self,
+        context: &mut dyn Context,
+        request: &Request,
+    ) -> Result<Reply, Error> {
+        let recorder = request
+            .bytes::<4>(64)
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "Vi2Session 229 with {} bytes of input, less than 0x5c",
+                    request.data.len()
+                ))
+            })?
+            & 0xf;
+        // The present waits for its vertical blank, as Lichii paces it
+        // (PaceToVblank): the null GPU completes the frame at once.
+        let now = Instant::now();
+        let deadline = match self.pending.take() {
+            Some(deadline) => deadline,
+            None => {
+                let timing = tipc_word("Vi2Session 229", request, 10)?;
+                let deadline = present_deadline(self.last_deadline, now, present_interval(timing));
+                self.last_deadline = Some(deadline);
+                deadline
+            }
+        };
+        if now < deadline {
+            self.pending = Some(deadline);
+            context.defer(Deferral {
+                until: Some(deadline),
+                events: Vec::new(),
+            })?;
+            return Ok(Reply::default());
+        }
+        if recorder != 0 {
+            let frequency = crate::console::Console::Switch2.counter_frequency() as u128;
+            let ticks = context.uptime().as_nanos() * frequency / 1_000_000_000;
+            self.recorded_ticks[recorder as usize - 1] = Some(ticks as u64);
+        }
+        let mut data = AVAILABLE_SLOTS.to_le_bytes().to_vec();
+        data.extend([0; 16]);
+        undocumented_from(context, "Vi2Session 229", data, "Lichii")
+    }
+
     /// Commands 1 and 3 (GetDisplayCount in Lichii, a guess): a u32 of 1,
     /// as Lichii gives (nx2_gsv.h, ReturnOne).
     fn return_one(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
@@ -1786,9 +3004,10 @@ impl Vi2Session {
         undocumented(context, &call, 1_u32.to_le_bytes().to_vec())
     }
 
-    /// Commands 51, 101, 111, 201, 251 and 301: Lichii gives its zeroed
-    /// reply, for "firmware commands
-    /// without a known meaning" (nx2_gsv.h, INx2Vi2Session).
+    /// Commands 13, 51, 101, 102, 107, 108, 111 to 113, 201, 202, 230 to
+    /// 232, 251, 252, 301, 302, 351 to 356, 358 and 359: Lichii gives its
+    /// zeroed reply, for "firmware commands without a known meaning"
+    /// (nx2_gsv.h, INx2Vi2Session).
     fn zeroed(&mut self, context: &mut dyn Context, request: &Request) -> Result<Reply, Error> {
         let call = format!("Vi2Session {}", request.command);
         undocumented(context, &call, vec![0; STUB_REPLY_ZEROED_SIZE])
@@ -1915,6 +3134,196 @@ impl Service for Vi2Session {
             handler: Vi2Session::bind_vsync,
         },
         Command {
+            id: 53,
+            name: "GetRecordedTimestamps (Lichii's name)",
+            handler: Vi2Session::get_recorded_timestamps,
+        },
+        Command {
+            id: 103,
+            name: "QueryDisplayRefreshRate (Lichii's name)",
+            handler: Vi2Session::query_refresh_rate,
+        },
+        Command {
+            id: 104,
+            name: "QueryDisplayHdrStatus (Lichii's name)",
+            handler: Vi2Session::query_hdr_status,
+        },
+        Command {
+            id: 105,
+            name: "QueryDisplayHdrPaperWhite (Lichii's name)",
+            handler: Vi2Session::query_hdr_paper_white,
+        },
+        Command {
+            id: 106,
+            name: "GetBufferMaxResolution (Lichii's name)",
+            handler: Vi2Session::get_buffer_max_resolution,
+        },
+        Command {
+            id: 228,
+            name: "CancelClientBuffer (Lichii's name)",
+            handler: Vi2Session::cancel_client_buffer,
+        },
+        Command {
+            id: 229,
+            name: "PresentClientBuffer (Lichii's name)",
+            handler: Vi2Session::present_client_buffer,
+        },
+        Command {
+            id: 263,
+            name: "BindDisplayRefreshRateEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 265,
+            name: "BindDisplayHdrStatusEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 267,
+            name: "BindDisplayHdrPaperWhiteEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 269,
+            name: "BindDisplayBufferMaxResolutionEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 271,
+            name: "BindDisplayModeCapabilityEvent (Lichii's name)",
+            handler: Vi2Session::bind_change,
+        },
+        Command {
+            id: 262,
+            name: "UnbindDisplayVsyncEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 264,
+            name: "UnbindDisplayRefreshRateEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 266,
+            name: "UnbindDisplayHdrStatusEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 268,
+            name: "UnbindDisplayHdrPaperWhiteEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 270,
+            name: "UnbindDisplayBufferMaxResolutionEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 272,
+            name: "UnbindDisplayModeCapabilityEvent (Lichii's name)",
+            handler: Vi2Session::unbind,
+        },
+        Command {
+            id: 13,
+            name: "Unknown13",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 102,
+            name: "Unknown102",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 107,
+            name: "Unknown107",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 108,
+            name: "Unknown108",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 112,
+            name: "Unknown112",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 113,
+            name: "Unknown113",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 202,
+            name: "Unknown202",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 230,
+            name: "Unknown230",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 231,
+            name: "Unknown231",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 232,
+            name: "Unknown232",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 252,
+            name: "Unknown252",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 302,
+            name: "Unknown302",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 351,
+            name: "Unknown351",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 352,
+            name: "Unknown352",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 353,
+            name: "Unknown353",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 354,
+            name: "Unknown354",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 355,
+            name: "Unknown355",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 356,
+            name: "Unknown356",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 358,
+            name: "Unknown358",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
+            id: 359,
+            name: "Unknown359",
+            handler: Vi2Session::zeroed,
+        },
+        Command {
             id: 301,
             name: "Unknown301",
             handler: Vi2Session::zeroed,
@@ -1926,6 +3335,35 @@ impl Service for Vi2Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presents_wait_for_their_vertical_blank() {
+        // 60 Hz with a swap interval of 1, 30 Hz with 2, and 60 Hz for a
+        // rate out of range; a swap interval of 0 counts as 1.
+        assert_eq!(
+            present_interval(0x0001_003c),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            present_interval(0x0002_003c),
+            Duration::from_nanos(33_333_333)
+        );
+        assert_eq!(
+            present_interval(0x0001_0000),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            present_interval(0x0000_0078),
+            Duration::from_nanos(8_333_333)
+        );
+        let now = Instant::now();
+        let interval = Duration::from_millis(16);
+        assert_eq!(present_deadline(None, now, interval), now);
+        assert_eq!(present_deadline(Some(now), now, interval), now + interval);
+        // A present more than one interval late starts again from now.
+        let late = now + 3 * interval;
+        assert_eq!(present_deadline(Some(now), late, interval), late);
+    }
     use crate::kernel::RESULT_SUCCESS;
     use crate::service::Session;
     use crate::service::testing::{self, TestContext};
@@ -2248,6 +3686,120 @@ mod tests {
         Request { data, ..tipc(261) }
     }
 
+    /// A vi2 session whose native event of `slot` exists.
+    fn vi2_with_slot(slot: u32, context: &mut TestContext) -> (Vi2Session, Vsync) {
+        let vsync = Vsync::default();
+        let mut vi2 = Vi2Session::new(vsync.clone());
+        let acquire = Request {
+            data: slot.to_le_bytes().to_vec(),
+            ..tipc(31)
+        };
+        Session::invoke(&mut vi2, context, &acquire).unwrap();
+        (vi2, vsync)
+    }
+
+    fn with_display_slot(command: u32, slot: u32) -> Request {
+        Request {
+            data: bind(slot).data,
+            ..tipc(command)
+        }
+    }
+
+    /// A bind of a display change takes the slot off the vertical sync and
+    /// fires it once; an unbind takes it off and does not fire it.
+    #[test]
+    fn display_changes_fire_once_and_unbinds_take_the_slot_off() {
+        for (command, fires) in [(263, true), (271, true), (262, false), (272, false)] {
+            let mut context = TestContext::default();
+            let (mut vi2, vsync) = vi2_with_slot(3, &mut context);
+            let request = with_display_slot(command, 3);
+            let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+            assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+            assert!(vsync.lock().is_empty(), "{command}");
+            assert_eq!(context.events, [fires], "{command}");
+            // Command 31 and the bind or unbind.
+            assert_eq!(context.warnings.len(), 2);
+        }
+    }
+
+    /// The display queries give the values of Lichii; another display
+    /// than "default" gives the result VI 7.
+    #[test]
+    fn the_display_queries_give_the_values_of_lichii() {
+        let mut context = TestContext::default();
+        let mut vi2 = Vi2Session::default();
+        let mut query = |command: u32, data: Vec<u8>| {
+            let request = Request {
+                data,
+                ..tipc(command)
+            };
+            Session::invoke(&mut vi2, &mut context, &request).unwrap()
+        };
+        assert_eq!(query(103, Vec::new()).data, words(&[60, 0]));
+        assert_eq!(query(104, Vec::new()).data, words(&[1, 0, 300]));
+        assert_eq!(query(105, Vec::new()).data, words(&[200]));
+        let default = DEFAULT_DISPLAY.to_le_bytes().to_vec();
+        assert_eq!(query(106, default).data, 4_u64.to_le_bytes());
+        let other = query(106, 0x99_u64.to_le_bytes().to_vec());
+        assert_eq!(other, Reply::with_result(RESULT_VI_7));
+        let mut slots = 0x7fff_u64.to_le_bytes().to_vec();
+        slots.extend([0; 16]);
+        assert_eq!(query(228, Vec::new()).data, slots);
+        assert_eq!(query(13, Vec::new()).data, [0; STUB_REPLY_ZEROED_SIZE]);
+        assert_eq!(context.warnings.len(), 7);
+        for (warning, source) in context.warnings.iter().zip([
+            "Lichii and Eglantine do",
+            "Lichii does",
+            "Lichii does",
+            "Lichii and Eglantine do",
+            "Lichii does",
+        ]) {
+            assert!(warning.ends_with(source), "{warning}");
+        }
+    }
+
+    /// A present notes the counter ticks for its timestamp recorder, and
+    /// gives the available slots. GetRecordedTimestamps (53) then writes
+    /// the ticks once for each checkpoint, at most the count; a recorder
+    /// without a present gives 0, 0 and 1.
+    #[test]
+    fn presents_record_their_timestamps() {
+        let mut context = TestContext {
+            regions: vec![(0x1000, vec![0xaa; 0x20])],
+            uptime: Duration::from_secs(2),
+            ..TestContext::default()
+        };
+        let mut vi2 = Vi2Session::default();
+        let timestamps = |recorder: u32| {
+            let mut data = recorder.to_le_bytes().to_vec();
+            data.extend(0b111_u64.to_le_bytes());
+            data.extend(2_u64.to_le_bytes());
+            Request {
+                data,
+                receives: vec![crate::ipc::Buffer {
+                    address: 0x1000,
+                    size: 0x20,
+                }],
+                ..tipc(53)
+            }
+        };
+        let reply = Session::invoke(&mut vi2, &mut context, &timestamps(1)).unwrap();
+        assert_eq!(reply.data, words(&[0, 0, 1]));
+        let mut present = vec![0; 0x60];
+        present[64] = 2;
+        let request = Request {
+            data: present,
+            ..tipc(229)
+        };
+        let reply = Session::invoke(&mut vi2, &mut context, &request).unwrap();
+        assert_eq!(reply.data[..8], 0x7fff_u64.to_le_bytes());
+        let reply = Session::invoke(&mut vi2, &mut context, &timestamps(1)).unwrap();
+        assert_eq!(reply.data, words(&[16, 0, 0]));
+        let ticks = 62_500_000_u64.to_le_bytes();
+        assert_eq!(context.regions[0].1[..16], [ticks, ticks].concat());
+        assert_eq!(context.regions[0].1[16..], [0xaa; 16]);
+    }
+
     /// A slot with an event binds to the vertical sync.
     #[test]
     fn a_native_event_binds_to_the_vertical_sync() {
@@ -2331,6 +3883,204 @@ mod tests {
             error.to_string(),
             "unsupported: GpuSession 12 with ID 32, outside 0 to 31"
         );
+    }
+
+    /// A kind change job signals the event of its slot and gives the
+    /// wanted kind as the applied one.
+    #[test]
+    fn a_kind_change_job_completes() {
+        let mut context = TestContext::default();
+        let mut gpu = GpuSession::default();
+        let mut data = vec![0; 0x24];
+        data[20..24].copy_from_slice(&0x1fe_u32.to_le_bytes());
+        data[32..36].copy_from_slice(&5_u32.to_le_bytes());
+        let request = Request { data, ..tipc(212) };
+        let reply = Session::invoke(&mut gpu, &mut context, &request).unwrap();
+        assert_eq!(reply.data, 0xfe_u32.to_le_bytes());
+        assert_eq!(context.events, [true]);
+        assert_eq!(context.warnings.len(), 1);
+        let short = Request {
+            data: vec![0; 0x20],
+            ..tipc(212)
+        };
+        assert!(Session::invoke(&mut gpu, &mut context, &short).is_err());
+    }
+
+    /// Command 901 succeeds, and 902, 905 and 906 give video sessions,
+    /// whose command 1 gives another video session.
+    #[test]
+    fn the_supervisor_gives_video_sessions() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(901)).unwrap();
+        assert_eq!(reply, Reply::default());
+        for command in [902, 905, 906] {
+            let reply = Session::invoke(&mut supervisor, &mut context, &tipc(command)).unwrap();
+            assert_eq!(reply.copy_handles.len(), 1);
+            let video = context.objects.pop().unwrap();
+            assert_eq!(video.service_name(), "VideoSession");
+        }
+        let reply = Session::invoke(
+            &mut VideoSession::new(Graphics::default()),
+            &mut context,
+            &tipc(1),
+        )
+        .unwrap();
+        assert_eq!(reply.copy_handles.len(), 1);
+        assert_eq!(
+            context.objects.pop().unwrap().service_name(),
+            "VideoSession"
+        );
+        // The video encoder: 1001 before 1002, as 901 before 902.
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1001)).unwrap();
+        assert_eq!(reply, Reply::default());
+        Session::invoke(&mut supervisor, &mut context, &tipc(1002)).unwrap();
+        assert_eq!(
+            context.objects.pop().unwrap().service_name(),
+            "VideoSession"
+        );
+        assert_eq!(context.warnings.len(), 7);
+    }
+
+    /// A slot has one event. A request clears it, and the GPU task
+    /// signals it once the sync point reaches the value; a sync point that
+    /// Smac does not have signals it at once. A cancel ends the request and
+    /// signals the event.
+    #[test]
+    fn slot_events_follow_their_sync_points() {
+        let mut context = TestContext::default();
+        let graphics = Graphics::default();
+        let mut session = SyncptSession {
+            graphics: graphics.clone(),
+            events: BTreeMap::new(),
+        };
+        let call =
+            |session: &mut SyncptSession, context: &mut TestContext, words: &[u32], command| {
+                let request = Request {
+                    data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                    ..tipc(command)
+                };
+                Session::invoke(session, context, &request).unwrap()
+            };
+        for _ in 0..2 {
+            let reply = call(&mut session, &mut context, &[4], 22);
+            assert_eq!(reply.copy_handles, [testing::event_handle(EventId(0))]);
+        }
+        context.events[0] = true;
+        graphics.syncpoints.submit(5, 3);
+        call(&mut session, &mut context, &[4, !5, 3, 0, 0], 201);
+        assert_eq!(context.events, [false]);
+        graphics.syncpoints.complete(5, 2);
+        assert!(
+            graphics
+                .slot_waits
+                .take_reached(&graphics.syncpoints)
+                .is_empty()
+        );
+        graphics.syncpoints.complete(5, 1);
+        assert_eq!(
+            graphics.slot_waits.take_reached(&graphics.syncpoints),
+            [EventId(0)]
+        );
+        call(&mut session, &mut context, &[4, !0xffff, 3, 0, 0], 201);
+        assert_eq!(context.events, [true]);
+        graphics.syncpoints.submit(6, 3);
+        call(&mut session, &mut context, &[4, !6, 3, 0, 0], 201);
+        assert_eq!(context.events, [false]);
+        call(&mut session, &mut context, &[4], 202);
+        assert_eq!(context.events, [true]);
+        assert!(graphics.slot_waits.lock().is_empty());
+        assert_eq!(context.warnings.len(), 6);
+    }
+
+    /// The size of a pool of decoder images: NV12 has a chroma plane of
+    /// half the rows, RGBA8 has 4 bytes a pixel; pitches are 64-byte
+    /// aligned, rows come in blocks of 128, and a count of 0 is 1.
+    #[test]
+    fn decoder_image_pools_have_the_size_of_lichii() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut pool = |code: u32, width: u32, height: u32, count: u32| {
+            let mut words = [0_u32; 17];
+            words[1] = code;
+            words[2] = (width - 1) | (height - 1) << 16;
+            words[16] = count;
+            let request = Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(991)
+            };
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            let size = u64::from_le_bytes(reply.data[0..8].try_into().unwrap());
+            let alignment = u64::from_le_bytes(reply.data[8..16].try_into().unwrap());
+            assert_eq!(alignment, 0x2000);
+            size
+        };
+        assert_eq!(pool(1, 1920, 1080, 2), 1920 * (1152 + 640) * 2);
+        assert_eq!(pool(3, 100, 100, 0), 448 * 128);
+    }
+
+    /// The initializations of a video session succeed, each with a
+    /// warning.
+    #[test]
+    fn video_sessions_initialize() {
+        let mut context = TestContext::default();
+        for command in [200, 201, 202, 210] {
+            let reply = Session::invoke(
+                &mut VideoSession::new(Graphics::default()),
+                &mut context,
+                &tipc(command),
+            )
+            .unwrap();
+            assert_eq!(reply, Reply::default());
+        }
+        assert_eq!(context.warnings.len(), 4);
+    }
+
+    /// The null video decoder: each input gives a frame with no picture,
+    /// which goes into the next image that the client handed out and
+    /// completes the fence of the image. Stop completes the fences of the
+    /// images that still wait.
+    #[test]
+    fn the_null_video_decoder_gives_empty_frames() {
+        let mut context = TestContext::default();
+        let graphics = Graphics::default();
+        let mut video = VideoSession::new(graphics.clone());
+        let mut call = |command: u32, words: &[u32]| {
+            let request = Request {
+                data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ..tipc(command)
+            };
+            Session::invoke(&mut video, &mut context, &request).unwrap()
+        };
+        let u32s = |reply: &Reply| -> Vec<u32> {
+            reply
+                .data
+                .chunks(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect()
+        };
+        call(101, &[1920, 1080, 30]);
+        assert_eq!(call(3, &[]).copy_handles.len(), 1);
+        assert_eq!(call(213, &[]).result, 0x1c286f);
+        let fence = u32s(&call(311, &[7]));
+        let syncpoint = !fence[0];
+        assert_eq!(fence[1..], [0, 1, 0]);
+        assert!(!graphics.syncpoints.reached(syncpoint, 1));
+        assert_eq!(call(109, &[1000, 0, 0]).data, 1_u64.to_le_bytes());
+        assert!(graphics.syncpoints.reached(syncpoint, 1));
+        let output = u32s(&call(213, &[]));
+        assert_eq!(output[..9], [7, 1920, 1080, 1920, 1080, 0, 1_000_000, 0, 0]);
+        // A frame waits for an image; the release of image 7 takes it.
+        call(400, &[2000, 0, 1]);
+        assert_eq!(call(213, &[]).result, 0x1c286f);
+        assert_eq!(u32s(&call(314, &[7]))[2], 2);
+        let output = u32s(&call(213, &[]));
+        assert_eq!((output[0], output[6], output[8]), (7, 2_000_000, 1));
+        // An image that waits, then Stop.
+        assert_eq!(u32s(&call(311, &[8]))[2], 3);
+        assert!(!graphics.syncpoints.reached(syncpoint, 3));
+        call(207, &[]);
+        assert!(graphics.syncpoints.reached(syncpoint, 3));
     }
 
     /// The second session shares the events of the IDs.
@@ -2834,6 +4584,92 @@ mod tests {
         assert!(Session::invoke(&mut supervisor, &mut context, &size).is_err());
     }
 
+    /// A supervisor with native memory 1.
+    fn supervisor_with_memory(context: &mut TestContext) -> GraphicsSupervisor {
+        let mut supervisor = GraphicsSupervisor::default();
+        let mut data = vec![1, 0, 0, 0];
+        data.extend(0x10_0000_u64.to_le_bytes());
+        let request = Request { data, ..tipc(111) };
+        Session::invoke(&mut supervisor, context, &request).unwrap();
+        supervisor
+    }
+
+    /// A decoder image request of `count` images in native memory
+    /// `memory`.
+    fn decoder_images(command: u32, count: u32, memory: u32) -> Request {
+        let mut words = [0_u32; 18];
+        words[1] = 1;
+        words[2] = 1919 | 1079 << 16;
+        words[16] = count;
+        words[17] = memory;
+        Request {
+            data: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+            ..tipc(command)
+        }
+    }
+
+    /// Decoder images get the IDs of their pool: pools of 3 and 1 images
+    /// get the IDs 1 and 4. Unknown native memory gives an error.
+    #[test]
+    fn decoder_images_get_ids() {
+        let mut context = TestContext::default();
+        let mut supervisor = supervisor_with_memory(&mut context);
+        for (count, id) in [(3, 1_u32), (1, 4)] {
+            let request = decoder_images(911, count, 1);
+            let reply = Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+            assert_eq!(reply.data, id.to_le_bytes());
+        }
+        let unknown = decoder_images(911, 1, 2);
+        assert!(Session::invoke(&mut supervisor, &mut context, &unknown).is_err());
+    }
+
+    /// The CPU descriptor of a decoder image gives its kind, and the
+    /// offsets and pitches of its planes in the native memory; a destroyed
+    /// image has none.
+    #[test]
+    fn decoder_images_have_cpu_descriptors() {
+        let mut context = TestContext::default();
+        let mut supervisor = supervisor_with_memory(&mut context);
+        let request = decoder_images(911, 2, 1);
+        Session::invoke(&mut supervisor, &mut context, &request).unwrap();
+        let with_id = |command: u32, id: u32| Request {
+            data: id.to_le_bytes().to_vec(),
+            ..tipc(command)
+        };
+        let reply = Session::invoke(&mut supervisor, &mut context, &with_id(961, 2)).unwrap();
+        let words: Vec<u32> = reply
+            .data
+            .chunks(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let size = 1920 * (1152 + 640);
+        assert_eq!(words.len(), 32);
+        assert_eq!(
+            words[..10],
+            [0xa, 0, size, 0, 1920, 0, size + 1920 * 1152, 0, 1920, 0]
+        );
+        Session::invoke(&mut supervisor, &mut context, &with_id(912, 2)).unwrap();
+        for command in [961, 912] {
+            let error = Session::invoke(&mut supervisor, &mut context, &with_id(command, 2));
+            assert!(error.is_err(), "{command}");
+        }
+    }
+
+    /// The ends of the video decoder (903, Lichii alone) and encoder (1003,
+    /// Lichii and Eglantine) succeed with a warning that names their
+    /// sources.
+    #[test]
+    fn the_video_contexts_end() {
+        let mut context = TestContext::default();
+        let mut supervisor = GraphicsSupervisor::default();
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(903)).unwrap();
+        assert_eq!(reply, Reply::default());
+        let reply = Session::invoke(&mut supervisor, &mut context, &tipc(1003)).unwrap();
+        assert_eq!(reply.data, [0; STUB_REPLY_ZEROED_SIZE]);
+        assert!(context.warnings[0].ends_with("as Lichii does"));
+        assert!(context.warnings[1].ends_with("as Lichii and Eglantine do"));
+    }
+
     /// Native memory gets the IDs 1, 2 and so on.
     #[test]
     fn native_memory_gets_ids() {
@@ -2872,6 +4708,26 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported: GraphicsSupervisor 423 with the unknown native memory 3"
+        );
+        // Command 112 destroys memory 2, once.
+        let destroy = Request {
+            data: 2_u32.to_le_bytes().to_vec(),
+            ..tipc(112)
+        };
+        Session::invoke(&mut supervisor, &mut context, &destroy).unwrap();
+        assert!(!supervisor.graphics.native.lock().memories.contains_key(&2));
+        assert!(Session::invoke(&mut supervisor, &mut context, &destroy).is_err());
+        // Command 114 binds memory 1 with the input of 423 without its last
+        // 12 bytes.
+        let mut bind_114 = bind(1);
+        bind_114.data.truncate(0x14);
+        bind_114.command = 114;
+        bind_114.message_type = 16 + 114;
+        let reply = Session::invoke(&mut supervisor, &mut context, &bind_114).unwrap();
+        assert_eq!(reply, Reply::with_result(RESULT_SUCCESS));
+        assert_eq!(
+            supervisor.graphics.native.lock().memories[&1].address,
+            Some(0x20_0400_0000)
         );
         // Command 429: pools of 3 and 1 images get the IDs 1 and 4.
         let image = |count: u32, memory: u32| {

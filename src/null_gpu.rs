@@ -21,6 +21,11 @@
 //! It ignores all other methods: they set state, draw, compute or copy, and
 //! the null GPU does none of that, so memory that they write keeps its old
 //! bytes.
+//!
+//! It also runs the QMDs of AMPERE_COMPUTE_B (classes/compute/
+//! clc7c0qmd.h, QMD V03_00) for their releases, with their reductions
+//! (`Qmds`): a QMD completes without its shader when it is scheduled and its
+//! dependence count is 0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
 use crate::hv::Error;
+use crate::mme::{self, DataRam, MacroHost, Mme};
 use crate::syncpoint::SyncPoints;
 
 /// The guest memory of the null GPU, at guest virtual addresses, and its
@@ -36,6 +42,19 @@ pub trait GpuMemory {
     fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error>;
     fn warn(&mut self, text: String);
+    /// The time since the process started.
+    fn uptime(&self) -> std::time::Duration;
+}
+
+/// The frequency of GPU timestamps: 614.4 MHz, the GPU tick of Eden and
+/// Lichii (common/cpu_features.h, GPUTickFreq), which they keep for Switch
+/// 2 programs.
+const GPU_TICK_FREQUENCY: u64 = 614_400_000;
+
+/// The GPU timestamp of now, in ticks of `GPU_TICK_FREQUENCY` since the
+/// process started.
+fn gpu_timestamp(memory: &dyn GpuMemory) -> u64 {
+    crate::clock::ticks(memory.uptime(), GPU_TICK_FREQUENCY)
 }
 
 /// The method address of SET_OBJECT, in words.
@@ -78,6 +97,16 @@ const REPORT_SEMAPHORE_EXECUTE: u32 = 0x168 / 4;
 /// The inline-to-memory LAUNCH_DMA and SET_I2M_SEMAPHORE_A to _C of
 /// AMPERE_B and AMPERE_COMPUTE_B, in words.
 const I2M_LAUNCH_DMA: u32 = 0x1b0 / 4;
+/// The inline-to-memory transfer methods of AMPERE_B and AMPERE_COMPUTE_B
+/// (clc797.h and clc7c0.h): LINE_LENGTH_IN (bytes), LINE_COUNT,
+/// OFFSET_OUT_UPPER (16:0), OFFSET_OUT, PITCH_OUT and LOAD_INLINE_DATA, in
+/// words.
+const I2M_LINE_LENGTH_IN: u32 = 0x180 / 4;
+const I2M_LINE_COUNT: u32 = 0x184 / 4;
+const I2M_OFFSET_OUT_UPPER: u32 = 0x188 / 4;
+const I2M_OFFSET_OUT: u32 = 0x18c / 4;
+const I2M_PITCH_OUT: u32 = 0x190 / 4;
+const I2M_LOAD_INLINE_DATA: u32 = 0x1b4 / 4;
 const I2M_SEMAPHORE_A: u32 = 0x1dc / 4;
 const I2M_SEMAPHORE_B: u32 = 0x1e0 / 4;
 const I2M_SEMAPHORE_C: u32 = 0x1e4 / 4;
@@ -85,9 +114,111 @@ const I2M_SEMAPHORE_C: u32 = 0x1e4 / 4;
 /// The semaphore methods of AMPERE_DMA_COPY_B, in words.
 const DMA_SEMAPHORE_A: u32 = 0x240 / 4;
 const DMA_SEMAPHORE_B: u32 = 0x244 / 4;
+
+/// The data transfer methods of AMPERE_DMA_COPY_B (clc7b5.h), in words:
+/// OFFSET_IN_UPPER (OFFSET_IN_LOWER, OFFSET_OUT_UPPER, OFFSET_OUT_LOWER,
+/// PITCH_IN, PITCH_OUT, LINE_LENGTH_IN and LINE_COUNT follow),
+/// SET_REMAP_CONST_A (CONST_B and SET_REMAP_COMPONENTS follow),
+/// SET_DST_BLOCK_SIZE and SET_SRC_BLOCK_SIZE (WIDTH, HEIGHT, DEPTH, LAYER
+/// and the packed ORIGIN follow each), and SRC_ORIGIN_X (SRC_ORIGIN_Y,
+/// DST_ORIGIN_X and DST_ORIGIN_Y follow), which Mesa nvk uses from Pascal
+/// on.
+const DMA_OFFSET_IN_UPPER: u32 = 0x400 / 4;
+const DMA_REMAP_CONST_A: u32 = 0x700 / 4;
+const DMA_DST_BLOCK_SIZE: u32 = 0x70c / 4;
+const DMA_SRC_BLOCK_SIZE: u32 = 0x728 / 4;
+const DMA_SRC_ORIGIN_X: u32 = 0x744 / 4;
 const DMA_SEMAPHORE_PAYLOAD: u32 = 0x248 / 4;
 const DMA_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x24c / 4;
 const DMA_LAUNCH: u32 = 0x300 / 4;
+
+/// The QMD methods of AMPERE_COMPUTE_B, in words (clc7c0.h).
+const SET_QMD_VIRTUALIZATION_CONTROL: u32 = 0x29c / 4;
+const SEND_PCAS_A: u32 = 0x2b4 / 4;
+const SEND_PCAS_B: u32 = 0x2b8 / 4;
+const SEND_SIGNALING_PCAS_B: u32 = 0x2bc / 4;
+const SEND_SIGNALING_PCAS2_B: u32 = 0x2c0 / 4;
+const SET_INLINE_QMD_ADDRESS_A: u32 = 0x318 / 4;
+const SET_INLINE_QMD_ADDRESS_B: u32 = 0x31c / 4;
+/// LOAD_INLINE_QMD_DATA(0); LOAD_INLINE_QMD_DATA(i) is `i` words after it.
+const LOAD_INLINE_QMD_DATA: u32 = 0x320 / 4;
+/// LOAD_INLINE_QMD_DATA(63), the last word of an inline QMD.
+const LOAD_INLINE_QMD_DATA_LAST: u32 = LOAD_INLINE_QMD_DATA + QMD_WORDS as u32 - 1;
+
+/// The number of u32 words of a QMD V03_00: its last field is
+/// DEBUG_ID_LOWER, MW(2047:2016) (clc7c0qmd.h).
+const QMD_WORDS: usize = 64;
+const QMD_SIZE: usize = QMD_WORDS * 4;
+
+/// A field MW(hi:lo) of a QMD: bits `lo` to `hi` of the QMD as an array of
+/// u32 words (clc7c0qmd.h).
+#[derive(Clone, Copy, Debug)]
+struct Field {
+    hi: u32,
+    lo: u32,
+}
+
+const fn mw(hi: u32, lo: u32) -> Field {
+    Field { hi, lo }
+}
+
+/// Fields of QMD V03_00 (clc7c0qmd.h, NVC7C0_QMDV03_00_*).
+const IS_QUEUE: Field = mw(136, 136);
+const REQUIRE_SCHEDULING_PCAS: Field = mw(140, 140);
+const DEPENDENCE_COUNTER: Field = mw(157, 142);
+const DEPENDENT_QMD0_POINTER: Field = mw(511, 480);
+const DEPENDENT_QMD0_ENABLE: Field = mw(512, 512);
+const DEPENDENT_QMD0_ACTION: Field = mw(515, 513);
+const DEPENDENT_QMD1_ENABLE: Field = mw(517, 517);
+const QMD_VERSION: Field = mw(579, 576);
+const QMD_MAJOR_VERSION: Field = mw(583, 580);
+
+/// The values of DEPENDENT_QMD0_ACTION.
+const QMD_SCHEDULE: u32 = 1;
+const QMD_INVALIDATE_COPY_SCHEDULE: u32 = 3;
+const QMD_DECREMENT_DEPENDENCE: u32 = 4;
+
+/// The release slots of QMD V03_00, by name and first bit: RELEASE0 at
+/// MW(799:768), RELEASE1 at MW(927:896) and RELEASE2 at MW(1695:1664).
+/// Lichii says that NVN2 patches RELEASE2, in word 52, for the syncs from
+/// one queue to another (native_qmd.h, NativeQmdScheduler::ReleaseSlots;
+/// NX2_NOTES.md row 60).
+const RELEASE_SLOTS: [(&str, u32); 3] = [("RELEASE0", 768), ("RELEASE1", 896), ("RELEASE2", 1664)];
+
+/// The fields of a release slot, from the first bit of the slot: each slot
+/// has the fields of RELEASE0 at the same offsets.
+const RELEASE_ADDRESS_LOWER: Field = mw(31, 0);
+const RELEASE_ADDRESS_UPPER: Field = mw(39, 32);
+const RELEASE_MEMBAR_TYPE: Field = mw(51, 51);
+const RELEASE_REDUCTION_OP: Field = mw(54, 52);
+const RELEASE_ENABLE: Field = mw(55, 55);
+const RELEASE_REDUCTION_FORMAT: Field = mw(57, 56);
+const RELEASE_REDUCTION_ENABLE: Field = mw(58, 58);
+const RELEASE_TRAP_TYPE: Field = mw(60, 59);
+const RELEASE_PAYLOAD64B: Field = mw(61, 61);
+const RELEASE_STRUCTURE_SIZE: Field = mw(63, 62);
+const RELEASE_PAYLOAD_LOWER: Field = mw(95, 64);
+
+/// STRUCTURE_SIZE SEMAPHORE_ONE_WORD of a release slot.
+const SEMAPHORE_ONE_WORD: u32 = 1;
+
+/// The values of REDUCTION_OP of a release slot.
+const RED_ADD: u32 = 0;
+const RED_MIN: u32 = 1;
+const RED_MAX: u32 = 2;
+const RED_INC: u32 = 3;
+const RED_DEC: u32 = 4;
+const RED_AND: u32 = 5;
+const RED_OR: u32 = 6;
+
+/// The most QMD actions that one signal runs, with the actions of the
+/// dependent QMDs, as in Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+/// A QMD whose dependent QMD is itself would run without end.
+const QMD_CHAIN_LIMIT: usize = 256;
+
+/// The most QMDs that the scheduler keeps, as in Lichii (native_qmd.h,
+/// NativeQmdScheduler::Signal).
+const QMD_TABLE_LIMIT: usize = 4096;
 
 /// Whether the words of a GPFIFO entry go on after a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,18 +310,174 @@ pub struct Channel {
     blocked: Option<Block>,
     /// When the channel began to wait, and whether it wrote its warning.
     waits_since: Option<(Instant, bool)>,
+    /// The QMDs, which the channels of a GPU share.
+    qmds: Qmds,
+    /// The inline-to-memory transfer that waits for its data, if one does.
+    i2m: Option<I2m>,
+    /// The macro code and start addresses of the MME of this channel. Each
+    /// NVN queue uploads its own macro set, and the sets of two queues put
+    /// different macros at the same instructions, so each channel keeps its
+    /// own, as the graphics context of each channel holds its macro RAM.
+    /// (Lichii shares one macro RAM between the channels of a process,
+    /// channel_state.cpp, Nx2MacroContext.)
+    mme: Arc<Mutex<Mme>>,
+    /// The data RAM of the MME of this channel.
+    data_ram: DataRam,
+    /// The macro call whose parameters come: its subchannel, its macro and
+    /// the values of CALL_MME_MACRO and CALL_MME_DATA. It runs when the
+    /// method header of its parameters ends.
+    macro_call: Option<(usize, u32, Vec<u32>)>,
+    /// The constant buffer that each slot of each shader stage group binds:
+    /// its GPU address and size (BIND_GROUP_CONSTANT_BUFFER, clc797.h).
+    pub constant_buffers: [[Option<(u64, u32)>; CONSTANT_BUFFER_SLOTS]; BIND_GROUPS],
+    /// True while a macro runs: its methods come to `call`, and the MME did
+    /// their MME DMA work.
+    in_macro: bool,
+}
+
+/// SET_CONSTANT_BUFFER_SELECTOR_B (ADDRESS_UPPER 7:0) and _C, and
+/// LOAD_CONSTANT_BUFFER_OFFSET (15:0) and LOAD_CONSTANT_BUFFER(0) to (15)
+/// of AMPERE_B (clc797.h), in words.
+const CONSTANT_BUFFER_SELECTOR_B: u32 = 0x2384 / 4;
+const CONSTANT_BUFFER_SELECTOR_C: u32 = 0x2388 / 4;
+const LOAD_CONSTANT_BUFFER_OFFSET: u32 = 0x238c / 4;
+const LOAD_CONSTANT_BUFFER: u32 = 0x2390 / 4;
+const LOAD_CONSTANT_BUFFER_LAST: u32 = 0x23cc / 4;
+
+/// SET_CONSTANT_BUFFER_SELECTOR_A (SIZE 16:0) and BIND_GROUP_CONSTANT_BUFFER(0)
+/// (VALID 0:0, SHADER_SLOT 8:4) of AMPERE_B (clc797.h), in words, and the
+/// distance between two bind groups. Groups 0 to 4 are the shader stages,
+/// with 18 constant buffer slots each (SHADER_SLOT is 5 bits; NVIDIA GPUs
+/// have 18 slots).
+const CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380 / 4;
+const BIND_GROUP_CONSTANT_BUFFER: u32 = 0x2410 / 4;
+const BIND_GROUP_STRIDE: u32 = 0x20 / 4;
+pub const BIND_GROUPS: usize = 5;
+pub const CONSTANT_BUFFER_SLOTS: usize = 18;
+
+/// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
+/// SET_MME_SHADOW_SCRATCH(0).
+const SET_FALCON04: u32 = 0x2310 / 4;
+const MME_SCRATCH_0: u32 = 0x3400 / 4;
+
+/// The MME upload methods of AMPERE_B and AMPERE_COMPUTE_B, from
+/// LOAD_MME_INSTRUCTION_RAM_POINTER to LOAD_MME_START_ADDRESS_RAM (clc797.h
+/// and clc7c0.h), in words.
+const MME_UPLOAD: std::ops::RangeInclusive<u32> = 0x114 / 4..=0x120 / 4;
+
+/// The MME DMA methods, from SET_MME_MEM_ADDRESS_A to MME_DMA_SYNC
+/// (clc797.h), in words.
+const MME_DMA: std::ops::RangeInclusive<u32> = 0x550 / 4..=0x570 / 4;
+
+/// The host of a macro of a channel: it runs the emitted methods on the
+/// subchannel of the call.
+struct MacroRunner<'a> {
+    channel: &'a mut Channel,
+    subchannel: usize,
+    mappings: &'a GpuMappings,
+    memory: &'a mut dyn GpuMemory,
+}
+
+impl MacroHost for MacroRunner<'_> {
+    fn emit(&mut self, method: u32, value: u32) -> Result<(), Error> {
+        self.channel
+            .call(self.subchannel, method, value, self.mappings, self.memory)
+    }
+
+    fn state(&mut self, method: u32) -> Result<u32, Error> {
+        Ok(self.channel.engine_value(self.subchannel, method))
+    }
+
+    fn read(&mut self, address: u64, words: &mut [u32]) -> Result<(), Error> {
+        let bytes = read_gpu(self.mappings, self.memory, address, words.len() * 4)
+            .map_err(|error| within(error, format!("an MME DMA read of {} words", words.len())))?;
+        for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        Ok(())
+    }
+}
+
+/// An inline-to-memory transfer: LAUNCH_DMA starts it, LOAD_INLINE_DATA
+/// gives its bytes, and when all have come the engine writes them, line by
+/// line, then releases the semaphore of the launch (clc7c0.h, LAUNCH_DMA
+/// and LOAD_INLINE_DATA).
+#[derive(Clone, Debug)]
+struct I2m {
+    subchannel: usize,
+    launch: u32,
+    address: u64,
+    line_length: u32,
+    line_count: u32,
+    pitch: u32,
+    data: Vec<u8>,
+}
+
+impl I2m {
+    /// The bytes of the transfer.
+    fn size(&self) -> usize {
+        self.line_length as usize * self.line_count as usize
+    }
 }
 
 /// The channels of the null GPU, by the sync point of each channel, which
-/// the nvdrv sessions and the GPU task share.
+/// the nvdrv sessions and the GPU task share, and their QMDs.
 #[derive(Clone, Debug, Default)]
-pub struct Channels(Arc<Mutex<BTreeMap<u32, Channel>>>);
+pub struct Channels {
+    channels: Arc<Mutex<BTreeMap<u32, Channel>>>,
+    qmds: Qmds,
+}
 
 impl Channels {
     /// Runs `change` on the channel of the sync point `id`, a new channel
     /// if it has none.
     pub fn with<R>(&self, id: u32, change: impl FnOnce(&mut Channel) -> R) -> R {
-        change(self.lock().entry(id).or_default())
+        let qmds = &self.qmds;
+        change(self.lock().entry(id).or_insert_with(|| Channel {
+            qmds: qmds.clone(),
+            ..Channel::default()
+        }))
+    }
+
+    /// A line for each channel, for reports: its sync point, the number of
+    /// pieces of work that wait, and the acquire or the wait that stops it.
+    pub fn report(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .map(|(id, channel)| {
+                let front = channel.queue.front().map(|work| format!("{work:x?}"));
+                format!(
+                    "GPU channel of sync point {id}: {} pieces of work wait{}{}",
+                    channel.queue.len(),
+                    front.map_or(String::new(), |front| format!(", first {front}")),
+                    channel
+                        .blocked
+                        .map_or(String::new(), |block| format!(", {}", block.describe())),
+                )
+            })
+            .collect()
+    }
+
+    /// A line for each QMD that waits or has count changes, for reports.
+    pub fn qmd_report(&self) -> Vec<String> {
+        let states = self
+            .qmds
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut lines: Vec<String> = states
+            .iter()
+            .filter(|(_, state)| {
+                !matches!(
+                    state,
+                    QmdState::Completed { deferred: 0 } | QmdState::Unscheduled { deferred: 0 }
+                )
+            })
+            .map(|(address, state)| format!("QMD {address:#x}: {state:?}"))
+            .collect();
+        lines.sort();
+        lines.push(format!("{} QMDs in the table", states.len()));
+        lines
     }
 
     /// Removes the channel of the sync point `id`, with its work.
@@ -219,7 +506,9 @@ impl Channels {
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Channel>> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.channels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -287,7 +576,13 @@ impl Channel {
                     done,
                 } => {
                     let start = address + u64::from(done) * 4;
-                    let words = read_gpu(mappings, memory, start, (length - done) as usize * 4)?;
+                    let words = read_gpu(mappings, memory, start, (length - done) as usize * 4)
+                        .map_err(|error| {
+                            within(
+                                error,
+                                format!("a GPFIFO entry of {length} words at {address:#x}"),
+                            )
+                        })?;
                     for (index, word) in words.as_chunks::<4>().0.iter().enumerate() {
                         let pending = self.pending;
                         self.blocked = None;
@@ -401,6 +696,9 @@ impl Channel {
                 self.pending = Some(pending);
             }
             self.call(pending.subchannel, method, word, mappings, memory)?;
+            if self.pending.is_none() {
+                self.run_macro(mappings, memory)?;
+            }
             return Ok(Segment::Goes);
         }
         // SEC_OP 31:29, METHOD_ADDRESS 11:0, SUBCHANNEL 15:13 and
@@ -444,6 +742,7 @@ impl Channel {
             // IMMD_DATA_METHOD: the data is in the header.
             4 => {
                 self.call(subchannel, method, count, mappings, memory)?;
+                self.run_macro(mappings, memory)?;
                 return Ok(Segment::Goes);
             }
             5 => Mode::IncreaseOnce,
@@ -487,6 +786,11 @@ impl Channel {
             };
         }
         self.engine.insert((subchannel, method), value);
+        if matches!(self.classes[subchannel], AMPERE_B | AMPERE_COMPUTE_B)
+            && let Some(handled) = self.mme_method(subchannel, method, value, mappings, memory)?
+        {
+            return Ok(handled);
+        }
         match (self.classes[subchannel], method) {
             (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_D) => {
                 self.report_semaphore(subchannel, value, mappings, memory)
@@ -494,14 +798,325 @@ impl Channel {
             (AMPERE_B | AMPERE_COMPUTE_B, REPORT_SEMAPHORE_EXECUTE) => {
                 self.report_semaphore_execute(subchannel, value, mappings, memory)
             }
+            // SET_FALCON04 asks the firmware of the GPU to write the
+            // privileged register of its value with the value and the mask
+            // of MME scratch registers 1 and 2, and the firmware sets
+            // scratch register 0 to 1 when it is done; macros wait for that
+            // (Mesa nvk_cmd_draw.c, mme_set_priv_reg). The null GPU has no
+            // privileged registers: it only sets scratch register 0.
+            (AMPERE_B, LOAD_CONSTANT_BUFFER..=LOAD_CONSTANT_BUFFER_LAST) => {
+                self.load_constant_buffer(subchannel, value, mappings, memory)
+            }
+            (AMPERE_B, method)
+                if (BIND_GROUP_CONSTANT_BUFFER
+                    ..BIND_GROUP_CONSTANT_BUFFER + BIND_GROUP_STRIDE * BIND_GROUPS as u32)
+                    .contains(&method)
+                    && (method - BIND_GROUP_CONSTANT_BUFFER).is_multiple_of(BIND_GROUP_STRIDE) =>
+            {
+                self.bind_constant_buffer(
+                    subchannel,
+                    ((method - BIND_GROUP_CONSTANT_BUFFER) / BIND_GROUP_STRIDE) as usize,
+                    value,
+                )
+            }
+            (AMPERE_B, SET_FALCON04) => {
+                self.engine.insert((subchannel, MME_SCRATCH_0), 1);
+                Ok(())
+            }
             (AMPERE_B | AMPERE_COMPUTE_B, I2M_LAUNCH_DMA) => {
-                self.i2m_semaphore(subchannel, value, mappings, memory)
+                self.i2m_launch(subchannel, value, mappings, memory)
+            }
+            (AMPERE_B | AMPERE_COMPUTE_B, I2M_LOAD_INLINE_DATA) => {
+                self.i2m_data(subchannel, value, mappings, memory)
             }
             (AMPERE_DMA_COPY_B, DMA_LAUNCH) => {
+                self.dma_copy(subchannel, value, mappings, memory)?;
                 self.dma_semaphore(subchannel, value, mappings, memory)
+            }
+            // The packed SET_SRC_ORIGIN and SET_DST_ORIGIN (X 15:0, Y 31:16)
+            // set the origins of SRC_ORIGIN_X and DST_ORIGIN_X.
+            (AMPERE_DMA_COPY_B, method)
+                if method == DMA_SRC_BLOCK_SIZE + 5 || method == DMA_DST_BLOCK_SIZE + 5 =>
+            {
+                let x = if method == DMA_SRC_BLOCK_SIZE + 5 {
+                    DMA_SRC_ORIGIN_X
+                } else {
+                    DMA_SRC_ORIGIN_X + 2
+                };
+                self.engine.insert((subchannel, x), value & 0xffff);
+                self.engine.insert((subchannel, x + 1), value >> 16);
+                Ok(())
+            }
+            // SEND_PCAS_B: FROM 23:0 and DELTA 31:24. Lichii ignores it
+            // (kepler_compute.cpp, KeplerCompute::ProcessNativeMethod), and
+            // clc7c0.h does not say what it does.
+            (AMPERE_COMPUTE_B, SEND_PCAS_B) => Err(Error::Unsupported(format!(
+                "GPU SEND_PCAS_B {value:#x} for the QMD at {:#x}: Smac runs only \
+                 SEND_SIGNALING_PCAS_B and SEND_SIGNALING_PCAS2_B",
+                self.pcas_address(subchannel)
+            ))),
+            (AMPERE_COMPUTE_B, SEND_SIGNALING_PCAS_B) => {
+                self.send_signaling_pcas(subchannel, value, mappings, memory)
+            }
+            (AMPERE_COMPUTE_B, SEND_SIGNALING_PCAS2_B) => {
+                self.send_signaling_pcas2(subchannel, value, mappings, memory)
+            }
+            (AMPERE_COMPUTE_B, LOAD_INLINE_QMD_DATA_LAST) => {
+                self.inline_qmd(subchannel, mappings, memory)
             }
             _ => Ok(()),
         }
+    }
+
+    /// The QMD address of SEND_PCAS_A: QMD_ADDRESS_SHIFTED8 31:0.
+    fn pcas_address(&self, subchannel: usize) -> u64 {
+        u64::from(self.engine_value(subchannel, SEND_PCAS_A)) << 8
+    }
+
+    /// SEND_SIGNALING_PCAS_B of AMPERE_COMPUTE_B: INVALIDATE 0:0 and
+    /// SCHEDULE 1:1, for the QMD of SEND_PCAS_A. The two bits have the
+    /// values of the PCAS actions NOP, INVALIDATE, SCHEDULE and
+    /// INVALIDATE_COPY_SCHEDULE of SEND_SIGNALING_PCAS2_B, and Lichii runs
+    /// them as those actions (kepler_compute.cpp,
+    /// KeplerCompute::ProcessNativeMethod).
+    fn send_signaling_pcas(
+        &self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let action = match value & 3 {
+            0 => Pcas::Nop,
+            1 => Pcas::Invalidate,
+            2 => Pcas::Schedule,
+            _ => Pcas::InvalidateCopySchedule,
+        };
+        let address = self.pcas_address(subchannel);
+        self.qmds.signal(address, action, mappings, memory)
+    }
+
+    /// SEND_SIGNALING_PCAS2_B of AMPERE_COMPUTE_B: PCAS_ACTION 3:0 and
+    /// OFFSET_MINUS_ONE 23:14, for the QMD of SEND_PCAS_A.
+    /// INCREMENT_DEPENDENCE and DECREMENT_DEPENDENCE change the dependence
+    /// count by OFFSET_MINUS_ONE plus 1, and SELECT 13:8 changes nothing, as
+    /// in Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+    fn send_signaling_pcas2(
+        &self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = self.pcas_address(subchannel);
+        let amount = (value >> 14 & 0x3ff) + 1;
+        let action = match value & 0xf {
+            0 => Pcas::Nop,
+            1 => Pcas::Invalidate,
+            2 => Pcas::Schedule,
+            3 => Pcas::InvalidateCopySchedule,
+            7 => Pcas::DecrementDependence(amount),
+            0xc => Pcas::IncrementDependence(amount),
+            action => {
+                return Err(Error::Unsupported(format!(
+                    "GPU SEND_SIGNALING_PCAS2_B {value:#x} for the QMD at {address:#x}: Smac \
+                     does not run the PCAS action {}",
+                    pcas_action_name(action)
+                )));
+            }
+        };
+        self.qmds.signal(address, action, mappings, memory)
+    }
+
+    /// LOAD_INLINE_QMD_DATA(63) of AMPERE_COMPUTE_B: the last word of the
+    /// QMD of LOAD_INLINE_QMD_DATA(0) to (63), whose address is in
+    /// SET_INLINE_QMD_ADDRESS_A (QMD_ADDRESS_SHIFTED8_UPPER 31:0) and _B
+    /// (QMD_ADDRESS_SHIFTED8_LOWER 31:0). clc7c0.h does not say what the
+    /// GPU does with an inline QMD. As in Lichii (kepler_compute.cpp,
+    /// KeplerCompute::ProcessNativeMethod), the last word writes the QMD to
+    /// its address, and runs INVALIDATE_COPY_SCHEDULE for it if
+    /// SET_QMD_VIRTUALIZATION_CONTROL has SEND_PCAS_ENABLE 24:24 or the QMD
+    /// does not have REQUIRE_SCHEDULING_PCAS.
+    fn inline_qmd(
+        &self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let shifted = u64::from(self.engine_value(subchannel, SET_INLINE_QMD_ADDRESS_A)) << 32
+            | u64::from(self.engine_value(subchannel, SET_INLINE_QMD_ADDRESS_B));
+        if shifted >> 56 != 0 {
+            return Err(Error::Unsupported(format!(
+                "GPU inline QMD at the address {shifted:#x} shifted left by 8, which does not fit \
+                 in 64 bits"
+            )));
+        }
+        let address = shifted << 8;
+        let mut qmd = Qmd([0; QMD_WORDS]);
+        for (index, word) in qmd.0.iter_mut().enumerate() {
+            *word = self.engine_value(subchannel, LOAD_INLINE_QMD_DATA + index as u32);
+        }
+        if !is_mapped(mappings, address, QMD_SIZE as u64) {
+            return Err(Error::Unsupported(format!(
+                "GPU inline QMD at {address:#x}, which is not mapped"
+            )));
+        }
+        let bytes: Vec<u8> = qmd.0.iter().flat_map(|word| word.to_le_bytes()).collect();
+        write_gpu(mappings, memory, address, &bytes)?;
+        let control = self.engine_value(subchannel, SET_QMD_VIRTUALIZATION_CONTROL);
+        if control >> 24 & 1 == 1 || qmd.get(REQUIRE_SCHEDULING_PCAS) == 0 {
+            self.qmds
+                .signal(address, Pcas::InvalidateCopySchedule, mappings, memory)?;
+        }
+        Ok(())
+    }
+
+    /// LOAD_CONSTANT_BUFFER: writes `value` at LOAD_CONSTANT_BUFFER_OFFSET
+    /// bytes into the constant buffer of SET_CONSTANT_BUFFER_SELECTOR, and
+    /// moves the offset on by 4 bytes, as Eden does
+    /// (Maxwell3D::ProcessCBMultiData).
+    fn load_constant_buffer(
+        &mut self,
+        subchannel: usize,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let address = u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_B) & 0xff)
+            << 32
+            | u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_C));
+        let offset = self.engine_value(subchannel, LOAD_CONSTANT_BUFFER_OFFSET) & 0xffff;
+        write_gpu(
+            mappings,
+            memory,
+            address + u64::from(offset),
+            &value.to_le_bytes(),
+        )?;
+        self.engine
+            .insert((subchannel, LOAD_CONSTANT_BUFFER_OFFSET), offset + 4);
+        Ok(())
+    }
+
+    /// BIND_GROUP_CONSTANT_BUFFER of bind group `group`: binds the constant
+    /// buffer of SET_CONSTANT_BUFFER_SELECTOR to SHADER_SLOT if VALID, or
+    /// unbinds the slot.
+    fn bind_constant_buffer(
+        &mut self,
+        subchannel: usize,
+        group: usize,
+        value: u32,
+    ) -> Result<(), Error> {
+        let slot = (value >> 4 & 0x1f) as usize;
+        if slot >= CONSTANT_BUFFER_SLOTS {
+            return Err(Error::Unsupported(format!(
+                "GPU BIND_GROUP_CONSTANT_BUFFER({group}) {value:#x}: slot {slot} of \
+                 {CONSTANT_BUFFER_SLOTS}"
+            )));
+        }
+        let address = u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_B) & 0xff)
+            << 32
+            | u64::from(self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_C));
+        let size = self.engine_value(subchannel, CONSTANT_BUFFER_SELECTOR_A) & 0x1_ffff;
+        self.constant_buffers[group][slot] = (value & 1 == 1).then_some((address, size));
+        Ok(())
+    }
+
+    /// The MME work of the engine method `method` with `value` of a 3D or
+    /// compute subchannel: macro uploads, macro calls and MME DMA methods
+    /// from a pushbuffer. Gives `Some(())` if the method was one of them.
+    fn mme_method(
+        &mut self,
+        subchannel: usize,
+        method: u32,
+        value: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<Option<()>, Error> {
+        if self.in_macro {
+            // The MME rejects uploads and calls that macros emit, and does
+            // the DMA work of their methods itself.
+            return Ok(None);
+        }
+        if MME_UPLOAD.contains(&method) {
+            let mme = self.mme.clone();
+            let mut mme = mme.lock().unwrap_or_else(|poison| poison.into_inner());
+            return Ok(mme.upload(method, value)?.then_some(()));
+        }
+        if let Some((index, data)) = mme::macro_call(method) {
+            match (&mut self.macro_call, data) {
+                (Some((call_subchannel, call_index, parameters)), true)
+                    if *call_subchannel == subchannel && *call_index == index =>
+                {
+                    parameters.push(value);
+                }
+                (_, true) => {
+                    return Err(Error::Unsupported(format!(
+                        "GPU CALL_MME_DATA({index}) {value:#x} without its CALL_MME_MACRO"
+                    )));
+                }
+                (_, false) => {
+                    self.run_macro(mappings, memory)?;
+                    self.macro_call = Some((subchannel, index, vec![value]));
+                }
+            }
+            return Ok(Some(()));
+        }
+        if MME_DMA.contains(&method) {
+            let mut ram = std::mem::take(&mut self.data_ram);
+            let result = ram.method(
+                method,
+                value,
+                &mut MacroRunner {
+                    channel: self,
+                    subchannel,
+                    mappings,
+                    memory,
+                },
+            );
+            self.data_ram = ram;
+            result?;
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+
+    /// Runs the macro call whose parameters came, if one did. Its methods
+    /// run on the subchannel of the call. An acquire that does not hold in
+    /// a macro gives an error: the channel cannot wait in the middle of a
+    /// macro.
+    fn run_macro(
+        &mut self,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let Some((subchannel, index, parameters)) = self.macro_call.take() else {
+            return Ok(());
+        };
+        let mme = self.mme.clone();
+        let mme = mme.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut ram = std::mem::take(&mut self.data_ram);
+        self.in_macro = true;
+        let result = mme.run(
+            index,
+            &parameters,
+            &mut ram,
+            &mut MacroRunner {
+                channel: self,
+                subchannel,
+                mappings,
+                memory,
+            },
+        );
+        self.in_macro = false;
+        self.data_ram = ram;
+        result?;
+        if let Some(block) = self.blocked.take() {
+            return Err(Error::Unsupported(format!(
+                "{} in MME macro {index}: Smac cannot wait in a macro",
+                block.describe()
+            )));
+        }
+        Ok(())
     }
 
     fn host_value(&self, method: u32) -> u32 {
@@ -526,8 +1141,16 @@ impl Channel {
             | u64::from(self.host_value(SEMAPHORE_B) & !3);
         let payload = self.host_value(SEMAPHORE_C);
         match operation & 0x1f {
-            2 if operation >> 24 & 1 == 1 => {
-                release(mappings, memory, address, &payload.to_le_bytes())?;
+            2 => {
+                // RELEASE_SIZE 0 is a release of 16 bytes: the payload as a
+                // u64, then the timestamp (Lichii puller.cpp, NoteRelease
+                // with four_words; Eden query cache, HasTimeout).
+                let mut bytes = payload.to_le_bytes().to_vec();
+                if operation >> 24 & 1 == 0 {
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
+                }
+                release(mappings, memory, address, &bytes)?;
                 // The mirror of the semaphore regions, as Lichii mirrors
                 // these releases (gpu_vm.rs, SemaphoreRegions; Lichii
                 // video_core/engines/puller.cpp).
@@ -536,7 +1159,7 @@ impl Channel {
                         let then = read_u32(mappings, memory, mirror)?;
                         mappings.set_shadow(mirror, payload, then);
                     } else {
-                        write_gpu(mappings, memory, mirror, &payload.to_le_bytes())?;
+                        write_gpu(mappings, memory, mirror, &bytes)?;
                     }
                 }
                 Ok(())
@@ -552,8 +1175,7 @@ impl Channel {
                 Ok(())
             }
             _ => Err(Error::Unsupported(format!(
-                "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases of 4 bytes and \
-                 acquires"
+                "GPU SEMAPHORED {operation:#x} at {address:#x}: only releases and acquires"
             ))),
         }
     }
@@ -589,11 +1211,17 @@ impl Channel {
                 // ProcessSemaphoreExecute).
                 let value = if wide {
                     let mut bytes = [0; 8];
-                    read_gpu_into(mappings, memory, address, &mut bytes)?;
-                    u64::from_le_bytes(bytes)
+                    read_gpu_into(mappings, memory, address, &mut bytes)
+                        .map(|()| u64::from_le_bytes(bytes))
                 } else {
-                    u64::from(read_semaphore(mappings, memory, address)?)
-                };
+                    read_semaphore(mappings, memory, address).map(u64::from)
+                }
+                .map_err(|error| {
+                    within(
+                        error,
+                        format!("a semaphore acquire of the operation {operation}"),
+                    )
+                })?;
                 let holds = match operation {
                     0 => value == payload,
                     2 => value >= payload,
@@ -634,9 +1262,20 @@ impl Channel {
         let one_word = operation >> 28 & 1 == 1;
         let reduction = operation >> 3 & 1 == 1;
         let class = self.classes[subchannel];
+        // REPORT 27:23, where 0 is NONE: the report is the payload (Eden
+        // maxwell_3d.cpp, ProcessQueryGet, with QueryType::Payload).
+        let report = operation >> 23 & 0x1f;
         match operation & 3 {
-            0 if one_word && !reduction => {
-                release(mappings, memory, address, &payload.to_le_bytes())
+            // RELEASE and REPORT_ONLY write the same report: one word, or
+            // four words of the payload as a u64 and the GPU timestamp
+            // (Eden and Lichii, Maxwell3D::StampQueryResult).
+            0 | 2 if !reduction && report == 0 => {
+                let mut bytes = payload.to_le_bytes().to_vec();
+                if !one_word {
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
+                }
+                release(mappings, memory, address, &bytes)
             }
             1 if class == AMPERE_B => {
                 let value = read_semaphore(mappings, memory, address)?;
@@ -656,7 +1295,8 @@ impl Channel {
             }
             _ => Err(Error::Unsupported(format!(
                 "GPU SET_REPORT_SEMAPHORE_D {operation:#x} of class {class:#x} at \
-                 {address:#x}: only releases of one word without reduction and acquires"
+                 {address:#x}: only releases and reports of the payload without reduction, and \
+                 acquires"
             ))),
         }
     }
@@ -695,11 +1335,80 @@ impl Channel {
         }
     }
 
+    /// LAUNCH_DMA of the inline-to-memory engine: starts a transfer of
+    /// LINE_LENGTH_IN bytes times LINE_COUNT lines to OFFSET_OUT_UPPER and
+    /// OFFSET_OUT, PITCH_OUT bytes apart, with DST_MEMORY_LAYOUT 0:0 (0 block
+    /// linear, 1 pitch). A transfer of no bytes releases its semaphore at
+    /// once.
+    fn i2m_launch(
+        &mut self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let value = |method| self.engine_value(subchannel, method);
+        let transfer = I2m {
+            subchannel,
+            launch,
+            address: u64::from(value(I2M_OFFSET_OUT_UPPER) & 0x1_ffff) << 32
+                | u64::from(value(I2M_OFFSET_OUT)),
+            line_length: value(I2M_LINE_LENGTH_IN),
+            line_count: value(I2M_LINE_COUNT),
+            pitch: value(I2M_PITCH_OUT),
+            data: Vec::new(),
+        };
+        if transfer.size() == 0 {
+            return self.i2m_semaphore(subchannel, launch, mappings, memory);
+        }
+        if launch & 1 == 0 {
+            return Err(Error::Unsupported(format!(
+                "GPU inline-to-memory LAUNCH_DMA {launch:#x} at {:#x}: block linear output",
+                transfer.address
+            )));
+        }
+        self.i2m = Some(transfer);
+        Ok(())
+    }
+
+    /// LOAD_INLINE_DATA: a word of the transfer. When all its bytes came,
+    /// the engine writes them and releases the semaphore of the launch.
+    fn i2m_data(
+        &mut self,
+        subchannel: usize,
+        word: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let Some(transfer) = self
+            .i2m
+            .as_mut()
+            .filter(|transfer| transfer.subchannel == subchannel)
+        else {
+            return Err(Error::Unsupported(format!(
+                "GPU LOAD_INLINE_DATA {word:#x} on subchannel {subchannel} with no transfer"
+            )));
+        };
+        transfer.data.extend(word.to_le_bytes());
+        if transfer.data.len() < transfer.size() {
+            return Ok(());
+        }
+        let transfer = self.i2m.take().unwrap();
+        let length = transfer.line_length as usize;
+        for (line, bytes) in transfer.data[..transfer.size()].chunks(length).enumerate() {
+            let address = transfer
+                .address
+                .wrapping_add(line as u64 * u64::from(transfer.pitch));
+            write_gpu(mappings, memory, address, bytes)?;
+        }
+        self.i2m_semaphore(subchannel, transfer.launch, mappings, memory)
+    }
+
     /// The inline-to-memory LAUNCH_DMA of AMPERE_B and AMPERE_COMPUTE_B:
     /// COMPLETION_TYPE 5:4 (2 RELEASE_SEMAPHORE), REDUCTION_ENABLE 1:1 and
     /// SEMAPHORE_STRUCT_SIZE 12:12 (0 four words, 1 one word), with the
     /// address from SET_I2M_SEMAPHORE_A (OFFSET_UPPER 7:0) and _B, and the
-    /// payload of _C. The null GPU does not write the data.
+    /// payload of _C, after the data of the transfer.
     fn i2m_semaphore(
         &self,
         subchannel: usize,
@@ -723,12 +1432,94 @@ impl Channel {
         }
     }
 
+    /// The data transfer of LAUNCH_DMA of AMPERE_DMA_COPY_B (clc7b5.h):
+    /// DATA_TRANSFER_TYPE 1:0 (0 none), SRC_MEMORY_LAYOUT 7:7 and
+    /// DST_MEMORY_LAYOUT 8:8 (0 block linear, 1 pitch), MULTI_LINE_ENABLE
+    /// 9:9 and REMAP_ENABLE 10:10, with the methods of `DMA_OFFSET_IN_UPPER`
+    /// and after it (crate::copy_engine).
+    fn dma_copy(
+        &self,
+        subchannel: usize,
+        launch: u32,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        use crate::copy_engine::{BlockLinear, Copy, Remap, Surface};
+        if launch & 3 == 0 {
+            return Ok(());
+        }
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let block_linear = |base: u32, origin: u32| BlockLinear {
+            width: value(base + 1),
+            height: value(base + 2),
+            depth: value(base + 3),
+            layer: value(base + 4),
+            // HEIGHT 7:4 and DEPTH 11:8.
+            block_height_log2: value(base) >> 4 & 0xf,
+            block_depth_log2: value(base) >> 8 & 0xf,
+            origin_x: value(origin),
+            origin_y: value(origin + 1),
+        };
+        let offset_in = DMA_OFFSET_IN_UPPER;
+        let src = Surface {
+            address: u64::from(value(offset_in) & 0x1_ffff) << 32 | u64::from(value(offset_in + 1)),
+            pitch: value(offset_in + 4),
+            block_linear: (launch >> 7 & 1 == 0)
+                .then(|| block_linear(DMA_SRC_BLOCK_SIZE, DMA_SRC_ORIGIN_X)),
+        };
+        let dst = Surface {
+            address: u64::from(value(offset_in + 2) & 0x1_ffff) << 32
+                | u64::from(value(offset_in + 3)),
+            pitch: value(offset_in + 5),
+            block_linear: (launch >> 8 & 1 == 0)
+                .then(|| block_linear(DMA_DST_BLOCK_SIZE, DMA_SRC_ORIGIN_X + 2)),
+        };
+        let remap = (launch >> 10 & 1 == 1).then(|| {
+            // DST_X 2:0 to DST_W 14:12, COMPONENT_SIZE 17:16 and the
+            // component counts at 21:20 and 25:24, each the value plus 1.
+            let components = value(DMA_REMAP_CONST_A + 2);
+            Remap {
+                dst: [0, 4, 8, 12].map(|shift| components >> shift & 7),
+                component_size: (components >> 16 & 3) as usize + 1,
+                src_components: (components >> 20 & 3) as usize + 1,
+                dst_components: (components >> 24 & 3) as usize + 1,
+                const_a: value(DMA_REMAP_CONST_A),
+                const_b: value(DMA_REMAP_CONST_A + 1),
+            }
+        });
+        let copy = Copy {
+            src,
+            dst,
+            line_length: value(offset_in + 6),
+            lines: if launch >> 9 & 1 == 1 {
+                value(offset_in + 7)
+            } else {
+                1
+            },
+            remap,
+        };
+        struct Gpu<'a> {
+            mappings: &'a GpuMappings,
+            memory: &'a mut dyn GpuMemory,
+        }
+        impl crate::copy_engine::Memory for Gpu<'_> {
+            fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), String> {
+                read_gpu_into(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
+            }
+            fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+                write_gpu(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
+            }
+        }
+        crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
+            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))
+    }
+
     /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
     /// word, 2 four words, 3 conditional interrupt), SEMAPHORE_REDUCTION_
     /// ENABLE 19:19 and SEMAPHORE_PAYLOAD_SIZE 27:27 (0 one word, 1 two
     /// words), with the address from SET_SEMAPHORE_A (UPPER 16:0) and _B,
-    /// and the payload of SET_SEMAPHORE_PAYLOAD and _PAYLOAD_UPPER. The null
-    /// GPU does not copy.
+    /// and the payload of SET_SEMAPHORE_PAYLOAD and _PAYLOAD_UPPER, after the
+    /// data transfer (`dma_copy`).
     fn dma_semaphore(
         &self,
         subchannel: usize,
@@ -752,6 +1543,387 @@ impl Channel {
             ))),
         }
     }
+}
+
+/// A PCAS action for a QMD (clc7c0.h, SEND_SIGNALING_PCAS2_B_PCAS_ACTION),
+/// with the amount of the dependence actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pcas {
+    Nop,
+    Invalidate,
+    Schedule,
+    InvalidateCopySchedule,
+    DecrementDependence(u32),
+    IncrementDependence(u32),
+}
+
+/// The name of the PCAS action `action` of SEND_SIGNALING_PCAS2_B
+/// (clc7c0.h), for errors.
+fn pcas_action_name(action: u32) -> String {
+    let name = match action {
+        0 => "NOP",
+        1 => "INVALIDATE",
+        2 => "SCHEDULE",
+        3 => "INVALIDATE_COPY_SCHEDULE",
+        6 => "INCREMENT_PUT",
+        7 => "DECREMENT_DEPENDENCE",
+        8 => "PREFETCH",
+        9 => "PREFETCH_SCHEDULE",
+        0xa => "INVALIDATE_PREFETCH_COPY_SCHEDULE",
+        0xb => "INVALIDATE_PREFETCH_COPY_FORCE_REQUIRE_SCHEDULING",
+        0xc => "INCREMENT_DEPENDENCE",
+        0xd => "INCREMENT_CWD_REF_COUNTER",
+        _ => return format!("{action:#x}, which clc7c0.h does not define"),
+    };
+    format!("{name} ({action:#x})")
+}
+
+/// The words of a QMD.
+struct Qmd([u32; QMD_WORDS]);
+
+impl Qmd {
+    /// The value of `field`, of at most 32 bits.
+    fn get(&self, field: Field) -> u32 {
+        let word = (field.lo / 32) as usize;
+        let low = u64::from(self.0[word]);
+        let high = self.0.get(word + 1).copied().map_or(0, u64::from);
+        let width = field.hi - field.lo + 1;
+        ((high << 32 | low) >> (field.lo % 32) & ((1 << width) - 1)) as u32
+    }
+
+    /// The value of the field `field` of the release slot whose first bit
+    /// is `slot`.
+    fn slot_field(&self, slot: u32, field: Field) -> u32 {
+        self.get(mw(slot + field.hi, slot + field.lo))
+    }
+}
+
+/// The scheduling state of a QMD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QmdState {
+    /// Not scheduled yet, with the changes of its dependence count that
+    /// came before.
+    Unscheduled { deferred: i64 },
+    /// Scheduled: it runs when its dependence count reaches 0.
+    Waiting { count: i64 },
+    /// Completed, with the changes of its dependence count that came after.
+    Completed { deferred: i64 },
+}
+
+/// The QMDs of a GPU by GPU address, and their scheduling, which all its
+/// channels share: a program may schedule a QMD on one channel and
+/// decrement its dependence count on another (Lichii NX2_NOTES.md row 84;
+/// native_qmd.h, NativeQmdScheduler::shared_states).
+///
+/// clc7c0.h names the PCAS actions, but does not say what they do, so the
+/// scheduler follows Lichii (native_qmd.h, NativeQmdScheduler::Signal).
+/// SCHEDULE loads the DEPENDENCE_COUNTER of a QMD that is not scheduled, and
+/// INVALIDATE_COPY_SCHEDULE loads it in each state. The changes of the
+/// count that came before the load add to it. A scheduled QMD runs when its
+/// count is 0: its shader does not run, its releases land, and its
+/// dependent QMD gets its action. A completed QMD keeps the changes of its
+/// count until INVALIDATE_COPY_SCHEDULE loads it again; SCHEDULE does not
+/// run it again. NOP and INVALIDATE change nothing.
+#[derive(Clone, Debug, Default)]
+struct Qmds(Arc<Mutex<HashMap<u64, QmdState>>>);
+
+impl Qmds {
+    /// Runs the PCAS action `action` for the QMD at the GPU address
+    /// `address`, and the actions of the QMDs that it runs for their
+    /// dependent QMDs.
+    fn signal(
+        &self,
+        address: u64,
+        action: Pcas,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<(), Error> {
+        let mut states = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut requests = VecDeque::from([(address, action)]);
+        let mut actions = 0;
+        while let Some((address, action)) = requests.pop_front() {
+            actions += 1;
+            if actions > QMD_CHAIN_LIMIT {
+                return Err(Error::Unsupported(format!(
+                    "GPU QMD at {address:#x}: a chain of more than {QMD_CHAIN_LIMIT} actions of \
+                     dependent QMDs"
+                )));
+            }
+            let delta = match action {
+                Pcas::Nop | Pcas::Invalidate => continue,
+                Pcas::Schedule | Pcas::InvalidateCopySchedule => 0,
+                Pcas::DecrementDependence(amount) => -i64::from(amount),
+                Pcas::IncrementDependence(amount) => i64::from(amount),
+            };
+            make_room(&mut states, address)?;
+            let state = states
+                .entry(address)
+                .or_insert(QmdState::Unscheduled { deferred: 0 });
+            let load = match (action, *state) {
+                (Pcas::Schedule, QmdState::Unscheduled { deferred })
+                | (
+                    Pcas::InvalidateCopySchedule,
+                    QmdState::Unscheduled { deferred } | QmdState::Completed { deferred },
+                ) => Some(deferred),
+                (Pcas::InvalidateCopySchedule, QmdState::Waiting { .. }) => Some(0),
+                _ => None,
+            };
+            *state = match (load, *state) {
+                (Some(deferred), _) => {
+                    let qmd = read_qmd(mappings, memory, address)?;
+                    let counter = i64::from(qmd.get(DEPENDENCE_COUNTER));
+                    QmdState::Waiting {
+                        count: counter.saturating_add(deferred),
+                    }
+                }
+                (None, QmdState::Unscheduled { deferred }) => QmdState::Unscheduled {
+                    deferred: deferred.saturating_add(delta),
+                },
+                (None, QmdState::Waiting { count }) => QmdState::Waiting {
+                    count: count.saturating_add(delta),
+                },
+                (None, QmdState::Completed { deferred }) => QmdState::Completed {
+                    deferred: deferred.saturating_add(delta),
+                },
+            };
+            let QmdState::Waiting { count } = *state else {
+                continue;
+            };
+            if count > 0 {
+                continue;
+            }
+            if count < 0 {
+                return Err(Error::Unsupported(format!(
+                    "GPU QMD at {address:#x}: its dependence count went below 0, to {count}"
+                )));
+            }
+            *state = QmdState::Completed { deferred: 0 };
+            // The program may change the releases of a QMD while it waits,
+            // so the QMD is read again when it runs, as in Lichii
+            // (native_qmd.h, NativeQmdScheduler::Signal).
+            let qmd = read_qmd(mappings, memory, address)?;
+            qmd_releases(&qmd, address, mappings, memory)?;
+            if let Some(dependent) = dependent_action(&qmd, address)? {
+                requests.push_back(dependent);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Makes room for the QMD at `address` in `states`: when they hold
+/// `QMD_TABLE_LIMIT` QMDs, it forgets the QMDs without changes of their
+/// dependence counts that are not scheduled or that completed, as Lichii
+/// does (native_qmd.h, NativeQmdScheduler::Signal). SCHEDULE runs a
+/// forgotten QMD that completed again.
+fn make_room(states: &mut HashMap<u64, QmdState>, address: u64) -> Result<(), Error> {
+    if states.len() < QMD_TABLE_LIMIT || states.contains_key(&address) {
+        return Ok(());
+    }
+    states.retain(|_, state| {
+        !matches!(
+            state,
+            QmdState::Unscheduled { deferred: 0 } | QmdState::Completed { deferred: 0 }
+        )
+    });
+    if states.len() < QMD_TABLE_LIMIT {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "GPU QMD at {address:#x}: {QMD_TABLE_LIMIT} other QMDs wait or have changes of their \
+         dependence counts, the most that Smac keeps"
+    )))
+}
+
+/// The QMD at the GPU address `address`: a QMD V03_00 (QMD_MAJOR_VERSION 3,
+/// QMD_VERSION 0) that is not a queue (IS_QUEUE).
+fn read_qmd(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+) -> Result<Qmd, Error> {
+    if !is_mapped(mappings, address, QMD_SIZE as u64) {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x}, which is not mapped"
+        )));
+    }
+    let bytes = read_gpu(mappings, memory, address, QMD_SIZE)?;
+    let mut qmd = Qmd([0; QMD_WORDS]);
+    for (word, bytes) in qmd.0.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*bytes);
+    }
+    let (major, minor) = (qmd.get(QMD_MAJOR_VERSION), qmd.get(QMD_VERSION));
+    if (major, minor) != (3, 0) {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} has the version {major:02}_{minor:02}: Smac reads only QMD \
+             V03_00"
+        )));
+    }
+    if qmd.get(IS_QUEUE) == 1 {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} is a queue (IS_QUEUE): Smac does not run queues"
+        )));
+    }
+    Ok(qmd)
+}
+
+/// The releases of the enabled release slots of the QMD `qmd` at
+/// `address`: releases of one word, with or without reduction.
+///
+/// Bit 19 of the second word of a slot is MEMBAR_TYPE (FE_SYSMEMBAR) in
+/// clc7c0qmd.h. Lichii says that NVN2 tracks the completion of QMDs with
+/// releases that have this bit into words that other work also advances,
+/// so it writes the larger of the old value and the payload for them
+/// (kepler_compute.cpp, KeplerCompute::ProcessNativeMethod; NX2_NOTES.md
+/// row 62); Smac does the same.
+fn qmd_releases(
+    qmd: &Qmd,
+    address: u64,
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+) -> Result<(), Error> {
+    for (name, slot) in RELEASE_SLOTS {
+        let field = |field| qmd.slot_field(slot, field);
+        if field(RELEASE_ENABLE) == 0 {
+            continue;
+        }
+        let target =
+            u64::from(field(RELEASE_ADDRESS_UPPER)) << 32 | u64::from(field(RELEASE_ADDRESS_LOWER));
+        let payload = field(RELEASE_PAYLOAD_LOWER);
+        let unsupported = |what: &str| {
+            Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: {name} at {target:#x} {what}"
+            ))
+        };
+        if field(RELEASE_STRUCTURE_SIZE) != SEMAPHORE_ONE_WORD || field(RELEASE_PAYLOAD64B) == 1 {
+            return Err(unsupported(
+                "is not of one word with a 32-bit payload: Smac writes no timestamps and no \
+                 64-bit payloads",
+            ));
+        }
+        if field(RELEASE_TRAP_TYPE) != 0 {
+            return Err(unsupported("has a TRAP_TYPE: Smac makes no interrupts"));
+        }
+        if field(RELEASE_REDUCTION_ENABLE) == 1 {
+            let operation = field(RELEASE_REDUCTION_OP);
+            let signed = match field(RELEASE_REDUCTION_FORMAT) {
+                0 => false,
+                1 => true,
+                format => {
+                    return Err(unsupported(&format!(
+                        "has the REDUCTION_FORMAT {format}, which clc7c0qmd.h does not define"
+                    )));
+                }
+            };
+            if signed && matches!(operation, RED_INC | RED_DEC) {
+                return Err(unsupported(
+                    "is a SIGNED RED_INC or RED_DEC, which only the UNSIGNED format defines",
+                ));
+            }
+            combine_release(mappings, memory, target, |value| {
+                reduce(operation, signed, value, payload)
+            })?;
+        } else if field(RELEASE_MEMBAR_TYPE) == 1 {
+            combine_release(mappings, memory, target, |value| value.max(payload))?;
+        } else {
+            release(mappings, memory, target, &payload.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// The REDUCTION_OP `operation` of a release slot on the u32 `value` with
+/// `payload`, SIGNED or UNSIGNED. RED_INC and RED_DEC wrap as atom.inc and
+/// atom.dec of u32 do in the PTX ISA: RED_INC gives 0 from the payload or
+/// more, and RED_DEC gives the payload from 0 or from more than the
+/// payload.
+fn reduce(operation: u32, signed: bool, value: u32, payload: u32) -> u32 {
+    match operation {
+        RED_ADD => value.wrapping_add(payload),
+        RED_MIN if signed => (value as i32).min(payload as i32) as u32,
+        RED_MIN => value.min(payload),
+        RED_MAX if signed => (value as i32).max(payload as i32) as u32,
+        RED_MAX => value.max(payload),
+        RED_INC if value >= payload => 0,
+        RED_INC => value + 1,
+        RED_DEC if value == 0 || value > payload => payload,
+        RED_DEC => value - 1,
+        RED_AND => value & payload,
+        RED_OR => value | payload,
+        // RED_XOR, the last value of the 3 bits.
+        _ => value ^ payload,
+    }
+}
+
+/// A release of the value that `combine` gives from the u32 at the GPU
+/// address `address`. A word that is not mapped takes nothing, with a
+/// warning, as `write_gpu` drops releases there.
+fn combine_release(
+    mappings: &GpuMappings,
+    memory: &mut dyn GpuMemory,
+    address: u64,
+    combine: impl FnOnce(u32) -> u32,
+) -> Result<(), Error> {
+    if !is_mapped(mappings, address, 4) {
+        memory.warn(format!(
+            "the GPU combines a release with the word at {address:#x}, which is not mapped; Smac \
+             drops it, as Eden does"
+        ));
+        return Ok(());
+    }
+    let value = read_u32(mappings, memory, address)?;
+    release(mappings, memory, address, &combine(value).to_le_bytes())
+}
+
+/// The action of the completed QMD `qmd` at `address` for its dependent
+/// QMD, if it has one: DEPENDENT_QMD0_ACTION for the QMD at
+/// DEPENDENT_QMD0_POINTER. The pointer is the address shifted right by 8,
+/// as Lichii reads it (native_qmd.h, NativeQmdScheduler::Signal).
+fn dependent_action(qmd: &Qmd, address: u64) -> Result<Option<(u64, Pcas)>, Error> {
+    if qmd.get(DEPENDENT_QMD1_ENABLE) == 1 {
+        return Err(Error::Unsupported(format!(
+            "GPU QMD at {address:#x} has DEPENDENT_QMD1_ENABLE, and QMD V03_00 has no \
+             DEPENDENT_QMD1_POINTER"
+        )));
+    }
+    if qmd.get(DEPENDENT_QMD0_ENABLE) == 0 {
+        return Ok(None);
+    }
+    let action = match qmd.get(DEPENDENT_QMD0_ACTION) {
+        QMD_SCHEDULE => Pcas::Schedule,
+        QMD_INVALIDATE_COPY_SCHEDULE => Pcas::InvalidateCopySchedule,
+        QMD_DECREMENT_DEPENDENCE => Pcas::DecrementDependence(1),
+        0 => {
+            return Err(Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: Smac does not run the DEPENDENT_QMD0_ACTION \
+                 QMD_INCREMENT_PUT"
+            )));
+        }
+        action => {
+            return Err(Error::Unsupported(format!(
+                "GPU QMD at {address:#x}: the DEPENDENT_QMD0_ACTION {action}, which \
+                 clc7c0qmd.h does not define"
+            )));
+        }
+    };
+    let pointer = u64::from(qmd.get(DEPENDENT_QMD0_POINTER)) << 8;
+    Ok(Some((pointer, action)))
+}
+
+/// True if mappings hold each of the `size` bytes at the GPU address
+/// `address`.
+fn is_mapped(mappings: &GpuMappings, address: u64, size: u64) -> bool {
+    let mut done = 0;
+    while done < size {
+        let Some((_, available)) = address
+            .checked_add(done)
+            .and_then(|gpu| mappings.translate(gpu))
+        else {
+            return false;
+        };
+        done = done.saturating_add(available);
+    }
+    true
 }
 
 /// The mask of the low `size` bytes of a u64.
@@ -780,6 +1952,15 @@ fn read_semaphore(
     memory: &mut dyn GpuMemory,
     address: u64,
 ) -> Result<u32, Error> {
+    // An address that is not mapped reads 0, as in Eden and Lichii
+    // (video_core/memory_manager.cpp, ReadBlockImpl).
+    if !is_mapped(mappings, address, 4) {
+        memory.warn(format!(
+            "a GPU semaphore acquire reads {address:#x}, which is not mapped; Smac reads 0, as \
+             Eden and Lichii do"
+        ));
+        return Ok(0);
+    }
     let value = read_u32(mappings, memory, address)?;
     Ok(mappings.acquire_value(address, value))
 }
@@ -857,6 +2038,14 @@ fn write_gpu(
     Ok(())
 }
 
+/// `error` with the place where it happened.
+fn within(error: Error, place: String) -> Error {
+    match error {
+        Error::Unsupported(what) => Error::Unsupported(format!("{what}, in {place}")),
+        error => error,
+    }
+}
+
 fn translate(mappings: &GpuMappings, gpu: u64) -> Result<(u64, u64), Error> {
     mappings
         .translate(gpu)
@@ -885,6 +2074,11 @@ mod tests {
 
         fn warn(&mut self, text: String) {
             self.1.push(text);
+        }
+
+        /// A fixed uptime of 1 s.
+        fn uptime(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(1)
         }
     }
 
@@ -998,6 +2192,31 @@ mod tests {
         assert_eq!(u32_at(&memory, 0x1004), 0);
     }
 
+    /// REPORT_ONLY of the payload in four words writes the payload as a
+    /// u64 and the GPU timestamp; a report of a counter gives an error.
+    #[test]
+    fn a_four_word_report_has_a_timestamp() {
+        let report = |operation: u32| {
+            let (mappings, mut memory, entry) = setup(&[
+                header(1, 0, SET_OBJECT, 1),
+                AMPERE_B,
+                header(1, 0, REPORT_SEMAPHORE_A, 4),
+                1,
+                0x1000,
+                7,
+                operation,
+            ]);
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .map(|()| memory)
+        };
+        let memory = report(0x0000_f012).unwrap();
+        assert_eq!(memory.0[0x1000..0x1008], 7u64.to_le_bytes());
+        assert_eq!(memory.0[0x1008..0x1010], 614_400_000u64.to_le_bytes());
+        // REPORT 1 (a counter) in bits 27:23.
+        assert!(report(0x0080_f012).is_err());
+    }
+
     /// Immediate data, non-increasing, increase-once and old headers give
     /// their arguments to the right methods, and a header continues in the
     /// next entry.
@@ -1042,6 +2261,31 @@ mod tests {
     /// A channel waits at an acquire that does not hold, and resumes at
     /// the same word when the CPU releases it. It reads the words after it
     /// again, and its sync point grows when its work is done.
+    /// An acquire at an address that is not mapped reads 0, with a
+    /// warning: an acquire of 0 holds, and the release after it runs.
+    #[test]
+    fn an_acquire_of_unmapped_memory_reads_0() {
+        let words = [
+            header(1, 6, SEMAPHORE_A, 4),
+            2,
+            0,
+            0,
+            0x0000_0001,
+            header(1, 6, SEMAPHORE_A, 4),
+            1,
+            0x1004,
+            7,
+            0x0110_0002,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1004), 7);
+        assert_eq!(memory.1.len(), 1);
+        assert!(memory.1[0].contains("0x200000000, which is not mapped"));
+    }
+
     #[test]
     fn a_channel_waits_for_the_cpu() {
         // ACQUIRE 1 at GPU 0x1_0000_1000, then a release of 7 at
@@ -1170,13 +2414,14 @@ mod tests {
 
     #[test]
     fn timestamps_and_unmapped_pushbuffers_give_errors() {
-        // A release of 16 bytes, with a timestamp.
+        // A release of 16 bytes: the payload as a u64 and the timestamp of
+        // 1 s.
         let (mappings, mut memory, entry) = setup(&[header(1, 6, SEMAPHORE_A, 4), 1, 0x1000, 3, 2]);
-        assert!(
-            Channel::default()
-                .run(&entry, &mappings, &mut memory)
-                .is_err()
-        );
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1000..0x1008], 3u64.to_le_bytes());
+        assert_eq!(memory.0[0x1008..0x1010], 614_400_000u64.to_le_bytes());
         let (mappings, mut memory, mut entry) = setup(&[header(4, 6, SEMAPHORE_A, 0)]);
         entry[4] = 2;
         let error = Channel::default()
@@ -1184,8 +2429,51 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unsupported: GPU access to 0x200000000, which is not mapped"
+            "unsupported: GPU access to 0x200000000, which is not mapped, in a GPFIFO entry of 1 \
+             words at 0x200000000"
         );
+    }
+
+    /// LAUNCH_DMA copies lines from pitch memory to pitch memory, with the
+    /// pitches of its methods, before it releases its semaphore.
+    #[test]
+    fn a_dma_launch_copies_pitch_lines() {
+        let mut words = vec![
+            header(1, 4, SET_OBJECT, 1),
+            AMPERE_DMA_COPY_B,
+            // From GPU 0x1_0000_1100 to 0x1_0000_1200, pitches 0x10 and
+            // 0x20, lines of 6 bytes, 2 lines.
+            header(1, 4, DMA_OFFSET_IN_UPPER, 8),
+            1,
+            0x1100,
+            1,
+            0x1200,
+            0x10,
+            0x20,
+            6,
+            2,
+            // A copy (type 2, non-pipelined), both layouts pitch,
+            // MULTI_LINE_ENABLE.
+            header(1, 4, DMA_LAUNCH, 1),
+            2 | 1 << 7 | 1 << 8 | 1 << 9,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        memory.0[0x1100..0x1106].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        memory.0[0x1110..0x1116].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1200..0x1208], [1, 2, 3, 4, 5, 6, 0, 0]);
+        assert_eq!(memory.0[0x1220..0x1226], [7, 8, 9, 10, 11, 12]);
+        // A launch with no data transfer copies nothing.
+        words.pop();
+        words.push(1 << 7 | 1 << 8 | 1 << 9);
+        let (mappings, mut memory, entry) = setup(&words);
+        memory.0[0x1100] = 1;
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(memory.0[0x1200], 0);
     }
 
     #[test]
@@ -1356,5 +2644,642 @@ mod tests {
                 .run(&entry, &mappings, &mut memory)
                 .is_err()
         );
+    }
+
+    /// An inline-to-memory transfer writes its lines at their pitch, and
+    /// releases its semaphore after the last word of data.
+    #[test]
+    fn an_inline_to_memory_transfer_writes_its_data() {
+        let words = [
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, I2M_SEMAPHORE_A, 3),
+            1,
+            0x1008,
+            6,
+            // Two lines of 6 bytes, 0x20 bytes apart, at GPU 0x1_0000_1100.
+            header(1, 2, I2M_LINE_LENGTH_IN, 5),
+            6,
+            2,
+            1,
+            0x1100,
+            0x20,
+            // PITCH layout, RELEASE_SEMAPHORE of one word.
+            header(1, 2, I2M_LAUNCH_DMA, 1),
+            1 | 2 << 4 | 1 << 12,
+            header(3, 2, I2M_LOAD_INLINE_DATA, 3),
+            0x4433_2211,
+            0x2211_6655,
+            0x6655_4433,
+        ];
+        let (mappings, mut memory, entry) = setup(&words[..words.len() - 1]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        // The last word has not come: no data and no release yet.
+        assert_eq!(u32_at(&memory, 0x1008), 0);
+        assert_eq!(u32_at(&memory, 0x1100), 0);
+        let (mappings, mut memory, entry) = setup(&words);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(
+            memory.0[0x1100..0x1106],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+        assert_eq!(memory.0[0x1106..0x1108], [0, 0]);
+        assert_eq!(
+            memory.0[0x1120..0x1126],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+        assert_eq!(u32_at(&memory, 0x1008), 6);
+    }
+
+    /// Each channel keeps its own macros: a channel that did not upload
+    /// macro 0 cannot call it.
+    #[test]
+    fn each_channel_has_its_own_macros() {
+        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+        let mut words = upload_macro(&code);
+        words.extend([header(1, 2, mme::CALL_MME_MACRO, 1), 0x77]);
+        let first = words.len();
+        words.extend([
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::CALL_MME_MACRO, 1),
+            0x88,
+        ]);
+        let (mappings, mut memory, _) = setup(&words);
+        let syncpoints = SyncPoints::default();
+        let channels = Channels::default();
+        channels.with(1, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, first)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        channels.with(2, |channel| {
+            channel.queue_entries(&gpfifo_entry(first, 4)).unwrap()
+        });
+        let error = channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("MME macro 0 has no start address"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn constant_buffer_loads_write_memory() {
+        // AMPERE_B on subchannel 0; the constant buffer at GPU 0x1_0000_1000
+        // from offset 8; two words, through LOAD_CONSTANT_BUFFER(0) and (1).
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_B, 3),
+            1,
+            0x1000,
+            8,
+            header(1, 0, LOAD_CONSTANT_BUFFER, 2),
+            0xaa,
+            0xbb,
+        ]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1008), 0xaa);
+        assert_eq!(u32_at(&memory, 0x100c), 0xbb);
+    }
+
+    /// BIND_GROUP_CONSTANT_BUFFER binds the constant buffer of the
+    /// selector to a slot of a stage group, and unbinds the slot without
+    /// VALID; a slot past 17 gives an error.
+    #[test]
+    fn constant_buffers_bind_to_stage_groups() {
+        let bind = |group: u32, value: u32| {
+            [
+                header(
+                    1,
+                    0,
+                    BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
+                    1,
+                ),
+                value,
+            ]
+        };
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_A, 3),
+            0x100,
+            1,
+            0x1000,
+        ];
+        words.extend(bind(4, 3 << 4 | 1));
+        words.extend(bind(1, 2 << 4 | 1));
+        words.extend(bind(1, 2 << 4));
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.constant_buffers[4][3], Some((0x1_0000_1000, 0x100)));
+        assert_eq!(channel.constant_buffers[1][2], None);
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER, 1),
+            18 << 4 | 1,
+        ]);
+        assert!(
+            Channel::default()
+                .run(&entry, &mappings, &mut memory)
+                .is_err()
+        );
+    }
+
+    /// SET_FALCON04 sets MME scratch register 0 to 1 at once, as the
+    /// firmware does when it wrote the privileged register.
+    #[test]
+    fn set_falcon04_completes_at_once() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, SET_FALCON04, 1),
+            0x1234,
+        ]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.engine_value(0, MME_SCRATCH_0), 1);
+    }
+
+    /// The words that set AMPERE_COMPUTE_B on subchannel 2 and upload
+    /// `code` as macro 0 at instruction 0.
+    fn upload_macro(code: &[u32]) -> Vec<u32> {
+        let mut words = vec![
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::LOAD_MME_START_ADDRESS_RAM_POINTER, 2),
+            0,
+            0,
+            header(1, 2, mme::LOAD_MME_INSTRUCTION_RAM_POINTER, 1),
+            0,
+            header(3, 2, mme::LOAD_MME_INSTRUCTION_RAM, code.len() as u32),
+        ];
+        words.extend(code);
+        words
+    }
+
+    /// A pushbuffer uploads a macro and calls it: the macro emits its
+    /// parameter to the engine. A CALL_MME_DATA without its CALL_MME_MACRO
+    /// gives an error.
+    #[test]
+    fn a_called_macro_emits_methods() {
+        let code = crate::mme::tests::emit_parameter_macro(I2M_LINE_LENGTH_IN);
+        let mut words = upload_macro(&code);
+        words.extend([header(1, 2, mme::CALL_MME_MACRO, 1), 0x77]);
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.engine_value(2, I2M_LINE_LENGTH_IN), 0x77);
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 2, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 2, mme::CALL_MME_MACRO + 1, 1),
+            0x77,
+        ]);
+        let error = Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("without its CALL_MME_MACRO"),
+            "{error}"
+        );
+    }
+
+    /// The GPU address of guest 0 in `setup`.
+    const GPU: u64 = 0x1_0000_0000;
+
+    /// The second word of a release slot (bits 31:0 of it): ENABLE (23) and
+    /// STRUCTURE_SIZE SEMAPHORE_ONE_WORD (31:30), and REDUCTION_ENABLE (26),
+    /// REDUCTION_OP (22:20), REDUCTION_FORMAT SIGNED (25:24) and
+    /// MEMBAR_TYPE (19), from the fields of RELEASE0 in clc7c0qmd.h.
+    const ONE_WORD: u32 = 1 << 23 | 1 << 30;
+    const REDUCTION: u32 = 1 << 26;
+    const SIGNED: u32 = 1 << 24;
+    const MEMBAR: u32 = 1 << 19;
+
+    /// A QMD V03_00 with the dependence count `count`: word 18 holds
+    /// QMD_VERSION (579:576) 0 and QMD_MAJOR_VERSION (583:580) 3, and word 4
+    /// holds DEPENDENCE_COUNTER (157:142) at its bits 29:14.
+    fn qmd(count: u32) -> [u32; QMD_WORDS] {
+        let mut words = [0; QMD_WORDS];
+        words[18] = 0x30;
+        words[4] = count << 14;
+        words
+    }
+
+    /// Sets the release slot at `word` (24, 28 or 52) of `qmd` to a release
+    /// of `payload` at the GPU address `address`, with `flags` in the
+    /// second word.
+    fn set_release(
+        qmd: &mut [u32; QMD_WORDS],
+        word: usize,
+        address: u64,
+        flags: u32,
+        payload: u32,
+    ) {
+        qmd[word] = address as u32;
+        qmd[word + 1] = flags | (address >> 32) as u32;
+        qmd[word + 2] = payload;
+    }
+
+    /// Makes `dependent` the dependent QMD of `qmd`, with
+    /// DEPENDENT_QMD0_ACTION `action`: DEPENDENT_QMD0_POINTER is word 15,
+    /// and ENABLE (512) and ACTION (515:513) are bits 0 and 3:1 of word 16.
+    fn set_dependent(qmd: &mut [u32; QMD_WORDS], dependent: u64, action: u32) {
+        qmd[15] = (dependent >> 8) as u32;
+        qmd[16] = 1 | action << 1;
+    }
+
+    fn put_qmd(memory: &mut Bytes, address: usize, qmd: &[u32; QMD_WORDS]) {
+        for (index, word) in qmd.iter().enumerate() {
+            let start = address + index * 4;
+            memory.0[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn put_u32(memory: &mut Bytes, address: usize, value: u32) {
+        memory.0[address..address + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// The words that send `value` to the PCAS method `method` of
+    /// AMPERE_COMPUTE_B on subchannel 1, for the QMD at the GPU address
+    /// `qmd`.
+    fn pcas(method: u32, qmd: u64, value: u32) -> [u32; 6] {
+        [
+            header(1, 1, SET_OBJECT, 1),
+            AMPERE_COMPUTE_B,
+            header(1, 1, SEND_PCAS_A, 1),
+            (qmd >> 8) as u32,
+            header(1, 1, method, 1),
+            value,
+        ]
+    }
+
+    /// SEND_SIGNALING_PCAS2_B with `value`, for the QMD at `qmd`.
+    fn pcas2(qmd: u64, value: u32) -> [u32; 6] {
+        pcas(SEND_SIGNALING_PCAS2_B, qmd, value)
+    }
+
+    /// The GPFIFO entry of the `words` words of the pushbuffer of `setup`
+    /// from its word `start`.
+    fn gpfifo_entry(start: usize, words: usize) -> [u8; 8] {
+        let mut entry = [0; 8];
+        entry[0..4].copy_from_slice(&(start as u32 * 4).to_le_bytes());
+        entry[4..8].copy_from_slice(&(1 | (words as u32) << 10).to_le_bytes());
+        entry
+    }
+
+    /// Runs `words` with `qmd` at guest 0x1000, and gives the result and
+    /// the memory.
+    fn run_qmd(words: &[u32], qmd: &[u32; QMD_WORDS]) -> (Result<(), Error>, Bytes) {
+        let (mappings, mut memory, entry) = setup(words);
+        put_qmd(&mut memory, 0x1000, qmd);
+        let result = Channel::default().run(&entry, &mappings, &mut memory);
+        (result, memory)
+    }
+
+    #[test]
+    fn a_qmd_field_may_span_two_words() {
+        let mut words = [0; QMD_WORDS];
+        words[0] = 0xab00_0000;
+        words[1] = 0x1cd;
+        let qmd = Qmd(words);
+        assert_eq!(qmd.get(mw(39, 24)), 0xcdab);
+        assert_eq!(qmd.get(mw(31, 0)), 0xab00_0000);
+        assert_eq!(qmd.get(mw(40, 40)), 1);
+        assert_eq!(qmd.slot_field(32, mw(7, 0)), 0xcd);
+    }
+
+    /// SEND_SIGNALING_PCAS2_B SCHEDULE and SEND_SIGNALING_PCAS_B SCHEDULE
+    /// run a QMD, whose RELEASE0 releases its payload.
+    #[test]
+    fn a_scheduled_qmd_releases_its_payload() {
+        let mut qmd = qmd(0);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD, 5);
+        let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, 2), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 5);
+        let (result, memory) = run_qmd(&pcas(SEND_SIGNALING_PCAS_B, GPU + 0x1000, 2), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 5);
+        // NOP and INVALIDATE do not run it.
+        for value in [0, 1] {
+            let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, value), &qmd);
+            result.unwrap();
+            assert_eq!(u32_at(&memory, 0x1800), 0);
+        }
+    }
+
+    /// RELEASE1 and RELEASE2 (word 52) release too; a slot without ENABLE
+    /// does not.
+    #[test]
+    fn release1_and_release2_release_their_payloads() {
+        let mut qmd = qmd(0);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD & !(1 << 23), 9);
+        set_release(&mut qmd, 28, GPU + 0x1804, ONE_WORD, 6);
+        set_release(&mut qmd, 52, GPU + 0x1808, ONE_WORD, 7);
+        let (result, memory) = run_qmd(&pcas2(GPU + 0x1000, 3), &qmd);
+        result.unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        assert_eq!(u32_at(&memory, 0x1804), 6);
+        assert_eq!(u32_at(&memory, 0x1808), 7);
+    }
+
+    /// Releases with REDUCTION_ENABLE combine their payloads with the
+    /// memory, and releases with MEMBAR_TYPE (bit 19) write the larger of
+    /// the two, as in Lichii.
+    #[test]
+    fn qmd_releases_reduce() {
+        let mut first = qmd(0);
+        set_release(
+            &mut first,
+            24,
+            GPU + 0x1800,
+            ONE_WORD | REDUCTION | RED_ADD << 20,
+            3,
+        );
+        let signed_max = ONE_WORD | REDUCTION | SIGNED | RED_MAX << 20;
+        set_release(&mut first, 28, GPU + 0x1804, signed_max, 2);
+        set_release(&mut first, 52, GPU + 0x1808, ONE_WORD | MEMBAR, 4);
+        let mut second = qmd(0);
+        set_release(&mut second, 24, GPU + 0x1810, ONE_WORD | MEMBAR, 12);
+        let unsigned_max = ONE_WORD | REDUCTION | RED_MAX << 20;
+        set_release(&mut second, 28, GPU + 0x180c, unsigned_max, 2);
+        let mut words = pcas2(GPU + 0x1000, 2).to_vec();
+        words.extend(pcas2(GPU + 0x1100, 2));
+        let (mappings, mut memory, entry) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &first);
+        put_qmd(&mut memory, 0x1100, &second);
+        put_u32(&mut memory, 0x1800, 10);
+        put_u32(&mut memory, 0x1804, 0xffff_fff0);
+        put_u32(&mut memory, 0x1808, 9);
+        put_u32(&mut memory, 0x180c, 0xffff_fff0);
+        put_u32(&mut memory, 0x1810, 5);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 13);
+        // The signed maximum of -16 and 2.
+        assert_eq!(u32_at(&memory, 0x1804), 2);
+        // MEMBAR_TYPE: the larger of 9 and 4, and of 5 and 12.
+        assert_eq!(u32_at(&memory, 0x1808), 9);
+        assert_eq!(u32_at(&memory, 0x1810), 12);
+        assert_eq!(u32_at(&memory, 0x180c), 0xffff_fff0);
+    }
+
+    #[test]
+    fn reductions_follow_their_operations() {
+        assert_eq!(reduce(RED_ADD, false, u32::MAX, 2), 1);
+        assert_eq!(reduce(RED_MIN, true, u32::MAX, 1), u32::MAX);
+        assert_eq!(reduce(RED_MIN, false, u32::MAX, 1), 1);
+        assert_eq!(reduce(RED_MAX, true, u32::MAX, 1), 1);
+        assert_eq!(reduce(RED_INC, false, 2, 3), 3);
+        assert_eq!(reduce(RED_INC, false, 3, 3), 0);
+        assert_eq!(reduce(RED_DEC, false, 4, 5), 3);
+        assert_eq!(reduce(RED_DEC, false, 0, 5), 5);
+        assert_eq!(reduce(RED_DEC, false, 6, 5), 5);
+        assert_eq!(reduce(RED_AND, false, 0b1100, 0b1010), 0b1000);
+        assert_eq!(reduce(RED_OR, false, 0b1100, 0b1010), 0b1110);
+        assert_eq!(reduce(7, false, 0b1100, 0b1010), 0b0110);
+    }
+
+    /// A QMD runs when its dependence count reaches 0: a completed QMD
+    /// decrements the count of its dependent QMD, DECREMENT_DEPENDENCE
+    /// decrements it by OFFSET_MINUS_ONE plus 1, and decrements before the
+    /// QMD is scheduled count when it is.
+    #[test]
+    fn a_dependent_qmd_runs_when_its_count_reaches_0() {
+        let mut first = qmd(0);
+        set_release(&mut first, 24, GPU + 0x1800, ONE_WORD, 1);
+        set_dependent(&mut first, GPU + 0x1100, QMD_DECREMENT_DEPENDENCE);
+        let mut second = qmd(2);
+        set_release(&mut second, 24, GPU + 0x1810, ONE_WORD, 1);
+        let mut third = qmd(2);
+        set_release(&mut third, 24, GPU + 0x1820, ONE_WORD, 1);
+        let mut words = pcas2(GPU + 0x1100, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 3));
+        words.extend(pcas2(GPU + 0x1100, 7));
+        // DECREMENT_DEPENDENCE by 2, then SCHEDULE.
+        words.extend(pcas2(GPU + 0x1200, 7 | 1 << 14));
+        words.extend(pcas2(GPU + 0x1200, 2));
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &first);
+        put_qmd(&mut memory, 0x1100, &second);
+        put_qmd(&mut memory, 0x1200, &third);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, 12), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        assert_eq!(u32_at(&memory, 0x1810), 0);
+        channel
+            .run(&gpfifo_entry(12, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1810), 1);
+        channel
+            .run(&gpfifo_entry(18, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1820), 0);
+        channel
+            .run(&gpfifo_entry(24, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1820), 1);
+    }
+
+    /// A QMD scheduled on one channel runs when another channel decrements
+    /// its dependence count.
+    #[test]
+    fn the_channels_share_their_qmds() {
+        let mut qmd = qmd(1);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD, 1);
+        let mut words = pcas2(GPU + 0x1000, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 7));
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &qmd);
+        let syncpoints = SyncPoints::default();
+        let channels = Channels::default();
+        channels.with(1, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, 6)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channels.with(2, |channel| {
+            channel.queue_entries(&gpfifo_entry(6, 6)).unwrap()
+        });
+        channels
+            .pump_all(&mappings, &mut memory, &syncpoints)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+    }
+
+    /// The report names each channel with its waiting work, and the
+    /// count of QMDs in the table.
+    #[test]
+    fn the_reports_name_the_waiting_work_and_the_qmds() {
+        let channels = Channels::default();
+        channels.with(3, |channel| {
+            channel.queue_entries(&gpfifo_entry(0, 6)).unwrap()
+        });
+        let report = channels.report();
+        assert_eq!(report.len(), 1);
+        assert!(
+            report[0].starts_with("GPU channel of sync point 3: 1 pieces of work wait, first "),
+            "{}",
+            report[0]
+        );
+        assert_eq!(channels.qmd_report(), ["0 QMDs in the table"]);
+    }
+
+    /// INCREMENT_DEPENDENCE adds to the count, NOP and INVALIDATE change
+    /// nothing, SCHEDULE does not run a completed QMD again, and
+    /// INVALIDATE_COPY_SCHEDULE loads its count again with the changes that
+    /// came after it completed.
+    #[test]
+    fn pcas_actions_change_the_count_as_in_lichii() {
+        // RELEASE0 adds 1 to the word at 0x1800 each time that the QMD runs.
+        let mut qmd = qmd(1);
+        set_release(&mut qmd, 24, GPU + 0x1800, ONE_WORD | REDUCTION, 1);
+        let mut words = Vec::new();
+        for value in [3, 0xc, 1, 0, 7, 7, 2, 7, 3] {
+            words.extend(pcas2(GPU + 0x1000, value));
+        }
+        let (mappings, mut memory, _) = setup(&words);
+        put_qmd(&mut memory, 0x1000, &qmd);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, 30), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channel
+            .run(&gpfifo_entry(30, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        channel
+            .run(&gpfifo_entry(36, 12), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 1);
+        // The count of 1 with the decrement after the completion is 0.
+        channel
+            .run(&gpfifo_entry(48, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 2);
+    }
+
+    /// The last word of an inline QMD writes the QMD to its address, and
+    /// runs it unless it has REQUIRE_SCHEDULING_PCAS without
+    /// SEND_PCAS_ENABLE.
+    #[test]
+    fn an_inline_qmd_runs_unless_it_waits_for_a_pcas() {
+        let inline = |qmd: &[u32; QMD_WORDS], control: u32| {
+            let mut words = vec![
+                header(1, 1, SET_OBJECT, 1),
+                AMPERE_COMPUTE_B,
+                header(1, 1, SET_QMD_VIRTUALIZATION_CONTROL, 1),
+                control,
+                header(1, 1, SET_INLINE_QMD_ADDRESS_A, 2 + QMD_WORDS as u32),
+                0,
+                ((GPU + 0x1000) >> 8) as u32,
+            ];
+            words.extend(qmd);
+            words
+        };
+        let mut plain = qmd(0);
+        set_release(&mut plain, 24, GPU + 0x1800, ONE_WORD, 3);
+        let (mappings, mut memory, entry) = setup(&inline(&plain, 0));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000 + 18 * 4), 0x30);
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+        // REQUIRE_SCHEDULING_PCAS (140) is bit 12 of word 4.
+        let mut waiting = plain;
+        waiting[4] |= 1 << 12;
+        let mut words = inline(&waiting, 0);
+        let length = words.len();
+        words.extend(pcas2(GPU + 0x1000, 2));
+        let (mappings, mut memory, _) = setup(&words);
+        let mut channel = Channel::default();
+        channel
+            .run(&gpfifo_entry(0, length), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000 + 18 * 4), 0x30);
+        assert_eq!(u32_at(&memory, 0x1800), 0);
+        channel
+            .run(&gpfifo_entry(length, 6), &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+        // SEND_PCAS_ENABLE (24) runs it at once.
+        let (mappings, mut memory, entry) = setup(&inline(&waiting, 1 << 24));
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1800), 3);
+    }
+
+    /// What the null GPU cannot do for a QMD gives an error that names it.
+    #[test]
+    fn qmds_that_smac_cannot_run_give_errors() {
+        let error =
+            |words: &[u32], qmd: &[u32; QMD_WORDS]| run_qmd(words, qmd).0.unwrap_err().to_string();
+        let plain = qmd(0);
+        assert_eq!(
+            error(&pcas2(GPU + 0x1000, 6), &plain),
+            "unsupported: GPU SEND_SIGNALING_PCAS2_B 0x6 for the QMD at 0x100001000: Smac does \
+             not run the PCAS action INCREMENT_PUT (0x6)"
+        );
+        assert!(
+            error(&pcas2(GPU + 0x1000, 0xf), &plain).ends_with("which clc7c0.h does not define")
+        );
+        assert!(error(&pcas(SEND_PCAS_B, GPU + 0x1000, 0), &plain).contains("SEND_PCAS_B"));
+        assert_eq!(
+            error(&pcas2(0x2_0000_0000, 2), &plain),
+            "unsupported: GPU QMD at 0x200000000, which is not mapped"
+        );
+        let mut old = plain;
+        old[18] = 0x23;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &old).contains("version 02_03"));
+        // IS_QUEUE (136) is bit 8 of word 4.
+        let mut queue = plain;
+        queue[4] |= 1 << 8;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &queue).contains("IS_QUEUE"));
+        // A release of four words, with a timestamp, and one with a trap.
+        let mut four_words = plain;
+        set_release(&mut four_words, 28, GPU + 0x1800, 1 << 23, 1);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &four_words).contains("RELEASE1"));
+        let mut trap = plain;
+        set_release(&mut trap, 52, GPU + 0x1800, ONE_WORD | 1 << 27, 1);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &trap).contains("RELEASE2"));
+        // A count of 1, decremented by 2 after the load.
+        let mut words = pcas2(GPU + 0x1000, 3).to_vec();
+        words.extend(pcas2(GPU + 0x1000, 7 | 1 << 14));
+        assert_eq!(
+            error(&words, &qmd(1)),
+            "unsupported: GPU QMD at 0x100001000: its dependence count went below 0, to -1"
+        );
+        let mut increment_put = plain;
+        set_dependent(&mut increment_put, GPU + 0x1100, 0);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &increment_put).contains("QMD_INCREMENT_PUT"));
+        // DEPENDENT_QMD1_ENABLE (517) is bit 5 of word 16.
+        let mut second = plain;
+        second[16] = 1 << 5;
+        assert!(error(&pcas2(GPU + 0x1000, 2), &second).contains("DEPENDENT_QMD1_POINTER"));
+        // A QMD that loads itself again when it completes.
+        let mut endless = plain;
+        set_dependent(&mut endless, GPU + 0x1000, QMD_INVALIDATE_COPY_SCHEDULE);
+        assert!(error(&pcas2(GPU + 0x1000, 2), &endless).contains("a chain of more than 256"));
     }
 }

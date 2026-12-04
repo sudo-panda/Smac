@@ -190,6 +190,9 @@ pub mod nvdrv;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod null_gpu;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod mme;
+
 pub mod gpu_vm;
 
 pub mod account;
@@ -211,6 +214,10 @@ pub mod tzdata;
 pub mod tz;
 
 pub mod shared_font;
+
+pub mod tiling;
+
+pub mod copy_engine;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod context;

@@ -100,6 +100,10 @@ impl GpuMemory for ContextMemory<'_> {
     fn warn(&mut self, text: String) {
         self.0.warn(text);
     }
+
+    fn uptime(&self) -> std::time::Duration {
+        self.0.uptime()
+    }
 }
 
 /// The commands that send an ioctl: Ioctl, Ioctl2 with a second input
