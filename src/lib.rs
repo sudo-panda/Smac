@@ -95,6 +95,7 @@ pub mod pctl;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod bsd;
+pub mod gpu_capture;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nifm;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

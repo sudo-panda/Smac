@@ -355,6 +355,20 @@ const BIND_GROUP_STRIDE: u32 = 0x20 / 4;
 pub const BIND_GROUPS: usize = 5;
 pub const CONSTANT_BUFFER_SLOTS: usize = 18;
 
+/// BEGIN and SET_PIPELINE_SHADER(0) of AMPERE_B (clc797.h), in words, and
+/// the distance between the methods of two pipeline stages. In each stage:
+/// SET_PIPELINE_SHADER (ENABLE 0:0, TYPE 7:4), then
+/// SET_PIPELINE_PROGRAM_ADDRESS_A (UPPER 7:0) at 0x14 and _B at 0x18.
+const BEGIN: u32 = 0x1618 / 4;
+
+/// CLEAR_SURFACE and SET_COLOR_CLEAR_VALUE(0) of AMPERE_B (clc797.h), in
+/// words.
+const CLEAR_SURFACE: u32 = 0x19d0 / 4;
+const COLOR_CLEAR_VALUE: u32 = 0xd80 / 4;
+const PIPELINE_SHADER: u32 = 0x2000 / 4;
+const PIPELINE_STRIDE: u32 = 0x40 / 4;
+const PIPELINES: u32 = 6;
+
 /// SET_FALCON04 of AMPERE_B (clc797.h), in words, and
 /// SET_MME_SHADOW_SCRATCH(0).
 const SET_FALCON04: u32 = 0x2310 / 4;
@@ -763,6 +777,49 @@ impl Channel {
         Ok(Segment::Goes)
     }
 
+    /// A description of the color targets of `subchannel`, for the capture:
+    /// SET_CT_SELECT (TARGET_COUNT 3:0) and, for each target,
+    /// SET_COLOR_TARGET_A/B (address), WIDTH, HEIGHT and FORMAT (clc797.h).
+    fn color_targets(&self, subchannel: usize, what: &str) -> String {
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let count = value(0x121c / 4) & 0xf;
+        let mut text = format!("{what}: {count} color targets");
+        for target in 0..count.max(1) {
+            let base = (0x800 + target * 0x40) / 4;
+            let address = u64::from(value(base) & 0xff) << 32 | u64::from(value(base + 1));
+            text += &format!(
+                "; {address:#x} {}x{} format {:#x}",
+                value(base + 2) & 0xfff_ffff,
+                value(base + 3) & 0x1_ffff,
+                value(base + 4) & 0xff
+            );
+        }
+        text
+    }
+
+    /// For `SMAC_GPU_CAPTURE` (gpu_capture.rs): counts a draw and saves the
+    /// programs of its enabled pipeline stages.
+    fn capture_draw(&self, subchannel: usize, mappings: &GpuMappings, memory: &mut dyn GpuMemory) {
+        let Some(capture) = crate::gpu_capture::capture() else {
+            return;
+        };
+        capture.draw();
+        capture.target(self.color_targets(subchannel, "draw"));
+        for stage in 0..PIPELINES {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            let shader = self.engine_value(subchannel, base);
+            if shader & 1 == 0 {
+                continue;
+            }
+            let address = u64::from(self.engine_value(subchannel, base + 0x14 / 4) & 0xff) << 32
+                | u64::from(self.engine_value(subchannel, base + 0x18 / 4));
+            capture.program(shader >> 4 & 0xf, address, |at, bytes| {
+                is_mapped(mappings, at, bytes.len() as u64)
+                    && read_gpu_into(mappings, memory, at, bytes).is_ok()
+            });
+        }
+    }
+
     /// Writes `value` to the method `method` (in words) of `subchannel`.
     fn call(
         &mut self,
@@ -818,6 +875,22 @@ impl Channel {
                     ((method - BIND_GROUP_CONSTANT_BUFFER) / BIND_GROUP_STRIDE) as usize,
                     value,
                 )
+            }
+            (AMPERE_B, BEGIN) => {
+                self.capture_draw(subchannel, mappings, memory);
+                Ok(())
+            }
+            (AMPERE_B, CLEAR_SURFACE) => {
+                if let Some(capture) = crate::gpu_capture::capture() {
+                    let color: Vec<u32> = (0..4)
+                        .map(|i| self.engine_value(subchannel, COLOR_CLEAR_VALUE + i))
+                        .collect();
+                    capture.target(format!(
+                        "{} with {value:#x} color {color:x?}",
+                        self.color_targets(subchannel, "clear")
+                    ));
+                }
+                Ok(())
             }
             (AMPERE_B, SET_FALCON04) => {
                 self.engine.insert((subchannel, MME_SCRATCH_0), 1);
@@ -2795,6 +2868,36 @@ mod tests {
             Channel::default()
                 .run(&entry, &mappings, &mut memory)
                 .is_err()
+        );
+    }
+
+    /// The capture describes each color target of SET_CT_SELECT: its
+    /// address, size and format.
+    #[test]
+    fn the_capture_describes_the_color_targets() {
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, 0x121c / 4, 1),
+            2,
+        ];
+        for (target, address) in [(0, 0x1_0000_2000_u64), (1, 0x2_0000_0000)] {
+            words.extend([
+                header(1, 0, (0x800 + target * 0x40) / 4, 5),
+                (address >> 32) as u32,
+                address as u32,
+                1280,
+                720,
+                0xd5,
+            ]);
+        }
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(
+            channel.color_targets(0, "draw"),
+            "draw: 2 color targets; 0x100002000 1280x720 format 0xd5; 0x200000000 1280x720 \
+             format 0xd5"
         );
     }
 

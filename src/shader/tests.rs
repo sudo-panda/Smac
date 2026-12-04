@@ -936,3 +936,25 @@ fn translate_folder() {
     }
     println!("{translated} of {programs} programs translate; {compiled} compile");
 }
+
+/// A development aid: prints the decoded instructions of the program in the
+/// file that `SMAC_SHADER_FILE` names, up to the first that the decoder
+/// refuses. Run it with `cargo test --lib decode_file -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "needs SMAC_SHADER_FILE"]
+fn decode_file() {
+    let path = std::env::var("SMAC_SHADER_FILE").expect("SMAC_SHADER_FILE");
+    let bytes = std::fs::read(path).expect("a program");
+    let mut offset = 0x80;
+    while let Some(instr) = bytes.get(offset..offset + 16) {
+        match super::decode::decode(instr.try_into().expect("16 bytes"), offset as u32) {
+            Ok(instr) => println!("{offset:#06x} {:?} {:?}", instr.guard, instr.op),
+            Err(error) => {
+                println!("{offset:#06x} {error}");
+                break;
+            }
+        }
+        offset += 16;
+    }
+}
