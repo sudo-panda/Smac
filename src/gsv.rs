@@ -38,6 +38,8 @@ pub struct Graphics {
     pub native: NativeObjects,
     pub channels: crate::null_gpu::Channels,
     pub slot_waits: SlotWaits,
+    /// Where presents send their frames.
+    pub screen: crate::compositor::Screen,
 }
 
 /// A request of SyncptSession 201: signal `event` once the sync point
@@ -110,6 +112,18 @@ struct NativeState {
     next_image: u32,
     /// Each decoder image of command 911, by ID.
     decoder_images: BTreeMap<u32, DecoderImage>,
+    /// Each native image pool of command 429, by its first image ID.
+    pools: BTreeMap<u32, NativePool>,
+}
+
+/// A native image pool: its native memory, the size of each image, and
+/// the number of images. Image `first + i` is at `i` times the size from the
+/// address of the memory (Lichii nx2_gsv.h, Composite and CreateNativeImage).
+#[derive(Clone, Copy, Debug)]
+struct NativePool {
+    memory: u32,
+    size: u64,
+    count: u32,
 }
 
 /// A decoder image: its layout and its offset in its native memory.
@@ -176,6 +190,17 @@ struct NativeMemory {
 impl NativeObjects {
     fn lock(&self) -> MutexGuard<'_, NativeState> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The address of the native image `id`, if its pool's memory is bound.
+    pub fn image_address(&self, id: u32) -> Option<u64> {
+        let native = self.lock();
+        let (&first, pool) = native.pools.range(..=id).next_back()?;
+        if id - first >= pool.count {
+            return None;
+        }
+        let memory = native.memories.get(&pool.memory)?;
+        Some(memory.address? + u64::from(id - first) * pool.size)
     }
 }
 
@@ -761,7 +786,7 @@ impl GraphicsSupervisor {
         request: &Request,
     ) -> Result<Reply, Error> {
         let (preference, count) = image_preference(request, 429)?;
-        image_layout(&preference, 429)?;
+        let (size, _) = image_layout(&preference, 429)?;
         let memory = request
             .bytes::<4>(0x44)
             .map(u32::from_le_bytes)
@@ -783,6 +808,14 @@ impl GraphicsSupervisor {
                 "GraphicsSupervisor 429 with {count} images, more than the IDs after {id}"
             ))
         })?;
+        native.pools.insert(
+            id,
+            NativePool {
+                memory,
+                size,
+                count: count.max(1),
+            },
+        );
         drop(native);
         undocumented(context, "GraphicsSupervisor 429", id.to_le_bytes().to_vec())
     }
@@ -976,7 +1009,11 @@ impl GraphicsSupervisor {
             context,
             "GraphicsSupervisor 305",
             "a vi2 session",
-            Box::new(Vi2Session::new(self.graphics.vsync.clone())),
+            Box::new(Vi2Session::new(
+                self.graphics.vsync.clone(),
+                self.graphics.native.clone(),
+                self.graphics.screen.clone(),
+            )),
         )
     }
 
@@ -2580,6 +2617,11 @@ pub struct Vi2Session {
     last_deadline: Option<Instant>,
     /// The deadline of the present that waits for it.
     pending: Option<Instant>,
+    /// The native objects, for the images that presents show.
+    native: NativeObjects,
+    /// Where presents send their frames, and their number.
+    screen: crate::compositor::Screen,
+    frames: u64,
 }
 
 /// The deadline of the next present, after the present whose deadline was
@@ -2657,11 +2699,56 @@ const LAYER_BUFFER_SLOTS: u64 = 0x7fff;
 
 impl Vi2Session {
     /// A session whose native events fire with `vsync`.
-    pub fn new(vsync: Vsync) -> Vi2Session {
+    pub fn new(
+        vsync: Vsync,
+        native: NativeObjects,
+        screen: crate::compositor::Screen,
+    ) -> Vi2Session {
         Vi2Session {
             vsync,
+            native,
+            screen,
             ..Vi2Session::default()
         }
+    }
+
+    /// With the Metal GPU (metal_gpu.rs), sends the image of a present to
+    /// the screen as a frame: the color target at the address of native
+    /// image `image`. `SMAC_FRAME_EVERY=<n>` sends only every n-th frame.
+    fn show(&mut self, image: u32) -> Result<(), Error> {
+        let Some(gpu) = crate::metal_gpu::metal_gpu() else {
+            return Ok(());
+        };
+        // The draws of the frame go to the GPU at its present.
+        gpu.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .flush();
+        self.frames += 1;
+        let every = std::env::var("SMAC_FRAME_EVERY")
+            .ok()
+            .and_then(|every| every.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        if !self.frames.is_multiple_of(every) {
+            return Ok(());
+        }
+        let Some(address) = self.native.image_address(image) else {
+            return Ok(());
+        };
+        let read = gpu
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .read_rgba(address)
+            .map_err(|error| Error::Unsupported(format!("Vi2Session 229: {error}")))?;
+        if let Some((width, height, pixels)) = read {
+            self.screen.send(crate::compositor::Frame::from_rgba(
+                self.frames,
+                width,
+                height,
+                pixels,
+            ));
+        }
+        Ok(())
     }
 
     /// Command 31 (AcquireNativeEvent in Lichii): takes a u32 slot below 8
@@ -2987,6 +3074,7 @@ impl Vi2Session {
             })?;
             return Ok(Reply::default());
         }
+        self.show(tipc_word("Vi2Session 229", request, 3)?)?;
         if recorder != 0 {
             let frequency = crate::console::Console::Switch2.counter_frequency() as u128;
             let ticks = context.uptime().as_nanos() * frequency / 1_000_000_000;
@@ -3659,7 +3747,11 @@ mod tests {
     fn native_events_fire_at_each_vertical_sync() {
         let mut context = TestContext::default();
         let vsync = Vsync::default();
-        let mut vi2 = Vi2Session::new(vsync.clone());
+        let mut vi2 = Vi2Session::new(
+            vsync.clone(),
+            NativeObjects::default(),
+            crate::compositor::Screen::default(),
+        );
         for (slot, event) in [(0, 0), (7, 1), (0, 0)] {
             let request = Request {
                 data: u32::to_le_bytes(slot).to_vec(),
@@ -3689,7 +3781,11 @@ mod tests {
     /// A vi2 session whose native event of `slot` exists.
     fn vi2_with_slot(slot: u32, context: &mut TestContext) -> (Vi2Session, Vsync) {
         let vsync = Vsync::default();
-        let mut vi2 = Vi2Session::new(vsync.clone());
+        let mut vi2 = Vi2Session::new(
+            vsync.clone(),
+            NativeObjects::default(),
+            crate::compositor::Screen::default(),
+        );
         let acquire = Request {
             data: slot.to_le_bytes().to_vec(),
             ..tipc(31)
@@ -3805,7 +3901,11 @@ mod tests {
     fn a_native_event_binds_to_the_vertical_sync() {
         let mut context = TestContext::default();
         let vsync = Vsync::default();
-        let mut vi2 = Vi2Session::new(vsync.clone());
+        let mut vi2 = Vi2Session::new(
+            vsync.clone(),
+            NativeObjects::default(),
+            crate::compositor::Screen::default(),
+        );
         let error = Session::invoke(&mut vi2, &mut context, &bind(2)).unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -4749,6 +4849,16 @@ mod tests {
             let reply = Session::invoke(&mut supervisor, &mut context, &image(count, 1)).unwrap();
             assert_eq!(reply.data, id.to_le_bytes());
         }
+        // The images of a pool follow each other from the address of its
+        // memory; an ID of no pool has no address.
+        let native = &supervisor.graphics.native;
+        let base = 0x20_0400_0000;
+        let size = native.image_address(2).unwrap() - base;
+        assert!(size > 0);
+        assert_eq!(native.image_address(1), Some(base));
+        assert_eq!(native.image_address(3), Some(base + 2 * size));
+        assert_eq!(native.image_address(4), Some(base));
+        assert_eq!(native.image_address(7), None);
         assert!(Session::invoke(&mut supervisor, &mut context, &image(1, 9)).is_err());
         let error = Session::invoke(&mut supervisor, &mut context, &image(u32::MAX, 1));
         assert_eq!(

@@ -28,7 +28,8 @@
 //! dependence count is 0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::gpu_vm::{GpuMappings, SMALL_PAGE_SIZE};
@@ -333,7 +334,99 @@ pub struct Channel {
     /// True while a macro runs: its methods come to `call`, and the MME did
     /// their MME DMA work.
     in_macro: bool,
+    /// True after DRAW_INDEX_BUFFER: the draw at END is indexed (Eden
+    /// DrawManager, draw_indexed).
+    indexed: bool,
+    /// The last LOAD_CONSTANT_BUFFER write to each constant buffer, by its
+    /// GPU address: a number that no other write has.
+    constant_buffer_writes: HashMap<u64, u64>,
+    /// The ID of the ZPASS_PIXEL_CNT sample counter of the channel, made on
+    /// first use.
+    sample_counter: OnceLock<u64>,
+    /// The instance of the draw at END: BEGIN INSTANCE_ID (27:26) FIRST
+    /// sets it to 0, SUBSEQUENT adds 1, and UNCHANGED keeps it (clc797.h).
+    instance: u32,
 }
+
+/// END, DRAW_INDEX_BUFFER (the index count) and the other methods of a
+/// draw of AMPERE_B (clc797.h), in words.
+const END: u32 = 0x1614 / 4;
+const DRAW_INDEX_BUFFER: u32 = 0x17e0 / 4;
+const INDEX_BUFFER_A: u32 = 0x17c8 / 4;
+const INDEX_BUFFER_E: u32 = 0x17d8 / 4;
+const INDEX_BUFFER_F: u32 = 0x17dc / 4;
+const VERTEX_ARRAY_START: u32 = 0xd74 / 4;
+const DRAW_VERTEX_ARRAY: u32 = 0xd78 / 4;
+const GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434 / 4;
+const GLOBAL_BASE_INSTANCE_INDEX: u32 = 0x1438 / 4;
+const CT_SELECT: u32 = 0x121c / 4;
+const VIEWPORT_SCALE_X: u32 = 0xa00 / 4;
+const VIEWPORT_Z_CLIP: u32 = 0xd7c / 4;
+/// The depth and stencil methods of AMPERE_B (clc797.h), in words:
+/// SET_ZT_A (SET_ZT_B and SET_ZT_FORMAT follow), SET_ZT_SIZE_A (SET_ZT_SIZE_B
+/// follows), SET_ZT_SELECT, SET_DEPTH_TEST, SET_DEPTH_WRITE, SET_DEPTH_FUNC,
+/// SET_STENCIL_TEST, SET_STENCIL_OP_FAIL (OP_ZFAIL, OP_ZPASS, FUNC,
+/// FUNC_REF, FUNC_MASK and MASK follow), SET_TWO_SIDED_STENCIL_TEST,
+/// SET_BACK_STENCIL_OP_FAIL (OP_ZFAIL, OP_ZPASS and FUNC follow),
+/// SET_BACK_STENCIL_FUNC_REF (MASK and FUNC_MASK follow),
+/// SET_Z_CLEAR_VALUE and SET_STENCIL_CLEAR_VALUE.
+const ZT_A: u32 = 0xfe0 / 4;
+/// SET_SCISSOR_ENABLE(0) of AMPERE_B (clc797.h), in words:
+/// SET_SCISSOR_HORIZONTAL(0) (XMIN 15:0, XMAX 31:16) and
+/// SET_SCISSOR_VERTICAL(0) (YMIN 15:0, YMAX 31:16) follow.
+const SCISSOR_ENABLE: u32 = 0xe00 / 4;
+/// SET_ZPASS_PIXEL_COUNT (ENABLE 0:0) and CLEAR_REPORT_VALUE (TYPE 4:0, 1
+/// ZPASS_PIXEL_CNT) of AMPERE_B (clc797.h), in words, and the REPORT
+/// values of SET_REPORT_SEMAPHORE_D that give the passed samples.
+const ZPASS_PIXEL_COUNT: u32 = 0x1514 / 4;
+/// SET_GLOBAL_RENDER_ENABLE_A and SET_RENDER_ENABLE_A of AMPERE_B
+/// (clc797.h), in words: methods B (OFFSET_LOWER) and C (MODE 2:0) follow
+/// each.
+const GLOBAL_RENDER_ENABLE_A: u32 = 0x130 / 4;
+const RENDER_ENABLE_A: u32 = 0x1550 / 4;
+const CLEAR_REPORT_VALUE: u32 = 0x1530 / 4;
+const REPORT_ZPASS_PIXEL_CNT: u32 = 0x02;
+const REPORT_ZPASS_PIXEL_CNT64: u32 = 0x15;
+const ZT_SIZE_A: u32 = 0x1228 / 4;
+const ZT_SELECT: u32 = 0x1538 / 4;
+const DEPTH_TEST: u32 = 0x12cc / 4;
+const DEPTH_WRITE: u32 = 0x12e8 / 4;
+const DEPTH_FUNC: u32 = 0x130c / 4;
+const STENCIL_TEST: u32 = 0x1380 / 4;
+const STENCIL_OP_FAIL: u32 = 0x1384 / 4;
+const TWO_SIDED_STENCIL_TEST: u32 = 0x1594 / 4;
+const BACK_STENCIL_OP_FAIL: u32 = 0x1598 / 4;
+const BACK_STENCIL_FUNC_REF: u32 = 0xf54 / 4;
+const Z_CLEAR_VALUE: u32 = 0xd90 / 4;
+const STENCIL_CLEAR_VALUE: u32 = 0xda0 / 4;
+/// The blend methods of AMPERE_B (clc797.h), in words:
+/// SET_BLEND_STATE_PER_TARGET, SET_BLEND_CONST_RED (GREEN, BLUE and ALPHA
+/// follow), SET_BLEND_SEPARATE_FOR_ALPHA, the common equation
+/// (SET_BLEND_COLOR_OP, _COLOR_SOURCE_COEFF, _COLOR_DEST_COEFF, _ALPHA_OP,
+/// _ALPHA_SOURCE_COEFF and _ALPHA_DEST_COEFF), SET_BLEND(i),
+/// SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j) (the equation of target j
+/// follows it in the same order, 8 words a target), SET_CT_WRITE(i) and
+/// SET_SINGLE_CT_WRITE_CONTROL.
+const BLEND_STATE_PER_TARGET: u32 = 0x12e4 / 4;
+const BLEND_CONST_RED: u32 = 0x131c / 4;
+const BLEND_SEPARATE_FOR_ALPHA: u32 = 0x133c / 4;
+const BLEND_EQUATION: [u32; 6] = [
+    0x1340 / 4,
+    0x1344 / 4,
+    0x1348 / 4,
+    0x134c / 4,
+    0x1350 / 4,
+    0x1358 / 4,
+];
+const BLEND: u32 = 0x1360 / 4;
+const BLEND_PER_TARGET: u32 = 0x1e00 / 4;
+const CT_WRITE: u32 = 0x1a00 / 4;
+const SINGLE_CT_WRITE_CONTROL: u32 = 0xf90 / 4;
+const VERTEX_ATTRIBUTE_A: u32 = 0x1160 / 4;
+const VERTEX_STREAM_SIZE_A: u32 = 0x600 / 4;
+const VERTEX_STREAM_A_FORMAT: u32 = 0x1c00 / 4;
+const VERTEX_STREAM_INSTANCE_A: u32 = 0x1880 / 4;
+const TEX_HEADER_POOL_A: u32 = 0x1574 / 4;
 
 /// SET_CONSTANT_BUFFER_SELECTOR_B (ADDRESS_UPPER 7:0) and _C, and
 /// LOAD_CONSTANT_BUFFER_OFFSET (15:0) and LOAD_CONSTANT_BUFFER(0) to (15)
@@ -507,6 +600,13 @@ impl Channels {
         memory: &mut dyn GpuMemory,
         syncpoints: &SyncPoints,
     ) -> Result<(), Error> {
+        // Between submissions the CPU can write the memory that the Metal
+        // GPU copied for the draws of its batch.
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            gpu.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_copies();
+        }
         let mut channels = self.lock();
         loop {
             let mut ran = false;
@@ -777,6 +877,379 @@ impl Channel {
         Ok(Segment::Goes)
     }
 
+    /// The color target `target` of `subchannel` (SET_COLOR_TARGET_A to
+    /// FORMAT, clc797.h).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn color_target(&self, subchannel: usize, target: u32) -> crate::metal_gpu::TargetDesc {
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let base = (0x800 + target * 0x40) / 4;
+        crate::metal_gpu::TargetDesc {
+            address: u64::from(value(base) & 0xff) << 32 | u64::from(value(base + 1)),
+            width: value(base + 2) & 0xfff_ffff,
+            height: value(base + 3) & 0x1_ffff,
+            format: value(base + 4) & 0xff,
+            depth: false,
+        }
+    }
+
+    /// Whether draws and clears on `subchannel` render: both
+    /// SET_GLOBAL_RENDER_ENABLE_C and SET_RENDER_ENABLE_C MODE (2:0) must
+    /// allow it (clc797.h). FALSE (0) and TRUE (1) decide alone;
+    /// RENDER_IF_EQUAL (3) and RENDER_IF_NOT_EQUAL (4) compare the u64 at
+    /// the address of methods A and B with the u64 16 bytes after it, as
+    /// Mesa nvk lays them out (nvk_cmd_draw.c,
+    /// nvk_cmd_begin_cond_render_copy_engine). A mode that the program never
+    /// set is TRUE, the value that nvk sets at start.
+    fn render_enabled(
+        &self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+    ) -> Result<bool, Error> {
+        for a in [GLOBAL_RENDER_ENABLE_A, RENDER_ENABLE_A] {
+            let Some(&mode) = self.engine.get(&(subchannel, a + 2)) else {
+                continue;
+            };
+            let address = u64::from(self.engine_value(subchannel, a) & 0xff) << 32
+                | u64::from(self.engine_value(subchannel, a + 1));
+            let enabled = match mode & 7 {
+                0 => false,
+                1 => true,
+                3 | 4 => {
+                    let mut bytes = [0; 24];
+                    read_gpu_into(mappings, memory, address, &mut bytes)?;
+                    let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let second = u64::from_le_bytes(bytes[16..].try_into().unwrap());
+                    (first == second) == (mode & 7 == 3)
+                }
+                mode => {
+                    return Err(Error::Unsupported(format!(
+                        "GPU render enable mode {mode} at {address:#x}"
+                    )));
+                }
+            };
+            if !enabled {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// END on `subchannel`: `draw` runs if render enable allows it, while
+    /// the registers still hold the state of the draw. Then END ends the
+    /// indexed draw of DRAW_INDEX_BUFFER, as Eden DrawManager::DrawEnd does
+    /// after its draw.
+    fn end(
+        &mut self,
+        subchannel: usize,
+        mappings: &GpuMappings,
+        memory: &mut dyn GpuMemory,
+        draw: impl FnOnce(&Self, &mut dyn GpuMemory),
+    ) -> Result<(), Error> {
+        let drawn = self
+            .render_enabled(subchannel, mappings, memory)
+            .map(|enabled| {
+                if enabled {
+                    draw(self, memory);
+                }
+            });
+        self.indexed = false;
+        drawn
+    }
+
+    /// The ID of the sample counter of the channel.
+    fn sample_counter(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .sample_counter
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The samples that passed the tests since the counter was cleared:
+    /// those that the Metal GPU counts, or 0 for the null GPU, which draws
+    /// no pixels.
+    fn passed_samples(&self) -> u64 {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            return gpu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .samples(self.sample_counter());
+        }
+        0
+    }
+
+    /// The depth target of `subchannel`, if SET_ZT_SELECT TARGET_COUNT is
+    /// 1: SET_ZT_A/B (address), SET_ZT_FORMAT and SET_ZT_SIZE_A/B
+    /// (clc797.h).
+    fn depth_target(&self, subchannel: usize) -> Option<crate::metal_gpu::TargetDesc> {
+        let value = |method: u32| self.engine_value(subchannel, method);
+        (value(ZT_SELECT) & 1 == 1).then(|| crate::metal_gpu::TargetDesc {
+            address: u64::from(value(ZT_A) & 0xff) << 32 | u64::from(value(ZT_A + 1)),
+            width: value(ZT_SIZE_A) & 0xfff_ffff,
+            height: value(ZT_SIZE_A + 1) & 0x3_ffff,
+            format: value(ZT_A + 2) & 0xff,
+            depth: true,
+        })
+    }
+
+    /// The depth and stencil state of a draw on `subchannel` (clc797.h:
+    /// SET_DEPTH_TEST, SET_DEPTH_WRITE, SET_DEPTH_FUNC, SET_STENCIL_TEST,
+    /// the front stencil methods from SET_STENCIL_OP_FAIL, and the back
+    /// ones if SET_TWO_SIDED_STENCIL_TEST).
+    fn depth_state(&self, subchannel: usize) -> Option<crate::metal_draw::DepthState> {
+        use crate::metal_draw::{DepthState, StencilFace};
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let target = self.depth_target(subchannel)?;
+        let front = StencilFace {
+            fail: value(STENCIL_OP_FAIL),
+            depth_fail: value(STENCIL_OP_FAIL + 1),
+            pass: value(STENCIL_OP_FAIL + 2),
+            func: value(STENCIL_OP_FAIL + 3),
+            reference: value(STENCIL_OP_FAIL + 4) & 0xff,
+            func_mask: value(STENCIL_OP_FAIL + 5) & 0xff,
+            mask: value(STENCIL_OP_FAIL + 6) & 0xff,
+        };
+        let back = if value(TWO_SIDED_STENCIL_TEST) & 1 == 1 {
+            StencilFace {
+                fail: value(BACK_STENCIL_OP_FAIL),
+                depth_fail: value(BACK_STENCIL_OP_FAIL + 1),
+                pass: value(BACK_STENCIL_OP_FAIL + 2),
+                func: value(BACK_STENCIL_OP_FAIL + 3),
+                reference: value(BACK_STENCIL_FUNC_REF) & 0xff,
+                mask: value(BACK_STENCIL_FUNC_REF + 1) & 0xff,
+                func_mask: value(BACK_STENCIL_FUNC_REF + 2) & 0xff,
+            }
+        } else {
+            front
+        };
+        Some(DepthState {
+            target,
+            test: value(DEPTH_TEST) & 1 == 1,
+            write: value(DEPTH_WRITE) & 1 == 1,
+            func: value(DEPTH_FUNC),
+            stencil: (value(STENCIL_TEST) & 1 == 1).then_some([front, back]),
+        })
+    }
+
+    /// END with the Metal GPU (metal_draw.rs): draws with the state of the
+    /// registers of `subchannel`. A draw that the Metal GPU cannot do is
+    /// skipped, with a warning for each reason once: the null GPU keeps
+    /// the memory, semaphores and sync points right, so only its pixels
+    /// are missing.
+    fn metal_draw(&self, subchannel: usize, mappings: &GpuMappings, memory: &mut dyn GpuMemory) {
+        let Some(gpu) = crate::metal_gpu::metal_gpu() else {
+            return;
+        };
+        let state = self.draw_state(subchannel);
+        let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut read = |at: u64, bytes: &mut [u8]| {
+            is_mapped(mappings, at, bytes.len() as u64)
+                && read_gpu_into(mappings, memory, at, bytes).is_ok()
+        };
+        let result = match state {
+            Ok(state) => gpu
+                .draw(&state, &mut read)
+                .map_err(|error| error.to_string()),
+            Err(why) => Err(why),
+        };
+        if let Err(why) = result
+            && gpu.first_warning(&why)
+        {
+            memory.warn(format!("the Metal GPU skips a draw: {why}"));
+        }
+    }
+
+    /// The state of the draw at END on `subchannel` (clc797.h; Eden
+    /// DrawManager::DrawEnd).
+    fn draw_state(&self, subchannel: usize) -> Result<crate::metal_draw::DrawState, String> {
+        use crate::metal_draw::{Blend, DrawState, IndexBuffer, Stream};
+        let value = |method: u32| self.engine_value(subchannel, method);
+        let float = |method: u32| f32::from_bits(value(method));
+        let select = value(CT_SELECT);
+        let mut targets = Vec::new();
+        for n in 0..(select & 0xf) {
+            let target = self.color_target(subchannel, select >> (4 + 3 * n) & 7);
+            if target.format == 0 {
+                // Disabled targets at the end of the list take no
+                // attachment; the outputs for them go nowhere.
+                if (n + 1..(select & 0xf)).any(|later| {
+                    self.color_target(subchannel, select >> (4 + 3 * later) & 7)
+                        .format
+                        != 0
+                }) {
+                    return Err(format!("color target {n} of {select:#x} is disabled"));
+                }
+                break;
+            }
+            targets.push(target);
+        }
+        let mut programs = [None; 2];
+        for stage in 0..PIPELINES {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            let shader = value(base);
+            let address =
+                u64::from(value(base + 0x14 / 4) & 0xff) << 32 | u64::from(value(base + 0x18 / 4));
+            match (shader & 1, shader >> 4 & 0xf) {
+                (1, 1) => programs[0] = Some(address),
+                (1, 5) => programs[1] = Some(address),
+                (1, kind) => return Err(format!("the shader stage type {kind}")),
+                _ => {}
+            }
+        }
+        let [Some(vertex_program), Some(pixel_program)] = programs else {
+            return Err("a draw without a vertex or a pixel program".into());
+        };
+        let index_buffer = self.indexed.then(|| IndexBuffer {
+            address: u64::from(value(INDEX_BUFFER_A) & 0xff) << 32
+                | u64::from(value(INDEX_BUFFER_A + 1)),
+            size_log2: value(INDEX_BUFFER_E) & 3,
+            first: value(INDEX_BUFFER_F),
+        });
+        let (first, count) = if self.indexed {
+            (0, value(DRAW_INDEX_BUFFER))
+        } else {
+            (value(VERTEX_ARRAY_START), value(DRAW_VERTEX_ARRAY))
+        };
+        let mut streams = [Stream::default(); 16];
+        for (j, stream) in streams.iter_mut().enumerate() {
+            let j = j as u32;
+            let format = value(VERTEX_STREAM_A_FORMAT + 4 * j);
+            *stream = Stream {
+                address: u64::from(value(VERTEX_STREAM_A_FORMAT + 4 * j + 1) & 0xff) << 32
+                    | u64::from(value(VERTEX_STREAM_A_FORMAT + 4 * j + 2)),
+                size: u64::from(value(VERTEX_STREAM_SIZE_A + 2 * j) & 0xff) << 32
+                    | u64::from(value(VERTEX_STREAM_SIZE_A + 2 * j + 1)),
+                stride: format & 0xfff,
+                enabled: format >> 12 & 1 == 1,
+                instanced: value(VERTEX_STREAM_INSTANCE_A + j) & 1 == 1,
+                // SET_VERTEX_STREAM_A_FREQUENCY.
+                divisor: value(VERTEX_STREAM_A_FORMAT + 4 * j + 3),
+            };
+        }
+        let per_target = value(BLEND_STATE_PER_TARGET) & 1 == 1;
+        let single_write = value(SINGLE_CT_WRITE_CONTROL) & 1 == 1;
+        let blends = (0..targets.len() as u32)
+            .map(|n| {
+                let (separate, equation) = if per_target {
+                    let base = BLEND_PER_TARGET + 8 * n;
+                    (value(base), [1, 2, 3, 4, 5, 6].map(|i| value(base + i)))
+                } else {
+                    (value(BLEND_SEPARATE_FOR_ALPHA), BLEND_EQUATION.map(&value))
+                };
+                let [
+                    color_op,
+                    color_source,
+                    color_dest,
+                    mut alpha_op,
+                    mut alpha_source,
+                    mut alpha_dest,
+                ] = equation;
+                // Without SEPARATE_FOR_ALPHA, alpha blends as the color does.
+                if separate & 1 == 0 {
+                    (alpha_op, alpha_source, alpha_dest) = (color_op, color_source, color_dest);
+                }
+                Blend {
+                    enabled: value(BLEND + n) & 1 == 1,
+                    color_op,
+                    color_source,
+                    color_dest,
+                    alpha_op,
+                    alpha_source,
+                    alpha_dest,
+                    write: value(CT_WRITE + if single_write { 0 } else { n }),
+                }
+            })
+            .collect();
+        let scissor = (value(SCISSOR_ENABLE) & 1 == 1).then(|| {
+            let (horizontal, vertical) = (value(SCISSOR_ENABLE + 1), value(SCISSOR_ENABLE + 2));
+            [
+                horizontal & 0xffff,
+                horizontal >> 16,
+                vertical & 0xffff,
+                vertical >> 16,
+            ]
+        });
+        Ok(DrawState {
+            depth: self.depth_state(subchannel),
+            sample_counter: (value(ZPASS_PIXEL_COUNT) & 1 == 1).then(|| self.sample_counter()),
+            scissor,
+            topology: value(BEGIN) & 0xffff,
+            blends,
+            blend_constant: [0, 1, 2, 3].map(|i| float(BLEND_CONST_RED + i)),
+            first,
+            count,
+            base_vertex: value(GLOBAL_BASE_VERTEX_INDEX) as i32,
+            base_instance: self.instance + value(GLOBAL_BASE_INSTANCE_INDEX),
+            index_buffer,
+            targets,
+            viewport: [0, 1, 2, 3, 4, 5].map(|i| float(VIEWPORT_SCALE_X + i)),
+            depth_minus_one_to_one: value(VIEWPORT_Z_CLIP) & 1 == 0,
+            vertex_program,
+            pixel_program,
+            vertex_constant_buffers: self.constant_buffers[0].to_vec(),
+            pixel_constant_buffers: self.constant_buffers[4].to_vec(),
+            constant_buffer_writes: [0, 4].map(|group| {
+                self.constant_buffers[group]
+                    .iter()
+                    .map(|bound| {
+                        bound
+                            .and_then(|(address, _)| self.constant_buffer_writes.get(&address))
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            }),
+            attributes: std::array::from_fn(|i| value(VERTEX_ATTRIBUTE_A + i as u32)),
+            streams,
+            texture_headers: u64::from(value(TEX_HEADER_POOL_A) & 0xff) << 32
+                | u64::from(value(TEX_HEADER_POOL_A + 1)),
+        })
+    }
+
+    /// CLEAR_SURFACE with the Metal GPU (metal_gpu.rs): R, G, B and A
+    /// ENABLE at 5:2 and MRT_SELECT at 9:6 (clc797.h). Depth and stencil
+    /// clears, and clears of some of the channels, give an error.
+    /// CLEAR_SURFACE with the Metal GPU. A clear that the Metal GPU cannot
+    /// do is skipped with a warning for each reason once, as draws are
+    /// (`metal_draw`).
+    fn metal_clear(
+        &self,
+        subchannel: usize,
+        value: u32,
+        color: [u32; 4],
+        memory: &mut dyn GpuMemory,
+    ) {
+        let Some(gpu) = crate::metal_gpu::metal_gpu() else {
+            return;
+        };
+        // R_ENABLE 2:2 to A_ENABLE 5:5, and MRT_SELECT 9:6.
+        let channels = value >> 2 & 0xf;
+        let mut gpu = gpu.lock().unwrap_or_else(PoisonError::into_inner);
+        let desc = self.color_target(subchannel, value >> 6 & 0xf);
+        let mut result = match channels {
+            0 => Ok(()),
+            0xf => gpu.clear(desc, color),
+            _ => gpu.clear_masked(desc, color, channels),
+        };
+        // Z_ENABLE 0:0 and STENCIL_ENABLE 1:1.
+        if value & 3 != 0
+            && let Some(desc) = self.depth_target(subchannel)
+        {
+            let depth = (value & 1 == 1)
+                .then(|| f32::from_bits(self.engine_value(subchannel, Z_CLEAR_VALUE)));
+            let stencil =
+                (value & 2 == 2).then(|| self.engine_value(subchannel, STENCIL_CLEAR_VALUE) & 0xff);
+            result = result.and(gpu.clear_depth(desc, depth, stencil));
+        }
+        if let Err(error) = result {
+            let why = error.to_string();
+            if gpu.first_warning(&why) {
+                memory.warn(format!("the Metal GPU skips a clear: {why}"));
+            }
+        }
+    }
+
     /// A description of the color targets of `subchannel`, for the capture:
     /// SET_CT_SELECT (TARGET_COUNT 3:0) and, for each target,
     /// SET_COLOR_TARGET_A/B (address), WIDTH, HEIGHT and FORMAT (clc797.h).
@@ -877,18 +1350,43 @@ impl Channel {
                 )
             }
             (AMPERE_B, BEGIN) => {
+                match value >> 26 & 3 {
+                    0 => self.instance = 0,
+                    1 => self.instance += 1,
+                    _ => {}
+                }
                 self.capture_draw(subchannel, mappings, memory);
                 Ok(())
             }
+            (AMPERE_B, DRAW_INDEX_BUFFER) => {
+                self.indexed = true;
+                Ok(())
+            }
+            (AMPERE_B, END) => self.end(subchannel, mappings, memory, |channel, memory| {
+                channel.metal_draw(subchannel, mappings, memory)
+            }),
+            (AMPERE_B, CLEAR_REPORT_VALUE) => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if value & 0x1f == 1
+                    && let Some(gpu) = crate::metal_gpu::metal_gpu()
+                {
+                    gpu.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reset_samples(self.sample_counter());
+                }
+                Ok(())
+            }
             (AMPERE_B, CLEAR_SURFACE) => {
+                let color =
+                    [0, 1, 2, 3].map(|i| self.engine_value(subchannel, COLOR_CLEAR_VALUE + i));
                 if let Some(capture) = crate::gpu_capture::capture() {
-                    let color: Vec<u32> = (0..4)
-                        .map(|i| self.engine_value(subchannel, COLOR_CLEAR_VALUE + i))
-                        .collect();
                     capture.target(format!(
                         "{} with {value:#x} color {color:x?}",
                         self.color_targets(subchannel, "clear")
                     ));
+                }
+                if self.render_enabled(subchannel, mappings, memory)? {
+                    self.metal_clear(subchannel, value, color, memory);
                 }
                 Ok(())
             }
@@ -1067,6 +1565,9 @@ impl Channel {
         )?;
         self.engine
             .insert((subchannel, LOAD_CONSTANT_BUFFER_OFFSET), offset + 4);
+        static WRITES: AtomicU64 = AtomicU64::new(1);
+        self.constant_buffer_writes
+            .insert(address, WRITES.fetch_add(1, Ordering::Relaxed));
         Ok(())
     }
 
@@ -1340,12 +1841,28 @@ impl Channel {
         let report = operation >> 23 & 0x1f;
         match operation & 3 {
             // RELEASE and REPORT_ONLY write the same report: one word, or
-            // four words of the payload as a u64 and the GPU timestamp
-            // (Eden and Lichii, Maxwell3D::StampQueryResult).
-            0 | 2 if !reduction && report == 0 => {
-                let mut bytes = payload.to_le_bytes().to_vec();
+            // four words of the value as a u64 and the GPU timestamp (Eden
+            // and Lichii, Maxwell3D::StampQueryResult). The value is the
+            // payload, or the passed samples for ZPASS_PIXEL_CNT and
+            // ZPASS_PIXEL_CNT64.
+            0 | 2
+                if !reduction
+                    && matches!(
+                        report,
+                        0 | REPORT_ZPASS_PIXEL_CNT | REPORT_ZPASS_PIXEL_CNT64
+                    ) =>
+            {
+                let value = if report == 0 {
+                    u64::from(payload)
+                } else {
+                    self.passed_samples()
+                };
+                let mut bytes = if one_word {
+                    (value as u32).to_le_bytes().to_vec()
+                } else {
+                    value.to_le_bytes().to_vec()
+                };
                 if !one_word {
-                    bytes.extend_from_slice(&0u32.to_le_bytes());
                     bytes.extend_from_slice(&gpu_timestamp(memory).to_le_bytes());
                 }
                 release(mappings, memory, address, &bytes)
@@ -1473,6 +1990,12 @@ impl Channel {
                 .address
                 .wrapping_add(line as u64 * u64::from(transfer.pitch));
             write_gpu(mappings, memory, address, bytes)?;
+            // The Metal GPU's textures and copies of these bytes are old.
+            if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+                gpu.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .forget_textures(address..address + bytes.len() as u64);
+            }
         }
         self.i2m_semaphore(subchannel, transfer.launch, mappings, memory)
     }
@@ -1583,8 +2106,16 @@ impl Channel {
                 write_gpu(self.mappings, self.memory, address, bytes).map_err(|e| e.to_string())
             }
         }
-        crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
-            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))
+        let written = crate::copy_engine::run(&copy, &mut Gpu { mappings, memory })
+            .map_err(|error| Error::Unsupported(format!("GPU LAUNCH_DMA {launch:#x}: {error}")))?;
+        // The textures that the Metal GPU made from the bytes it wrote are
+        // old now.
+        if let Some(gpu) = crate::metal_gpu::metal_gpu() {
+            gpu.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_textures(written);
+        }
+        Ok(())
     }
 
     /// LAUNCH_DMA of AMPERE_DMA_COPY_B: SEMAPHORE_TYPE 4:3 (0 none, 1 one
@@ -2290,6 +2821,29 @@ mod tests {
         assert!(report(0x0080_f012).is_err());
     }
 
+    /// A report semaphore of ZPASS_PIXEL_CNT writes the passed samples,
+    /// which the null GPU, drawing no pixels, counts as 0.
+    #[test]
+    fn a_sample_count_report_of_the_null_gpu_is_0() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CLEAR_REPORT_VALUE, 1),
+            1,
+            header(1, 0, REPORT_SEMAPHORE_A, 4),
+            1,
+            0x1000,
+            7,
+            // RELEASE of REPORT ZPASS_PIXEL_CNT (27:23), one word.
+            0x1000_0000 | REPORT_ZPASS_PIXEL_CNT << 23,
+        ]);
+        memory.0[0x1000..0x1004].copy_from_slice(&[0xff; 4]);
+        Channel::default()
+            .run(&entry, &mappings, &mut memory)
+            .unwrap();
+        assert_eq!(u32_at(&memory, 0x1000), 0);
+    }
+
     /// Immediate data, non-increasing, increase-once and old headers give
     /// their arguments to the right methods, and a header continues in the
     /// next entry.
@@ -2898,6 +3452,342 @@ mod tests {
             channel.color_targets(0, "draw"),
             "draw: 2 color targets; 0x100002000 1280x720 format 0xd5; 0x200000000 1280x720 \
              format 0xd5"
+        );
+    }
+
+    /// The state of a draw comes from the methods: its topology and
+    /// vertices, color targets, viewport, programs and vertex streams. A
+    /// draw without a pixel program gives an error.
+    #[test]
+    fn a_draw_takes_its_state_from_the_methods() {
+        let program = |stage: u32, kind: u32, address: u32| {
+            [
+                header(1, 0, PIPELINE_SHADER + stage * PIPELINE_STRIDE, 1),
+                1 | kind << 4,
+                header(
+                    1,
+                    0,
+                    PIPELINE_SHADER + stage * PIPELINE_STRIDE + 0x14 / 4,
+                    2,
+                ),
+                1,
+                address,
+            ]
+        };
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            // One color target: target 2.
+            header(1, 0, CT_SELECT, 1),
+            1 | 2 << 4,
+            header(1, 0, (0x800 + 2 * 0x40) / 4, 5),
+            1,
+            0x8000,
+            8,
+            4,
+            0xd5,
+            header(1, 0, VIEWPORT_SCALE_X, 6),
+            4.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            0.5_f32.to_bits(),
+            4.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            0.5_f32.to_bits(),
+            // Stream 0: stride 32, enabled, at GPU 0x1_0000_3000.
+            header(1, 0, VERTEX_STREAM_A_FORMAT, 3),
+            32 | 1 << 12,
+            1,
+            0x3000,
+            header(1, 0, VERTEX_ATTRIBUTE_A, 1),
+            0x01 << 21 | 7 << 27,
+            header(1, 0, VERTEX_ARRAY_START, 2),
+            0,
+            3,
+            // Blending of target 0 with the common equation: ADD, ONE,
+            // ONE_MINUS_SRC_ALPHA, and alpha as the color (not separate).
+            header(1, 0, BLEND_EQUATION[0], 3),
+            0x8006,
+            0x4001,
+            0x4303,
+            header(1, 0, BLEND, 1),
+            1,
+            header(1, 0, CT_WRITE, 1),
+            0x1111,
+            header(1, 0, BLEND_CONST_RED, 1),
+            0.5_f32.to_bits(),
+            header(1, 0, BEGIN, 1),
+            4,
+        ];
+        words.extend(program(1, 1, 0x1000));
+        let without_pixel = words.len();
+        words.extend(program(5, 5, 0x2000));
+        let mut channel = Channel::default();
+        let (mappings, mut memory, entry) = setup(&words[..without_pixel]);
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(
+            channel.draw_state(0).err().as_deref(),
+            Some("a draw without a vertex or a pixel program")
+        );
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let state = channel.draw_state(0).unwrap();
+        assert_eq!((state.topology, state.first, state.count), (4, 0, 3));
+        assert!(state.index_buffer.is_none());
+        assert_eq!(state.targets.len(), 1);
+        assert_eq!(state.targets[0].address, 0x1_0000_8000);
+        assert_eq!(state.viewport, [4.0, 2.0, 0.5, 4.0, 2.0, 0.5]);
+        assert!(state.depth_minus_one_to_one);
+        assert_eq!(
+            (state.vertex_program, state.pixel_program),
+            (0x1_0000_1000, 0x1_0000_2000)
+        );
+        assert_eq!(state.attributes[0], 0x01 << 21 | 7 << 27);
+        assert_eq!(state.base_instance, 0);
+        assert_eq!(
+            state.blends,
+            [crate::metal_draw::Blend {
+                enabled: true,
+                color_op: 0x8006,
+                color_source: 0x4001,
+                color_dest: 0x4303,
+                alpha_op: 0x8006,
+                alpha_source: 0x4001,
+                alpha_dest: 0x4303,
+                write: 0x1111,
+            }]
+        );
+        assert_eq!(state.blend_constant, [0.5, 0.0, 0.0, 0.0]);
+        let stream = state.streams[0];
+        assert_eq!(
+            (stream.address, stream.stride, stream.enabled),
+            (0x1_0000_3000, 32, true)
+        );
+    }
+
+    /// BEGIN INSTANCE_ID counts the instance of a draw: FIRST (0) sets it
+    /// to 0, SUBSEQUENT (1) adds 1, UNCHANGED (2) keeps it; the global base
+    /// instance adds to it. SET_VERTEX_STREAM_A_FREQUENCY is the divisor.
+    #[test]
+    fn begin_counts_the_instances() {
+        let begin = |instance_id: u32| [header(1, 0, BEGIN, 1), 4 | instance_id << 26];
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, GLOBAL_BASE_INSTANCE_INDEX, 1),
+            10,
+            header(1, 0, VERTEX_STREAM_A_FORMAT + 4 + 3, 1),
+            3,
+        ];
+        for instance_id in [0, 1, 1, 2] {
+            words.extend(begin(instance_id));
+        }
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.instance, 2);
+        words.extend(begin(0));
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert_eq!(channel.instance, 0);
+        assert_eq!(channel.engine_value(0, GLOBAL_BASE_INSTANCE_INDEX), 10);
+        assert_eq!(channel.engine_value(0, VERTEX_STREAM_A_FORMAT + 4 + 3), 3);
+    }
+
+    /// The depth target comes from SET_ZT_* when SET_ZT_SELECT selects
+    /// one, and the depth state from the depth methods.
+    #[test]
+    fn the_depth_target_comes_from_its_methods() {
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, ZT_A, 3),
+            1,
+            0x4000,
+            0x0a,
+            header(1, 0, ZT_SIZE_A, 2),
+            640,
+            480,
+            header(1, 0, DEPTH_TEST, 1),
+            1,
+            header(1, 0, DEPTH_FUNC, 1),
+            0x201,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        assert!(channel.depth_target(0).is_none());
+        words.extend([header(1, 0, ZT_SELECT, 1), 1]);
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let state = channel.depth_state(0).unwrap();
+        let target = state.target;
+        assert_eq!(
+            (target.address, target.width, target.height, target.format),
+            (0x1_0000_4000, 640, 480, 0x0a)
+        );
+        assert!(target.depth && state.test && !state.write);
+        assert_eq!(state.func, 0x201);
+        assert!(state.stencil.is_none());
+    }
+
+    /// Render enable: FALSE and TRUE decide alone; RENDER_IF_EQUAL and
+    /// RENDER_IF_NOT_EQUAL compare the u64 at the address with the u64 16
+    /// bytes after it; a mode never set renders; both the global and the
+    /// regular mode must allow it.
+    #[test]
+    fn render_enable_follows_its_modes() {
+        let enabled = |methods: &[(u32, u32)], second: u64| {
+            let mut words = vec![header(1, 0, SET_OBJECT, 1), AMPERE_B];
+            for &(a, mode) in methods {
+                words.extend([header(1, 0, a, 3), 1, 0x1000, mode]);
+            }
+            let (mappings, mut memory, entry) = setup(&words);
+            memory.0[0x1000..0x1008].copy_from_slice(&5_u64.to_le_bytes());
+            memory.0[0x1010..0x1018].copy_from_slice(&second.to_le_bytes());
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.render_enabled(0, &mappings, &mut memory)
+        };
+        assert!(enabled(&[], 0).unwrap());
+        assert!(!enabled(&[(RENDER_ENABLE_A, 0)], 0).unwrap());
+        assert!(enabled(&[(GLOBAL_RENDER_ENABLE_A, 1)], 0).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 3)], 5).unwrap());
+        assert!(!enabled(&[(RENDER_ENABLE_A, 3)], 6).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 4)], 6).unwrap());
+        assert!(!enabled(&[(GLOBAL_RENDER_ENABLE_A, 0), (RENDER_ENABLE_A, 1)], 0).unwrap());
+        assert!(enabled(&[(RENDER_ENABLE_A, 2)], 0).is_err());
+    }
+
+    /// The draw at END is indexed after DRAW_INDEX_BUFFER; END then ends
+    /// the indexed draw, so the next END draws the vertex array.
+    #[test]
+    fn end_draws_with_the_index_buffer_and_then_forgets_it() {
+        let words = [
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, DRAW_INDEX_BUFFER, 1),
+            6,
+        ];
+        let (mappings, mut memory, entry) = setup(&words);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let mut indexed = Vec::new();
+        for _ in 0..2 {
+            channel
+                .end(0, &mappings, &mut memory, |channel, _| {
+                    indexed.push(channel.indexed)
+                })
+                .unwrap();
+        }
+        assert_eq!(indexed, [true, false]);
+    }
+
+    /// Each LOAD_CONSTANT_BUFFER write gives the constant buffer a new
+    /// number, which the draw state carries for its bound slots, so that a
+    /// renderer copies a buffer again only after a write; a slot without a
+    /// write has 0.
+    #[test]
+    fn constant_buffer_writes_are_numbered() {
+        let mut words = vec![
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, CT_SELECT, 1),
+            1,
+            header(1, 0, 0x800 / 4, 5),
+            1,
+            0x8000,
+            8,
+            4,
+            0xd5,
+            header(1, 0, CONSTANT_BUFFER_SELECTOR_A, 3),
+            0x100,
+            1,
+            0x1000,
+            // Slot 0 of the vertex group, slot 1 of the pixel group.
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER, 1),
+            1,
+            header(1, 0, BIND_GROUP_CONSTANT_BUFFER + 4 * BIND_GROUP_STRIDE, 1),
+            1 << 4 | 1,
+        ];
+        for (stage, kind, address) in [(1, 1, 0x1000), (5, 5, 0x2000)] {
+            let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+            words.extend([header(1, 0, base, 1), 1 | kind << 4]);
+            words.extend([header(1, 0, base + 0x14 / 4, 2), 1, address]);
+        }
+        let writes = |words: &[u32]| {
+            let (mappings, mut memory, entry) = setup(words);
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.draw_state(0).unwrap().constant_buffer_writes
+        };
+        assert_eq!(writes(&words), [vec![0; 18], vec![0; 18]]);
+        words.extend([header(1, 0, LOAD_CONSTANT_BUFFER, 1), 7]);
+        let first = writes(&words);
+        assert_ne!(first[0][0], 0);
+        assert_eq!(first[1][1], first[0][0]);
+        assert_eq!(first[1][0], 0);
+        words.extend([header(1, 0, LOAD_CONSTANT_BUFFER, 1), 8]);
+        let second = writes(&words);
+        assert_ne!(second[0][0], first[0][0]);
+    }
+
+    /// Disabled color targets at the end of SET_CT_SELECT take no
+    /// attachment; a disabled target before an enabled one is an error.
+    #[test]
+    fn trailing_disabled_color_targets_are_dropped() {
+        let targets = |select: u32| {
+            let mut words = vec![
+                header(1, 0, SET_OBJECT, 1),
+                AMPERE_B,
+                header(1, 0, CT_SELECT, 1),
+                select,
+                // Target 0 is enabled; target 1 has format 0 (disabled).
+                header(1, 0, 0x800 / 4, 5),
+                1,
+                0x8000,
+                8,
+                4,
+                0xd5,
+            ];
+            for (stage, kind, address) in [(1, 1, 0x1000), (5, 5, 0x2000)] {
+                let base = PIPELINE_SHADER + stage * PIPELINE_STRIDE;
+                words.extend([header(1, 0, base, 1), 1 | kind << 4]);
+                words.extend([header(1, 0, base + 0x14 / 4, 2), 1, address]);
+            }
+            let (mappings, mut memory, entry) = setup(&words);
+            let mut channel = Channel::default();
+            channel.run(&entry, &mappings, &mut memory).unwrap();
+            channel.draw_state(0).map(|state| state.targets.len())
+        };
+        // Two targets, 0 then 1: target 1 is dropped.
+        assert_eq!(targets(2 | 1 << 7), Ok(1));
+        // Two targets, 1 then 0: the disabled one comes first.
+        assert!(targets(2 | 1 << 4).is_err());
+    }
+
+    /// A clear draws into the color target of MRT_SELECT: its address,
+    /// width, height and format from SET_COLOR_TARGET_*.
+    #[test]
+    fn a_color_target_comes_from_its_methods() {
+        let (mappings, mut memory, entry) = setup(&[
+            header(1, 0, SET_OBJECT, 1),
+            AMPERE_B,
+            header(1, 0, (0x800 + 0x40) / 4, 5),
+            1,
+            0x2000,
+            640,
+            480,
+            0xd5,
+        ]);
+        let mut channel = Channel::default();
+        channel.run(&entry, &mappings, &mut memory).unwrap();
+        let desc = channel.color_target(0, 1);
+        assert_eq!(
+            (desc.address, desc.width, desc.height, desc.format),
+            (0x1_0000_2000, 640, 480, 0xd5)
         );
     }
 

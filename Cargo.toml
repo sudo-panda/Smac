@@ -46,8 +46,10 @@ objc2-metal = { workspace = true, features = [
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLDepthStencil",
     "MTLDevice",
     "MTLDrawable",
+    "MTLFunctionConstantValues",
     "MTLLibrary",
     "MTLPixelFormat",
     "MTLRenderCommandEncoder",
@@ -57,6 +59,7 @@ objc2-metal = { workspace = true, features = [
     "MTLSampler",
     "MTLTexture",
     "MTLTypes",
+    "MTLVertexDescriptor",
 ] }
 objc2-quartz-core = { workspace = true, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
 sdl3 = { workspace = true }

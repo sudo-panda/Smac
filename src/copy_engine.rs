@@ -235,11 +235,26 @@ impl Side {
         Ok(())
     }
 
-    /// Writes back the bytes of a block-linear destination.
-    fn finish(self, memory: &mut dyn Memory) -> Result<(), String> {
+    /// Writes back the bytes of a block-linear destination, and gives the
+    /// GPU addresses that the copy of `lines` lines of `length` bytes
+    /// wrote.
+    fn finish(
+        self,
+        memory: &mut dyn Memory,
+        lines: u32,
+        length: usize,
+    ) -> Result<Range<u64>, String> {
+        let address = self.surface.address;
         match self.blocks {
-            Some((start, bytes)) => memory.write(self.surface.address + start, &bytes),
-            None => Ok(()),
+            Some((start, bytes)) => {
+                memory.write(address + start, &bytes)?;
+                Ok(address + start..address + start + bytes.len() as u64)
+            }
+            None if lines == 0 => Ok(address..address),
+            None => {
+                let end = u64::from(lines - 1) * u64::from(self.surface.pitch) + length as u64;
+                Ok(address..address + end)
+            }
         }
     }
 }
@@ -255,8 +270,8 @@ fn local(start: u64, size: usize, offset: u64, length: usize) -> Result<Range<us
     Ok(at..at + length)
 }
 
-/// Runs `copy` on `memory`.
-pub fn run(copy: &Copy, memory: &mut dyn Memory) -> Result<(), String> {
+/// Runs `copy` on `memory`, and gives the GPU addresses that it wrote.
+pub fn run(copy: &Copy, memory: &mut dyn Memory) -> Result<Range<u64>, String> {
     let (src_element, dst_element) = match copy.remap {
         Some(remap) => (
             remap.component_size * remap.src_components,
@@ -305,7 +320,7 @@ pub fn run(copy: &Copy, memory: &mut dyn Memory) -> Result<(), String> {
         }
         dst.write_line(memory, y, &dst_line)?;
     }
-    dst.finish(memory)
+    dst.finish(memory, copy.lines, elements * dst_element)
 }
 
 #[cfg(test)]
@@ -348,7 +363,9 @@ mod tests {
             lines: 2,
             remap: None,
         };
-        run(&copy, &mut memory).unwrap();
+        // The copy writes from the first byte of line 0 to the last of line
+        // 1.
+        assert_eq!(run(&copy, &mut memory).unwrap(), 0x18000..0x1800c);
         assert_eq!(memory.0[0x8000..0x8004], [0, 1, 2, 3]);
         assert_eq!(memory.0[0x8008..0x800c], [16, 17, 18, 19]);
         // The bytes between the lines stay.

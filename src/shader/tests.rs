@@ -168,7 +168,7 @@ fn program(header: HeaderBuilder, instrs: &[Builder]) -> Vec<u8> {
 
 /// A vertex shader that copies attribute 0 to the position and attribute
 /// 1 to varying 0.
-fn vertex_passthrough() -> Vec<u8> {
+pub(crate) fn vertex_passthrough() -> Vec<u8> {
     let header = HeaderBuilder::new(1)
         .field(192, 4, 0xf) // generic input 0
         .field(196, 4, 0xf) // generic input 1
@@ -183,6 +183,14 @@ fn vertex_passthrough() -> Vec<u8> {
             ast(4, 0x80, 4),
         ],
     )
+}
+
+/// A pixel shader that writes the color `rgba`, four f32 bit patterns,
+/// to color target 0 (R0 to R3 at EXIT), for the tests of the renderer.
+pub(crate) fn pixel_constant(rgba: [u32; 4]) -> Vec<u8> {
+    let header = HeaderBuilder::new(5).field(576, 4, 0xf); // color target 0
+    let instrs: Vec<Builder> = (0..4).map(|i| mov_imm(i, rgba[usize::from(i)])).collect();
+    program(header, &instrs)
 }
 
 /// A pixel shader that samples a texture at a perspective-interpolated
@@ -360,7 +368,7 @@ fn vertex_loop() -> Vec<u8> {
 }
 
 /// A vertex shader that reads a constant buffer and global memory.
-fn vertex_memory() -> Vec<u8> {
+pub(crate) fn vertex_memory() -> Vec<u8> {
     let header = HeaderBuilder::new(1).field(428, 4, 0xf);
     program(
         header,

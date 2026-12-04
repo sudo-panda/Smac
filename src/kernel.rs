@@ -993,7 +993,11 @@ impl<M: UserMemory> Kernel<M> {
         registry.register::<crate::prepo::PlayReport<4>>();
         registry.register::<crate::ssl::SslService<0>>();
         registry.register::<crate::ssl::SslService<1>>();
-        let graphics = crate::gsv::Graphics::default();
+        let screen = Screen::default();
+        let graphics = crate::gsv::Graphics {
+            screen: screen.clone(),
+            ..crate::gsv::Graphics::default()
+        };
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();
         let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
@@ -1010,7 +1014,6 @@ impl<M: UserMemory> Kernel<M> {
         crate::nvdrv::register(&mut registry, applet.graphics());
         let display = crate::vi::Display::default();
         crate::vi::register(&mut registry, &display);
-        let screen = Screen::default();
         let compositor = compositor::task(&display, &nvmap, &screen);
         let core = settings.main_thread_core;
         let mut scheduler = Scheduler::default();
