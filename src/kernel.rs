@@ -826,6 +826,8 @@ pub struct TaskContext<'a> {
     memory: &'a dyn UserMemory,
     shared_memories: &'a SharedMemories,
     events: &'a mut Events,
+    /// The warnings of the tasks, which the kernel records after them.
+    warnings: Vec<String>,
 }
 
 impl TaskContext<'_> {
@@ -851,6 +853,11 @@ impl TaskContext<'_> {
         self.events.reset(id);
     }
 
+    /// Writes a warning, as a service does.
+    pub fn warn(&mut self, text: String) {
+        self.warnings.push(text);
+    }
+
     /// Writes `words` at `offset` of the shared memory `name`, as
     /// `UserMemory::update_shared_memory` does. False if no service has
     /// created that shared memory yet.
@@ -865,6 +872,22 @@ impl TaskContext<'_> {
         };
         self.memory.update_shared_memory(shared.id, offset, words)?;
         Ok(true)
+    }
+}
+
+/// The GPU of a task reads guest memory as the program and writes it
+/// through the mapping of a service, as the null GPU of nvdrv does.
+impl crate::null_gpu::GpuMemory for TaskContext<'_> {
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        TaskContext::read(self, address, bytes)
+    }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.write_mapped(address, bytes)
+    }
+
+    fn warn(&mut self, text: String) {
+        TaskContext::warn(self, text);
     }
 }
 
@@ -885,14 +908,17 @@ impl<M: UserMemory> Kernel<M> {
     /// its core.
     ///
     /// The registry has the services that do not depend on the program:
-    /// time:u, pl:u, set:sys, lm, aoc:u, acc:u0, appletOE with the vertical
-    /// sync task of its graphics and the sync point server task, hid with
+    /// time:u, pl:u, set:sys, lm, aoc:u, aud:u, auddmg:u, audsmx:u, hwopus,
+    /// acc:u0, appletOE with the vertical sync task of its graphics and the
+    /// sync point server task, hid with
     /// its update task, nfp:user with the task of its reader, and nvdrv.
     pub fn new(memory: M, settings: ProcessSettings) -> Kernel<M> {
         let mut registry = Registry::default();
         registry.register::<crate::time::StaticService>();
         registry.register::<crate::lm::Lm>();
         registry.register::<crate::aoc::AddOnContentManager>();
+        let audio_task = crate::audio::register(&mut registry);
+        registry.register::<crate::hwopus::HardwareOpusDecoderManager>();
         registry.register::<crate::ectx::WriterForApplication>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<0>>();
         registry.register::<crate::pctl::ParentalControlServiceFactory<1>>();
@@ -902,6 +928,7 @@ impl<M: UserMemory> Kernel<M> {
         let nvmap = graphics.nvmap.clone();
         let vsync_task = graphics.vsync.task();
         let syncpt_task = graphics.syncpt_server.task(&graphics.syncpoints);
+        let gpu_task = graphics.gpu_task();
         let applet = crate::am::Applet::new(graphics);
         crate::acc::register(&mut registry, applet.account());
         crate::am::register(&mut registry, &applet);
@@ -968,6 +995,8 @@ impl<M: UserMemory> Kernel<M> {
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, compositor);
         kernel.add_periodic_task(compositor::VSYNC_PERIOD, vsync_task);
         kernel.add_periodic_task(crate::gsv::SYNCPT_POLL_PERIOD, syncpt_task);
+        kernel.add_periodic_task(crate::audio::AUDIO_FRAME_PERIOD, audio_task);
+        kernel.add_periodic_task(crate::gsv::GPU_PERIOD, gpu_task);
         kernel
     }
 
@@ -1011,6 +1040,7 @@ impl<M: UserMemory> Kernel<M> {
             memory: &self.memory,
             shared_memories: &self.shared_memories,
             events: &mut self.events,
+            warnings: Vec::new(),
         };
         for task in self.tasks.iter_mut().filter(|task| task.next <= now) {
             (task.run)(&mut context)?;
@@ -1018,6 +1048,10 @@ impl<M: UserMemory> Kernel<M> {
             if task.next <= now {
                 task.next = now + task.period;
             }
+        }
+        let warnings = context.warnings;
+        for warning in warnings {
+            self.record_warning(warning);
         }
         for event in self.events.take_newly_signaled() {
             self.wake_waiters(Waitable::Event(event));

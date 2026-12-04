@@ -142,8 +142,9 @@ pub struct NvDrv {
     /// The mappings of GPU addresses, through which the null GPU reads and
     /// writes memory.
     gpu_mappings: GpuMappings,
-    /// The null GPU state of each channel file.
-    channel_gpus: BTreeMap<u32, null_gpu::Channel>,
+    /// The channels of the null GPU, by their sync points, which all
+    /// sessions and the GPU task share.
+    channels: null_gpu::Channels,
     /// The sync point of each file of /dev/nvhost-gpu, which Open
     /// allocates, as Eden does when it opens a channel (nvhost_gpu.cpp).
     channel_syncpoints: BTreeMap<u32, u32>,
@@ -183,7 +184,7 @@ pub fn session(graphics: &Graphics) -> NvDrv {
         nvmap: graphics.nvmap.clone(),
         syncpoints: graphics.syncpoints.clone(),
         gpu_mappings: graphics.gpu_mappings.clone(),
-        channel_gpus: BTreeMap::new(),
+        channels: graphics.channels.clone(),
         channel_syncpoints: BTreeMap::new(),
         allocated_gpfifos: BTreeSet::new(),
         channel_objects: BTreeMap::new(),
@@ -906,10 +907,10 @@ impl NvDrv {
     /// whose maximum grows by 2 for FENCE_INCREMENT (bit 1) and by the value
     /// of the fence for INCREMENT_VALUE; the flags become 0.
     ///
-    /// The null GPU runs the entries for their semaphores, and the work
-    /// completes at once: the value of the sync point is its maximum. So a
-    /// wait for a fence of a channel, of any session, is already over. A
-    /// wait for another sync point gives an error.
+    /// The null GPU runs the entries for their semaphores (null_gpu.rs,
+    /// Channel). The work waits for the fence first, and the sync point of
+    /// the channel grows when the work is done. A wait for a sync point
+    /// that no channel has gives an error.
     fn submit_gpfifo(
         &mut self,
         context: &mut dyn Context,
@@ -940,12 +941,6 @@ impl NvDrv {
                 )));
             }
         }
-        let gpu = self.channel_gpus.entry(fd).or_default();
-        gpu.run(
-            &entries[..count * GPFIFO_ENTRY_SIZE],
-            &self.gpu_mappings,
-            &mut ContextMemory(context),
-        )?;
         let syncpoint = self.channel_syncpoints[&fd];
         let mut increment = 0;
         if flags & SUBMIT_FENCE_INCREMENT != 0 {
@@ -954,7 +949,20 @@ impl NvDrv {
         if flags & SUBMIT_INCREMENT_VALUE != 0 {
             increment += fence_value;
         }
+        self.channels.with(syncpoint, |channel| {
+            if flags & SUBMIT_FENCE_WAIT != 0 {
+                channel.queue_wait(fence_id, fence_value);
+            }
+            channel.queue_entries(&entries[..count * GPFIFO_ENTRY_SIZE])?;
+            channel.queue_increment(syncpoint, increment);
+            Ok::<(), Error>(())
+        })?;
         let value = self.syncpoints.submit(syncpoint, increment);
+        self.channels.pump_all(
+            &self.gpu_mappings,
+            &mut ContextMemory(context),
+            &self.syncpoints,
+        )?;
         argument[12..16].fill(0);
         argument[16..20].copy_from_slice(&syncpoint.to_le_bytes());
         argument[20..24].copy_from_slice(&value.to_le_bytes());
@@ -1226,9 +1234,9 @@ impl NvDrv {
             )));
         }
         if let Some(syncpoint) = self.channel_syncpoints.remove(&fd) {
+            self.channels.remove(syncpoint);
             self.syncpoints.free(syncpoint);
         }
-        self.channel_gpus.remove(&fd);
         self.allocated_gpfifos.remove(&fd);
         self.channel_objects.remove(&fd);
         self.channel_user_data.remove(&fd);

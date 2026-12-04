@@ -22,6 +22,9 @@ struct SyncPoint {
     /// The value that the sync point reaches when the work that the
     /// programs gave completes.
     max: u32,
+    /// The value of the sync point: the increments of the work that
+    /// completed.
+    value: u32,
 }
 
 /// The sync points, which all the GPU devices share.
@@ -50,13 +53,31 @@ impl SyncPoints {
 
     /// Adds `amount` to the maximum of the sync point `id`, for new work of
     /// the GPU, and gives the new maximum (Eden IncrementSyncpointMaxExt).
-    /// The GPU of Smac completes the work at once, so the value of the sync
-    /// point is always its maximum.
+    /// The value grows when the work completes (`complete`).
     pub fn submit(&self, id: u32, amount: u32) -> u32 {
         let mut points = self.lock();
         let point = &mut points[id as usize];
         point.max = point.max.wrapping_add(amount);
         point.max
+    }
+
+    /// Adds `amount` to the value of the sync point `id`, for work of the
+    /// GPU that completed.
+    pub fn complete(&self, id: u32, amount: u32) {
+        if let Some(point) = self.lock().get_mut(id as usize) {
+            point.value = point.value.wrapping_add(amount);
+        }
+    }
+
+    /// True if the value of the sync point `id` reached `threshold`: the
+    /// threshold is not in the work that waits, from the value to the
+    /// maximum, with wrapping, as in Eden (nvdrv/core/syncpoint_manager.cpp,
+    /// HasSyncpointExpired). A threshold that no work reaches counts as
+    /// reached.
+    pub fn reached(&self, id: u32, threshold: u32) -> bool {
+        self.lock().get(id as usize).is_none_or(|point| {
+            point.max.wrapping_sub(threshold) >= point.value.wrapping_sub(threshold)
+        })
     }
 
     /// Frees the sync point `id`, as Eden does when a channel closes
@@ -71,9 +92,9 @@ impl SyncPoints {
         !RESERVED.contains(&index) && self.lock().get(index).is_some_and(|point| point.reserved)
     }
 
-    /// The value of the sync point `id`, which is its maximum.
+    /// The value of the sync point `id`.
     pub fn value(&self, id: u32) -> u32 {
-        self.lock()[id as usize].max
+        self.lock()[id as usize].value
     }
 
     /// The fence of the sync point `id`: its ID and its maximum value (Eden
@@ -103,7 +124,15 @@ mod tests {
         assert_eq!(points.submit(5, 2), 2);
         assert_eq!(points.submit(5, 3), 5);
         assert_eq!(points.fence(5), (5, 5));
-        assert_eq!(points.value(5), 5);
+        // The value grows when the work completes.
+        assert_eq!(points.value(5), 0);
+        assert!(points.reached(5, 0));
+        assert!(!points.reached(5, 2));
+        points.complete(5, 2);
+        assert_eq!(points.value(5), 2);
+        assert!(points.reached(5, 2) && !points.reached(5, 3));
+        // A threshold beyond the maximum counts as reached, as in Eden.
+        assert!(points.reached(5, 9));
     }
 
     #[test]

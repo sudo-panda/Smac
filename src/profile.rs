@@ -569,14 +569,14 @@ mod tests {
         let profiles = Profiles::new(&folder);
         assert_eq!(profiles.names().unwrap(), ["gamepad", "keyboard"]);
         let keyboard = profiles.load("keyboard").unwrap();
-        profiles.save("Zelda pad", &keyboard).unwrap();
+        profiles.save("second pad", &keyboard).unwrap();
         profiles.save("Keyboard", &keyboard).unwrap();
         fs::write(folder.join("profiles/notes.txt"), "not a profile").unwrap();
         assert_eq!(
             profiles.names().unwrap(),
-            ["gamepad", "keyboard", "Zelda pad"]
+            ["gamepad", "keyboard", "second pad"]
         );
-        profiles.delete("Zelda pad").unwrap();
+        profiles.delete("second pad").unwrap();
         profiles.delete("Keyboard").unwrap();
         assert_eq!(profiles.names().unwrap(), ["gamepad", "keyboard"]);
         assert!(profiles.load("keyboard").is_ok());
